@@ -34,6 +34,9 @@ export class GeminiLiveService {
     private setupAckTimeoutId: any = null;
     private pendingOutboundMessages: string[] = [];
     private readonly maxPendingOutboundMessages: number = 64;
+    private readonly maxSocketBufferedBytes: number = 512 * 1024;
+    private lastAudioChunkSentAt: number = 0;
+    private readonly minAudioChunkIntervalMs: number = 55;
 
     private lastUserInput: string = "";
     private lastAIResponse: string = "";
@@ -60,6 +63,8 @@ export class GeminiLiveService {
 
     private isInThinkingState: boolean = false;
     private pendingEmotionTimestamp: number = 0;
+    private lastFaceEmotion: EmoEmotion | null = null;
+    private lastFaceUpdateAt: number = 0;
 
     constructor(apiKey: string, audioContext: AudioContext, config: ServiceConfig) {
         this.apiKey = apiKey;
@@ -80,6 +85,10 @@ export class GeminiLiveService {
         this.hasSentSetup = false;
         this.hasSentSetupMessage = false;
         this.pendingOutboundMessages = [];
+
+        // Fresh session must not replay reconnect events from a previous run.
+        localStorage.removeItem("cattech_reconnect_trigger");
+        localStorage.removeItem("cattech_reconnect_pending_input");
 
         if (this.isMock) {
             await this.connectMock();
@@ -222,6 +231,28 @@ export class GeminiLiveService {
             return false;
         }
 
+        const realtimeInput = (msg as any)?.realtime_input;
+        const mediaChunks = realtimeInput?.media_chunks;
+        const isAudioChunk = Array.isArray(mediaChunks) && mediaChunks.length > 0 &&
+            typeof mediaChunks[0]?.mime_type === "string" &&
+            mediaChunks[0].mime_type.startsWith("audio/");
+
+        if (isAudioChunk) {
+            const now = Date.now();
+
+            // Pace tiny audio frames to keep server-side parser stable on slower links/devices.
+            if (now - this.lastAudioChunkSentAt < this.minAudioChunkIntervalMs) {
+                return false;
+            }
+
+            // Avoid flooding outbound buffer, which can correlate with transient 1011 closes.
+            if (this.websocket.bufferedAmount > this.maxSocketBufferedBytes) {
+                return false;
+            }
+
+            this.lastAudioChunkSentAt = now;
+        }
+
         const payload = JSON.stringify(msg);
 
         if (!this.hasSentSetup) {
@@ -239,6 +270,23 @@ export class GeminiLiveService {
         }
 
         this.websocket.send(payload);
+        return true;
+    }
+
+    private shouldApplyFaceUpdate(targetEmotion: EmoEmotion, dynamicConfig: DynamicFaceConfig): boolean {
+        const now = Date.now();
+        const isDuplicateStandard =
+            targetEmotion !== EmoEmotion.DYNAMIC &&
+            this.lastFaceEmotion === targetEmotion &&
+            now - this.lastFaceUpdateAt < 120;
+
+        if (isDuplicateStandard) {
+            return false;
+        }
+
+        // Dynamic updates can carry expression details; allow them through.
+        this.lastFaceEmotion = targetEmotion;
+        this.lastFaceUpdateAt = now;
         return true;
     }
 
@@ -467,7 +515,9 @@ export class GeminiLiveService {
                     const recentConversation = localStorage.getItem("cattech_recent_conversation") || "";
 
                     // NEW LOGIC FOR RECONNECT TRIGGER IN SYSTEM INSTRUCTION
-                    const reconnectPhrase = localStorage.getItem("cattech_reconnect_trigger") || "";
+                    const reconnectPhrase = isReconnection
+                        ? (localStorage.getItem("cattech_reconnect_trigger") || "")
+                        : "";
 
                     // Clear the trigger after reading it
                     if (reconnectPhrase) {
@@ -477,7 +527,7 @@ export class GeminiLiveService {
                     const conversationContext = recentConversation ? `\n\n**RECENT CONVERSATION (Backup Context):**\n${recentConversation}` : "";
 
                     // Check if the user had an unanswered input when connection dropped
-                    const hadPendingInput = localStorage.getItem("cattech_reconnect_pending_input") === "true";
+                    const hadPendingInput = isReconnection && (localStorage.getItem("cattech_reconnect_pending_input") === "true");
                     localStorage.removeItem("cattech_reconnect_pending_input");
 
                     let reconnectInstruction = "";
@@ -1074,8 +1124,10 @@ FINAL REMINDERS
                             animation: isStandard ? undefined : args.animation
                         };
 
-                        this.config.onFaceUpdate(targetEmotion, dynamicConfig);
-                        this.pendingEmotionTimestamp = Date.now();
+                        if (this.shouldApplyFaceUpdate(targetEmotion, dynamicConfig)) {
+                            this.config.onFaceUpdate(targetEmotion, dynamicConfig);
+                            this.pendingEmotionTimestamp = Date.now();
+                        }
 
                         this.lastAIResponse += ` [Changed face to: ${targetEmotion}]`;
 
@@ -1317,19 +1369,17 @@ FINAL REMINDERS
             }
 
             // CRITICAL: Robust state clearing to prevent repetition
-            if (this.lastUserInput || this.lastAIResponse) {
-                // If we have either, update context. Avoid empty strings.
-                const userText = this.lastUserInput || "[Audio Input]";
-                const aiText = this.lastAIResponse || "[Audio Response]";
-
-                this.updateConversationContext("user", userText);
-                this.updateConversationContext("ai", aiText);
-
-                // CLEAR STATES IMMEDIATELY
-                this.lastUserInput = "";
-                this.lastAIResponse = "";
-                this.isProcessingInput = false;
+            if (this.lastUserInput) {
+                this.updateConversationContext("user", this.lastUserInput);
             }
+            if (this.lastAIResponse) {
+                this.updateConversationContext("ai", this.lastAIResponse);
+            }
+
+            // CLEAR STATES IMMEDIATELY
+            this.lastUserInput = "";
+            this.lastAIResponse = "";
+            this.isProcessingInput = false;
 
             this.config.onTurnComplete();
         }

@@ -88,6 +88,9 @@ const App: React.FC = () => {
   const musicActiveRef = useRef(false);
   const musicModeRef = useRef<'original' | 'karaoke'>('original');
   const voiceConfigRef = useRef<VoiceConfig>(voiceConfig);
+  const isAISpeakingRef = useRef<boolean>(false);
+  const lastFaceUpdateAtRef = useRef<number>(0);
+  const pendingFaceUpdateTimerRef = useRef<any>(null);
 
   const lastVolumeUpdateRef = useRef<number>(0);
   const isMicMutedRef = useRef(false);
@@ -106,6 +109,7 @@ const App: React.FC = () => {
   const speechStartTimeRef = useRef<number>(0);
   const noiseFloorRef = useRef<number>(0.01);
   const hasCompletedAudioTurnRef = useRef<boolean>(false);
+  const sentAudioChunksInCurrentTurnRef = useRef<number>(0);
 
   // Autonomous Motion & Nap Refs
   const autoMoveTimeoutRef = useRef<any>(null);
@@ -114,6 +118,10 @@ const App: React.FC = () => {
   useEffect(() => {
     voiceConfigRef.current = voiceConfig;
   }, [voiceConfig]);
+
+  useEffect(() => {
+    isAISpeakingRef.current = emoState.isSpeaking;
+  }, [emoState.isSpeaking]);
 
   useEffect(() => {
     isMicMutedRef.current = isMicMuted;
@@ -496,7 +504,8 @@ const App: React.FC = () => {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
-            sampleRate: 16000
+            channelCount: 1,
+            sampleRate: 48000
           }
         };
 
@@ -517,11 +526,11 @@ const App: React.FC = () => {
 
         const hpf = ctx.createBiquadFilter();
         hpf.type = 'highpass';
-        hpf.frequency.value = 150;
+        hpf.frequency.value = 80;
 
         const lpf = ctx.createBiquadFilter();
         lpf.type = 'lowpass';
-        lpf.frequency.value = 4000;
+        lpf.frequency.value = 7600;
 
         micSource.connect(hpf);
         hpf.connect(lpf);
@@ -543,14 +552,22 @@ const App: React.FC = () => {
           for (let i = 0; i < inputData.length; i += 10) sum += inputData[i] * inputData[i];
           const rms = Math.sqrt(sum / (inputData.length / 10));
 
+          // Half-duplex guard: avoid feeding AI output back into ASR input.
+          if (isAISpeakingRef.current || audioSourcesRef.current.length > 0) {
+            speechStartTimeRef.current = 0;
+            isUserSpeakingRef.current = false;
+            wasUserSpeakingRef.current = false;
+            return;
+          }
+
           if (rms < noiseFloorRef.current) {
             noiseFloorRef.current = noiseFloorRef.current * 0.95 + rms * 0.05;
           } else {
             noiseFloorRef.current = noiseFloorRef.current * 0.999 + rms * 0.001;
           }
 
-          const MIN_LOUDNESS_THRESHOLD = 0.03;
-          const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * 2.0);
+          const MIN_LOUDNESS_THRESHOLD = 0.015;
+          const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * 1.6);
           const isSignalAboveNoise = rms > dynamicThreshold;
 
           if (isSignalAboveNoise) {
@@ -572,6 +589,7 @@ const App: React.FC = () => {
           if (geminiServiceRef.current && (isSignalAboveNoise || withinStreamTail)) {
             geminiServiceRef.current.sendAudioChunk(downsampledData);
             hasCompletedAudioTurnRef.current = false;
+            sentAudioChunksInCurrentTurnRef.current += 1;
           }
 
           if (now - lastVolumeUpdateRef.current > 50) {
@@ -597,12 +615,15 @@ const App: React.FC = () => {
               if (userJustStopped) {
                 isThinking = true;
                 if (geminiServiceRef.current && !hasCompletedAudioTurnRef.current) {
-                  console.log(`[App] Completing audio turn after ${Math.round(timeSinceVoice)}ms silence`);
-                  geminiServiceRef.current.completeAudioTurn();
-                  hasCompletedAudioTurnRef.current = true;
+                  if (sentAudioChunksInCurrentTurnRef.current >= 3) {
+                    console.log(`[App] Completing audio turn after ${Math.round(timeSinceVoice)}ms silence (chunks=${sentAudioChunksInCurrentTurnRef.current})`);
+                    geminiServiceRef.current.completeAudioTurn();
+                    hasCompletedAudioTurnRef.current = true;
+                  }
                 }
                 // Mark end of this utterance only after sustained silence.
                 isUserSpeakingRef.current = false;
+                sentAudioChunksInCurrentTurnRef.current = 0;
               }
 
               if (userJustStopped) {
@@ -673,6 +694,36 @@ const App: React.FC = () => {
 
       const edgeDetection = new EdgeDetectionService(true);
 
+      const applyFaceUpdateSmoothly = (emotion: EmoEmotion, config: DynamicFaceConfig) => {
+        const now = Date.now();
+        const elapsed = now - lastFaceUpdateAtRef.current;
+        const MIN_FACE_UPDATE_GAP_MS = 90;
+
+        if (pendingFaceUpdateTimerRef.current) {
+          clearTimeout(pendingFaceUpdateTimerRef.current);
+          pendingFaceUpdateTimerRef.current = null;
+        }
+
+        const commit = () => {
+          setEmoState(prev => {
+            const sameEmotion = prev.emotion === emotion;
+            const sameLabel = (prev.dynamicConfig?.label || "") === (config?.label || "");
+            if (sameEmotion && sameLabel) {
+              return prev;
+            }
+            return { ...prev, emotion, dynamicConfig: config };
+          });
+          lastFaceUpdateAtRef.current = Date.now();
+        };
+
+        if (elapsed >= MIN_FACE_UPDATE_GAP_MS) {
+          commit();
+          return;
+        }
+
+        pendingFaceUpdateTimerRef.current = setTimeout(commit, MIN_FACE_UPDATE_GAP_MS - elapsed);
+      };
+
       const gemini = new GeminiLiveService(effectiveKey, ctx, {
         onAudioData: (buffer) => {
           if (musicActiveRef.current && musicModeRef.current === 'original') {
@@ -681,8 +732,9 @@ const App: React.FC = () => {
 
           const now = Date.now();
           const userLikelySpeaking = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < RESPONSE_RELEASE_DELAY_MS);
+          const shouldHoldForBargeIn = userLikelySpeaking && !hasCompletedAudioTurnRef.current;
 
-          if (userLikelySpeaking) {
+          if (shouldHoldForBargeIn) {
             isHoldingAIResponseRef.current = true;
             pendingAIAudioBuffersRef.current.push(buffer);
             if (pendingAIAudioBuffersRef.current.length > 120) {
@@ -698,10 +750,11 @@ const App: React.FC = () => {
           playAudioBuffer(buffer);
         },
         onFaceUpdate: (emotion, config) => {
-          setEmoState(prev => ({ ...prev, emotion: emotion, dynamicConfig: config }));
+          applyFaceUpdateSmoothly(emotion, config);
         },
         onInterrupted: () => {
           stopAudioPlayback();
+          sentAudioChunksInCurrentTurnRef.current = 0;
           setEmoState(prev => ({
             ...prev,
             isSpeaking: false,
@@ -718,7 +771,9 @@ const App: React.FC = () => {
         onTurnComplete: () => {
           const now = Date.now();
           const userLikelySpeaking = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
-          if (!userLikelySpeaking && pendingAIAudioBuffersRef.current.length > 0) {
+          const canFlushAfterTurn = hasCompletedAudioTurnRef.current || !userLikelySpeaking;
+          if (canFlushAfterTurn && pendingAIAudioBuffersRef.current.length > 0) {
+            console.log(`[App] Flushing ${pendingAIAudioBuffersRef.current.length} queued AI audio chunk(s) after turn complete`);
             flushQueuedAIAudio();
           }
         },
@@ -831,6 +886,10 @@ const App: React.FC = () => {
     if (videoIntervalRef.current) clearInterval(videoIntervalRef.current);
     if (napCheckIntervalRef.current) clearInterval(napCheckIntervalRef.current);
     if (autoMoveTimeoutRef.current) clearTimeout(autoMoveTimeoutRef.current);
+    if (pendingFaceUpdateTimerRef.current) {
+      clearTimeout(pendingFaceUpdateTimerRef.current);
+      pendingFaceUpdateTimerRef.current = null;
+    }
 
     if (videoStreamRef.current) {
       videoStreamRef.current.getTracks().forEach(t => t.stop());
@@ -849,6 +908,7 @@ const App: React.FC = () => {
     wasUserSpeakingRef.current = false;
     isHoldingAIResponseRef.current = false;
     hasCompletedAudioTurnRef.current = false;
+    sentAudioChunksInCurrentTurnRef.current = 0;
     pendingAIAudioBuffersRef.current = [];
     lastVoiceActivityTimeRef.current = 0;
     setEmoState({
