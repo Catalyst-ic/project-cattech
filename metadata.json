@@ -1,0 +1,9 @@
+{
+  "name": "Project Cattech",
+  "description": "Cattech: A sentient, cat-inspired robot companion powered by Gemini Live. Features a socially real personality, dynamic humor, and deep emotional intelligence.",
+  "requestFramePermissions": [
+    "microphone",
+    "camera",
+    "bluetooth"
+  ]
+}
