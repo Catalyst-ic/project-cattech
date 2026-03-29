@@ -100,7 +100,8 @@ const App: React.FC = () => {
   const pendingAIAudioBuffersRef = useRef<AudioBuffer[]>([]);
   const isHoldingAIResponseRef = useRef<boolean>(false);
   const SILENCE_TIMEOUT = 3000;
-  const RESPONSE_RELEASE_DELAY_MS = 220;
+  const RESPONSE_RELEASE_DELAY_MS = 450;
+  const TURN_END_SILENCE_MS = 1100;
   const SPEECH_START_DEBOUNCE = 150;
   const speechStartTimeRef = useRef<number>(0);
   const noiseFloorRef = useRef<number>(0.01);
@@ -579,7 +580,9 @@ const App: React.FC = () => {
 
               const withinSilenceWindow = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < SILENCE_TIMEOUT);
               const isListening = isSignalAboveNoise || withinSilenceWindow;
-              const userLikelySpeaking = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < RESPONSE_RELEASE_DELAY_MS);
+              const timeSinceVoice = now - lastVoiceActivityTimeRef.current;
+              const userLikelySpeaking = isUserSpeakingRef.current && (timeSinceVoice < RESPONSE_RELEASE_DELAY_MS);
+              const speakingTurnActive = isUserSpeakingRef.current && (timeSinceVoice < TURN_END_SILENCE_MS);
 
               let isThinking = prev.isThinking;
 
@@ -590,19 +593,22 @@ const App: React.FC = () => {
                 isUserSpeakingRef.current = false;
               }
 
-              const userJustStopped = !userLikelySpeaking && wasUserSpeakingRef.current;
+              const userJustStopped = wasUserSpeakingRef.current && !speakingTurnActive;
               if (userJustStopped) {
                 isThinking = true;
                 if (geminiServiceRef.current && !hasCompletedAudioTurnRef.current) {
+                  console.log(`[App] Completing audio turn after ${Math.round(timeSinceVoice)}ms silence`);
                   geminiServiceRef.current.completeAudioTurn();
                   hasCompletedAudioTurnRef.current = true;
                 }
+                // Mark end of this utterance only after sustained silence.
+                isUserSpeakingRef.current = false;
               }
 
-              if (!userLikelySpeaking && wasUserSpeakingRef.current) {
+              if (userJustStopped) {
                 flushQueuedAIAudio();
               }
-              wasUserSpeakingRef.current = userLikelySpeaking;
+              wasUserSpeakingRef.current = speakingTurnActive;
 
               return { ...prev, volumeLevel: rms * 6, isListening, isThinking };
             });
@@ -711,7 +717,7 @@ const App: React.FC = () => {
         },
         onTurnComplete: () => {
           const now = Date.now();
-          const userLikelySpeaking = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < RESPONSE_RELEASE_DELAY_MS);
+          const userLikelySpeaking = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
           if (!userLikelySpeaking && pendingAIAudioBuffersRef.current.length > 0) {
             flushQueuedAIAudio();
           }

@@ -28,7 +28,12 @@ export class GeminiLiveService {
     private websocket: WebSocket | null = null;
     private apiKey: string;
     private isMock: boolean;
+    // True only after the server has accepted setup and the session is ready for traffic.
     private hasSentSetup: boolean = false;
+    private hasSentSetupMessage: boolean = false;
+    private setupAckTimeoutId: any = null;
+    private pendingOutboundMessages: string[] = [];
+    private readonly maxPendingOutboundMessages: number = 64;
 
     private lastUserInput: string = "";
     private lastAIResponse: string = "";
@@ -73,6 +78,8 @@ export class GeminiLiveService {
         this.isIntentionalDisconnect = false;
         this.reconnectAttempts = 0;
         this.hasSentSetup = false;
+        this.hasSentSetupMessage = false;
+        this.pendingOutboundMessages = [];
 
         if (this.isMock) {
             await this.connectMock();
@@ -85,9 +92,6 @@ export class GeminiLiveService {
         if (this.isMock) {
             return;
         }
-
-        // CRITICAL: Do not send audio until setup is sent and socket is open
-        if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN || !this.hasSentSetup) return;
 
         const int16Data = this.float32ToInt16(float32Data);
         const base64Audio = arrayBufferToBase64(int16Data.buffer as ArrayBuffer);
@@ -102,7 +106,10 @@ export class GeminiLiveService {
         };
 
         try {
-            this.websocket.send(JSON.stringify(msg));
+            const sent = this.sendMessageWhenReady(msg);
+            if (!sent) {
+                return;
+            }
 
             const now = Date.now();
 
@@ -123,7 +130,7 @@ export class GeminiLiveService {
     }
 
     sendImageChunk(base64Image: string) {
-        if (this.isMock || !this.websocket || this.websocket.readyState !== WebSocket.OPEN || !this.hasSentSetup) return;
+        if (this.isMock) return;
 
         const msg = {
             realtime_input: {
@@ -135,14 +142,14 @@ export class GeminiLiveService {
         };
 
         try {
-            this.websocket.send(JSON.stringify(msg));
+            this.sendMessageWhenReady(msg);
         } catch (e) {
             console.error("Failed to send image chunk", e);
         }
     }
 
     sendText(text: string) {
-        if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN) return;
+        if (this.isMock) return;
 
         const msg = {
             client_content: {
@@ -155,7 +162,7 @@ export class GeminiLiveService {
         };
 
         try {
-            this.websocket.send(JSON.stringify(msg));
+            this.sendMessageWhenReady(msg);
         } catch (e) {
             console.error("Failed to send text", e);
         }
@@ -163,7 +170,6 @@ export class GeminiLiveService {
 
     completeAudioTurn() {
         if (this.isMock) return;
-        if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN || !this.hasSentSetup) return;
 
         const msg = {
             realtime_input: {
@@ -172,7 +178,7 @@ export class GeminiLiveService {
         };
 
         try {
-            this.websocket.send(JSON.stringify(msg));
+            this.sendMessageWhenReady(msg);
         } catch (e) {
             console.error("Failed to complete audio turn", e);
         }
@@ -182,10 +188,17 @@ export class GeminiLiveService {
         this.isIntentionalDisconnect = true;
         this.isConnected = false;
         this.hasSentSetup = false;
+        this.hasSentSetupMessage = false;
+        this.pendingOutboundMessages = [];
 
         if (this.reconnectTimeoutId) {
             clearTimeout(this.reconnectTimeoutId);
             this.reconnectTimeoutId = null;
+        }
+
+        if (this.setupAckTimeoutId) {
+            clearTimeout(this.setupAckTimeoutId);
+            this.setupAckTimeoutId = null;
         }
 
         if (this.thinkingTimeoutId) {
@@ -202,6 +215,58 @@ export class GeminiLiveService {
             this.websocket = null;
         }
         console.log("[GeminiService] Disconnected");
+    }
+
+    private sendMessageWhenReady(msg: Record<string, unknown>): boolean {
+        if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN) {
+            return false;
+        }
+
+        const payload = JSON.stringify(msg);
+
+        if (!this.hasSentSetup) {
+            // Queue only after setup has been sent, otherwise the payload could be stale.
+            if (!this.hasSentSetupMessage) {
+                return false;
+            }
+
+            if (this.pendingOutboundMessages.length >= this.maxPendingOutboundMessages) {
+                // Keep recent chunks to preserve responsiveness once setup is acknowledged.
+                this.pendingOutboundMessages.shift();
+            }
+            this.pendingOutboundMessages.push(payload);
+            return false;
+        }
+
+        this.websocket.send(payload);
+        return true;
+    }
+
+    private flushPendingOutboundMessages() {
+        if (!this.websocket || this.websocket.readyState !== WebSocket.OPEN || !this.hasSentSetup) {
+            return;
+        }
+
+        while (this.pendingOutboundMessages.length > 0) {
+            const payload = this.pendingOutboundMessages.shift();
+            if (!payload) continue;
+            this.websocket.send(payload);
+        }
+    }
+
+    private markSetupReady(source: string) {
+        if (this.hasSentSetup) return;
+
+        this.hasSentSetup = true;
+        this.isConnected = true;
+
+        if (this.setupAckTimeoutId) {
+            clearTimeout(this.setupAckTimeoutId);
+            this.setupAckTimeoutId = null;
+        }
+
+        console.log(`[GeminiWebSocket] Session ready (${source})`);
+        this.flushPendingOutboundMessages();
     }
 
     private updateConversationContext(speaker: "user" | "ai", content: string) {
@@ -795,8 +860,19 @@ FINAL REMINDERS
                     setTimeout(() => {
                         if (this.websocket?.readyState === WebSocket.OPEN) {
                             this.websocket.send(JSON.stringify(setupMsg));
-                            this.hasSentSetup = true;
-                            this.isConnected = true;
+                            this.hasSentSetupMessage = true;
+
+                            if (this.setupAckTimeoutId) {
+                                clearTimeout(this.setupAckTimeoutId);
+                            }
+
+                            // Most sessions emit setupComplete. This fallback prevents startup deadlock.
+                            this.setupAckTimeoutId = setTimeout(() => {
+                                if (this.websocket?.readyState === WebSocket.OPEN && !this.hasSentSetup) {
+                                    console.warn("[GeminiWebSocket] setupComplete not received in time, enabling fallback readiness.");
+                                    this.markSetupReady("fallback-timeout");
+                                }
+                            }, 2500);
 
                             // Handle reconnection announcement
                             if (isReconnection) {
@@ -829,6 +905,7 @@ FINAL REMINDERS
                             }
 
                             resolve();
+
                         }
                     }, 100);
                 };
@@ -846,6 +923,13 @@ FINAL REMINDERS
                     console.log(`[GeminiWebSocket] Closed: Code=${ev.code}, Reason=${ev.reason}`);
                     this.isConnected = false;
                     this.hasSentSetup = false;
+                    this.hasSentSetupMessage = false;
+                    this.pendingOutboundMessages = [];
+
+                    if (this.setupAckTimeoutId) {
+                        clearTimeout(this.setupAckTimeoutId);
+                        this.setupAckTimeoutId = null;
+                    }
 
                     // Flush any incomplete conversation turn so it doesn't repeat on reconnect
                     const hadUserInput = !!this.lastUserInput;
@@ -870,6 +954,7 @@ FINAL REMINDERS
                     this.isProcessingInput = false;
                     this.pendingEmotionTimestamp = 0;
                     this.isInThinkingState = false;
+                    this.websocket = null;
 
                     if (!this.isIntentionalDisconnect) {
                         this.attemptReconnect();
@@ -899,7 +984,7 @@ FINAL REMINDERS
         this.reconnectTimeoutId = setTimeout(() => {
             this.connectReal().catch(e => {
                 console.error("[GeminiService] Reconnection failed", e);
-                if (!this.websocket) {
+                if (!this.isIntentionalDisconnect) {
                     this.attemptReconnect();
                 }
             });
@@ -930,8 +1015,18 @@ FINAL REMINDERS
     }
 
     private async handleServerMessage(data: any) {
+        if (data && typeof data === 'object' && 'setupComplete' in data) {
+            this.markSetupReady("setupComplete");
+            return;
+        }
+
         const serverContent = data.serverContent;
         const toolCall = data.toolCall;
+
+        // Some sessions may not emit setupComplete explicitly; first content implies readiness.
+        if (!this.hasSentSetup && (serverContent || toolCall)) {
+            this.markSetupReady("first-server-content");
+        }
 
         if (toolCall) {
             const functionCalls = toolCall.functionCalls;
