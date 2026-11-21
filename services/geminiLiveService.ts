@@ -3,6 +3,7 @@ import { arrayBufferToBase64 } from "../utils/audioUtils";
 
 interface ServiceConfig {
     onAudioData: (buffer: AudioBuffer) => void;
+    onModelText?: (text: string) => void;
     onFaceUpdate: (emotion: EmoEmotion, config: DynamicFaceConfig) => void;
     onInterrupted: () => void;
     onTurnComplete: () => void;
@@ -174,6 +175,40 @@ export class GeminiLiveService {
             this.sendMessageWhenReady(msg);
         } catch (e) {
             console.error("Failed to send text", e);
+        }
+    }
+
+    sendUserTranscript(text: string) {
+        if (this.isMock) return;
+
+        const transcript = text.trim();
+        if (!transcript) {
+            return;
+        }
+
+        this.lastUserInput = transcript;
+        this.lastInputTime = Date.now();
+        this.isProcessingInput = true;
+
+        if (this.thinkingTimeoutId) {
+            clearTimeout(this.thinkingTimeoutId);
+            this.thinkingTimeoutId = null;
+        }
+
+        const msg = {
+            client_content: {
+                turns: [{
+                    role: "user",
+                    parts: [{ text: transcript }]
+                }],
+                turn_complete: true
+            }
+        };
+
+        try {
+            this.sendMessageWhenReady(msg);
+        } catch (e) {
+            console.error("Failed to send user transcript", e);
         }
     }
 
@@ -1322,7 +1357,13 @@ FINAL REMINDERS
 
         const modelTurn = serverContent.modelTurn;
         if (modelTurn?.parts) {
+            let accumulatedText = "";
+
             for (const part of modelTurn.parts) {
+                if (typeof part.text === "string" && part.text.trim()) {
+                    accumulatedText += part.text;
+                }
+
                 const inlineData = part.inlineData;
                 if (inlineData?.data) {
                     const base64Str = inlineData.data;
@@ -1356,6 +1397,13 @@ FINAL REMINDERS
                             this.thinkingTimeoutId = null;
                         }
                     }
+                }
+            }
+
+            if (accumulatedText.trim()) {
+                this.lastAIResponse = accumulatedText.trim();
+                if (this.config.onModelText) {
+                    this.config.onModelText(this.lastAIResponse);
                 }
             }
         }

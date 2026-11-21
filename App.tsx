@@ -8,6 +8,7 @@ import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
 import { searchTrack } from './services/musicSearchService';
 import { EdgeDetectionService } from './services/edgeDetection';
+import { SpeechTranscriptionService } from './services/speechTranscriptionService';
 
 const App: React.FC = () => {
   const [emoState, setEmoState] = useState<EmoState>({
@@ -69,10 +70,18 @@ const App: React.FC = () => {
   const [autonomousMotionEnabled, setAutonomousMotionEnabled] = useState(true);
   const [enableCamera, setEnableCamera] = useState(true);
   const [isCameraStreaming, setIsCameraStreaming] = useState(false);
+  const [conversationFeed, setConversationFeed] = useState<Array<{
+    id: string;
+    role: 'user' | 'ai';
+    text: string;
+  }>>([]);
+  const [liveTranscript, setLiveTranscript] = useState('');
+  const [liveAIResponse, setLiveAIResponse] = useState('');
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const bluetoothRobotRef = useRef<BluetoothRobotService | null>(null);
   const geminiServiceRef = useRef<GeminiLiveService | null>(null);
+  const speechTranscriptionRef = useRef<SpeechTranscriptionService | null>(null);
   const nextStartTimeRef = useRef<number>(0);
   const audioSourcesRef = useRef<AudioBufferSourceNode[]>([]);
   const analyzerRef = useRef<AnalyserNode | null>(null);
@@ -105,11 +114,20 @@ const App: React.FC = () => {
   const SILENCE_TIMEOUT = 3000;
   const RESPONSE_RELEASE_DELAY_MS = 450;
   const TURN_END_SILENCE_MS = 1100;
+  const TRANSCRIPT_COMMIT_DEBOUNCE_MS = 520;
+  const TRANSCRIPT_COMMIT_RECHECK_MS = 180;
   const SPEECH_START_DEBOUNCE = 150;
   const speechStartTimeRef = useRef<number>(0);
   const noiseFloorRef = useRef<number>(0.01);
   const hasCompletedAudioTurnRef = useRef<boolean>(false);
   const sentAudioChunksInCurrentTurnRef = useRef<number>(0);
+  const transcriptionInputEnabledRef = useRef<boolean>(false);
+  const transcriptFinalPartsRef = useRef<string[]>([]);
+  const transcriptInterimRef = useRef<string>('');
+  const lastFinalChunkRef = useRef<string>('');
+  const transcriptCommitTimerRef = useRef<number | null>(null);
+  const lastCommittedTranscriptRef = useRef<string>('');
+  const conversationFeedLimit = 6;
 
   // Autonomous Motion & Nap Refs
   const autoMoveTimeoutRef = useRef<any>(null);
@@ -222,15 +240,22 @@ const App: React.FC = () => {
     return (import.meta as any).env?.VITE_GEMINI_API_KEY;
   };
 
-  const playAudioBuffer = useCallback((buffer: AudioBuffer) => {
-    if (!audioContextRef.current) {
+  const playAudioBuffer = useCallback(async (buffer: AudioBuffer) => {
+    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
       // Init context if needed (rare case if called from test button before start)
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       audioContextRef.current = new AudioContextClass();
     }
 
     const ctx = audioContextRef.current;
-    if (ctx.state === 'suspended') ctx.resume();
+    if (ctx.state === 'suspended') {
+      try {
+        await ctx.resume();
+      } catch (error) {
+        console.warn('[App] Failed to resume audio context', error);
+        return;
+      }
+    }
 
     const now = ctx.currentTime;
     const isStartOfResponse = audioSourcesRef.current.length === 0;
@@ -334,6 +359,138 @@ const App: React.FC = () => {
         lastVoiceActivityTimeRef.current = 0;
       }
     };
+  }, []);
+
+  const startSpeechTranscription = useCallback(async () => {
+    if (!SpeechTranscriptionService.isSupported() || !streamRef.current || isMicMutedRef.current) {
+      transcriptionInputEnabledRef.current = false;
+      return false;
+    }
+
+    if (!speechTranscriptionRef.current) {
+      speechTranscriptionRef.current = new SpeechTranscriptionService({
+        onTranscript: (transcript, isFinal) => {
+          if (!transcript.trim()) {
+            return;
+          }
+
+          const chunk = transcript.trim();
+
+          if (isFinal) {
+            if (lastFinalChunkRef.current !== chunk) {
+              transcriptFinalPartsRef.current.push(chunk);
+              lastFinalChunkRef.current = chunk;
+            }
+            transcriptInterimRef.current = '';
+          } else {
+            transcriptInterimRef.current = chunk;
+          }
+
+          const finalPrefix = transcriptFinalPartsRef.current.join(' ').trim();
+          const currentTranscript = `${finalPrefix}${transcriptInterimRef.current ? `${finalPrefix ? ' ' : ''}${transcriptInterimRef.current}` : ''}`.trim();
+
+          // Keep the UI live while the user speaks.
+          setLiveTranscript(currentTranscript);
+
+          if (transcriptCommitTimerRef.current) {
+            window.clearTimeout(transcriptCommitTimerRef.current);
+          }
+
+          const tryCommitTranscript = () => {
+            const now = Date.now();
+            const recentlyActive = lastVoiceActivityTimeRef.current > 0
+              && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
+            const userStillSpeaking = isUserSpeakingRef.current || recentlyActive;
+
+            if (userStillSpeaking) {
+              transcriptCommitTimerRef.current = window.setTimeout(tryCommitTranscript, TRANSCRIPT_COMMIT_RECHECK_MS);
+              return;
+            }
+
+            const finalPrefix = transcriptFinalPartsRef.current.join(' ').trim();
+            if (!finalPrefix) {
+              transcriptCommitTimerRef.current = window.setTimeout(tryCommitTranscript, TRANSCRIPT_COMMIT_RECHECK_MS);
+              return;
+            }
+
+            const finalTranscript = finalPrefix;
+            transcriptCommitTimerRef.current = null;
+
+            if (!finalTranscript || finalTranscript === lastCommittedTranscriptRef.current) {
+              return;
+            }
+
+            lastCommittedTranscriptRef.current = finalTranscript;
+            setLiveAIResponse('');
+            pushConversationEntry('user', finalTranscript);
+            lastInteractionTimeRef.current = Date.now();
+            transcriptionInputEnabledRef.current = true;
+            hasCompletedAudioTurnRef.current = true;
+            sentAudioChunksInCurrentTurnRef.current = 0;
+            isUserSpeakingRef.current = false;
+            wasUserSpeakingRef.current = false;
+
+            geminiServiceRef.current?.sendUserTranscript(finalTranscript);
+            transcriptFinalPartsRef.current = [];
+            transcriptInterimRef.current = '';
+            lastFinalChunkRef.current = '';
+          };
+
+          transcriptCommitTimerRef.current = window.setTimeout(tryCommitTranscript, TRANSCRIPT_COMMIT_DEBOUNCE_MS);
+        },
+        onListeningChange: (isListening) => {
+          if (isMicMutedRef.current) {
+            return;
+          }
+
+          setEmoState(prev => {
+            if (prev.isSpeaking) {
+              return prev;
+            }
+
+            return { ...prev, isListening };
+          });
+        },
+        onError: (message) => {
+          console.warn('[SpeechTranscription]', message);
+          transcriptionInputEnabledRef.current = false;
+        }
+      });
+    }
+
+    const started = await speechTranscriptionRef.current.start();
+    transcriptionInputEnabledRef.current = started;
+    return started;
+  }, []);
+
+  const stopSpeechTranscription = useCallback(() => {
+    transcriptionInputEnabledRef.current = false;
+    transcriptFinalPartsRef.current = [];
+    transcriptInterimRef.current = '';
+    lastFinalChunkRef.current = '';
+    lastCommittedTranscriptRef.current = '';
+    if (transcriptCommitTimerRef.current) {
+      window.clearTimeout(transcriptCommitTimerRef.current);
+      transcriptCommitTimerRef.current = null;
+    }
+    speechTranscriptionRef.current?.stop();
+  }, []);
+
+  const pushConversationEntry = useCallback((role: 'user' | 'ai', text: string) => {
+    const trimmed = text.trim();
+    if (!trimmed) {
+      return;
+    }
+
+    setConversationFeed(prev => {
+      const next = [...prev, {
+        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
+        role,
+        text: trimmed
+      }];
+
+      return next.slice(-conversationFeedLimit);
+    });
   }, []);
 
   // Synthetic Voice Tester for Settings
@@ -586,7 +743,7 @@ const App: React.FC = () => {
           const STREAM_SILENCE_TAIL_MS = 350;
           const withinStreamTail = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < STREAM_SILENCE_TAIL_MS);
 
-          if (geminiServiceRef.current && (isSignalAboveNoise || withinStreamTail)) {
+          if (!transcriptionInputEnabledRef.current && geminiServiceRef.current && (isSignalAboveNoise || withinStreamTail)) {
             geminiServiceRef.current.sendAudioChunk(downsampledData);
             hasCompletedAudioTurnRef.current = false;
             sentAudioChunksInCurrentTurnRef.current += 1;
@@ -614,7 +771,7 @@ const App: React.FC = () => {
               const userJustStopped = wasUserSpeakingRef.current && !speakingTurnActive;
               if (userJustStopped) {
                 isThinking = true;
-                if (geminiServiceRef.current && !hasCompletedAudioTurnRef.current) {
+                if (!transcriptionInputEnabledRef.current && geminiServiceRef.current && !hasCompletedAudioTurnRef.current) {
                   if (sentAudioChunksInCurrentTurnRef.current >= 3) {
                     console.log(`[App] Completing audio turn after ${Math.round(timeSinceVoice)}ms silence (chunks=${sentAudioChunksInCurrentTurnRef.current})`);
                     geminiServiceRef.current.completeAudioTurn();
@@ -749,6 +906,15 @@ const App: React.FC = () => {
 
           playAudioBuffer(buffer);
         },
+        onModelText: (text) => {
+          const cleanText = text.trim();
+          if (!cleanText) {
+            return;
+          }
+
+          setLiveAIResponse(cleanText);
+          pushConversationEntry('ai', cleanText);
+        },
         onFaceUpdate: (emotion, config) => {
           applyFaceUpdateSmoothly(emotion, config);
         },
@@ -865,6 +1031,8 @@ const App: React.FC = () => {
       await gemini.connect();
       geminiServiceRef.current = gemini;
 
+      await startSpeechTranscription();
+
       setEmoState(prev => ({ ...prev, isConnected: true, emotion: EmoEmotion.HAPPY, dynamicConfig: { label: 'HAPPY' } }));
       setTimeout(() => {
         setEmoState(prev => prev.isConnected ? ({ ...prev, emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } }) : prev);
@@ -898,6 +1066,11 @@ const App: React.FC = () => {
     setIsCameraStreaming(false);
 
     if (geminiServiceRef.current) geminiServiceRef.current.disconnect();
+    stopSpeechTranscription();
+    if (speechTranscriptionRef.current) {
+      speechTranscriptionRef.current.destroy();
+      speechTranscriptionRef.current = null;
+    }
     if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
     if (audioContextRef.current) audioContextRef.current.close();
     if (inputProcessorRef.current) inputProcessorRef.current.disconnect();
@@ -911,6 +1084,18 @@ const App: React.FC = () => {
     sentAudioChunksInCurrentTurnRef.current = 0;
     pendingAIAudioBuffersRef.current = [];
     lastVoiceActivityTimeRef.current = 0;
+    transcriptionInputEnabledRef.current = false;
+    transcriptFinalPartsRef.current = [];
+    transcriptInterimRef.current = '';
+    lastFinalChunkRef.current = '';
+    lastCommittedTranscriptRef.current = '';
+    if (transcriptCommitTimerRef.current) {
+      clearTimeout(transcriptCommitTimerRef.current);
+      transcriptCommitTimerRef.current = null;
+    }
+    setConversationFeed([]);
+    setLiveTranscript('');
+    setLiveAIResponse('');
     setEmoState({
       emotion: EmoEmotion.SLEEPY,
       isListening: false,
@@ -938,6 +1123,19 @@ const App: React.FC = () => {
 
   useEffect(() => { return () => endSession(); }, []);
 
+  useEffect(() => {
+    if (!emoState.isConnected || !geminiServiceRef.current) {
+      return;
+    }
+
+    if (isMicMuted) {
+      stopSpeechTranscription();
+      return;
+    }
+
+    void startSpeechTranscription();
+  }, [emoState.isConnected, isMicMuted, startSpeechTranscription, stopSpeechTranscription]);
+
   const envKey = getEnvKey();
   const hasValidKey = (!!apiKey && apiKey.length > 20) || (!!envKey && envKey.length > 20);
 
@@ -957,6 +1155,7 @@ const App: React.FC = () => {
         onPlaybackError={handlePlaybackError}
       />
 
+      
       {emoState.musicState?.isActive && (
         <button
           onClick={(e) => {
@@ -1087,6 +1286,16 @@ const App: React.FC = () => {
                 {emoState.avoidanceEnabled !== undefined && (
                   <span className={`block text-center text-[9px] mt-1 ${emoState.avoidanceEnabled ? 'text-green-400' : 'text-gray-500'}`}>
                     {emoState.avoidanceEnabled ? '🛡️ PROTECTED' : '⚠️ MANUAL'}
+                  </span>
+                )}
+                {liveTranscript && (
+                  <span className="block text-center text-[11px] text-cyan-400/90 mt-3 font-semibold tracking-wide">
+                    You: {liveTranscript}
+                  </span>
+                )}
+                {liveAIResponse && (
+                  <span className="block text-center text-[11px] text-violet-400/90 mt-1 font-semibold tracking-wide">
+                    Cattech: {liveAIResponse}
                   </span>
                 )}
               </>
