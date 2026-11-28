@@ -2,13 +2,13 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { CatTechFace } from './components/CatTechFace';
 import { GeminiLiveService } from './services/geminiLiveService';
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig } from './types';
-import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, Key, X, Eye, EyeOff, Trash2, Camera, CameraOff, Square, Volume2, Zap, PlayCircle, MessageSquare } from 'lucide-react';
+import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Square, Volume2, PlayCircle } from 'lucide-react';
 import { downsampleBuffer } from './utils/audioUtils';
 import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
 import { searchTrack } from './services/musicSearchService';
 import { EdgeDetectionService } from './services/edgeDetection';
-import { SpeechTranscriptionService } from './services/speechTranscriptionService';
+import { AnimatePresence, motion } from 'framer-motion';
 
 const App: React.FC = () => {
   const [emoState, setEmoState] = useState<EmoState>({
@@ -32,58 +32,53 @@ const App: React.FC = () => {
 
   // Voice Configuration State
   const [voiceConfig, setVoiceConfig] = useState<VoiceConfig>(() => {
-    const saved = localStorage.getItem("cattech_voice_config");
-    return saved ? JSON.parse(saved) : {
+    const fallback: VoiceConfig = {
       pitch: 1.0,      // Default human-like
       timbre: 0,       // Default neutral
       robotic: 0.0,    // Default no effect
       scramble: 0.0    // Default clean
     };
+    try {
+      const saved = localStorage.getItem("cattech_voice_config");
+      return saved ? { ...fallback, ...JSON.parse(saved) } : fallback;
+    } catch {
+      return fallback;
+    }
   });
 
   // Persist Voice Config
   useEffect(() => {
-    localStorage.setItem("cattech_voice_config", JSON.stringify(voiceConfig));
+    try {
+      localStorage.setItem("cattech_voice_config", JSON.stringify(voiceConfig));
+    } catch {
+      // Ignore storage errors
+    }
   }, [voiceConfig]);
 
   const [isConnecting, setIsConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [isRealMode, setIsRealMode] = useState(false);
   const [showSettings, setShowSettings] = useState(false);
-  const [showKey, setShowKey] = useState(false);
+  const [confirmClearMemory, setConfirmClearMemory] = useState(false);
+  const [memoryClearedNotice, setMemoryClearedNotice] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
-
-  const [apiKey, setApiKey] = useState<string>(() => {
-    const stored = localStorage.getItem("gemini_api_key") || "";
-    // Clear garbage keys left from testing
-    const isValid = stored.length > 20
-      && stored !== 'undefined'
-      && /^[A-Za-z0-9_\-]+$/.test(stored);
-    if (!isValid && stored) {
-      localStorage.removeItem("gemini_api_key");
-      return "";
-    }
-    return stored;
-  });
   const [isRobotConnected, setIsRobotConnected] = useState(false);
   const [avoidanceEnabled, setAvoidanceEnabled] = useState(true);
   const [autonomousMotionEnabled, setAutonomousMotionEnabled] = useState(true);
   const [enableCamera, setEnableCamera] = useState(true);
   const [isCameraStreaming, setIsCameraStreaming] = useState(false);
-  const [conversationFeed, setConversationFeed] = useState<Array<{
-    id: string;
-    role: 'user' | 'ai';
-    text: string;
-  }>>([]);
   const [liveTranscript, setLiveTranscript] = useState('');
   const [liveAIResponse, setLiveAIResponse] = useState('');
+  const [isAudioBlocked, setIsAudioBlocked] = useState(false);
 
   const audioContextRef = useRef<AudioContext | null>(null);
+  const outputAudioContextRef = useRef<AudioContext | null>(null);
   const bluetoothRobotRef = useRef<BluetoothRobotService | null>(null);
   const geminiServiceRef = useRef<GeminiLiveService | null>(null);
-  const speechTranscriptionRef = useRef<SpeechTranscriptionService | null>(null);
   const nextStartTimeRef = useRef<number>(0);
   const audioSourcesRef = useRef<AudioBufferSourceNode[]>([]);
+  const pendingOutputBuffersRef = useRef<AudioBuffer[]>([]);
+  const isResumingOutputRef = useRef<boolean>(false);
+  const speakingWatchdogTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const analyzerRef = useRef<AnalyserNode | null>(null);
   const inputProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -98,8 +93,13 @@ const App: React.FC = () => {
   const musicModeRef = useRef<'original' | 'karaoke'>('original');
   const voiceConfigRef = useRef<VoiceConfig>(voiceConfig);
   const isAISpeakingRef = useRef<boolean>(false);
+  const echoCooldownUntilRef = useRef<number>(0);
+  const isSessionStartingOrActiveRef = useRef<boolean>(false);
   const lastFaceUpdateAtRef = useRef<number>(0);
-  const pendingFaceUpdateTimerRef = useRef<any>(null);
+  const pendingFaceUpdateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const emotionSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastAudioResumeAttemptRef = useRef<number>(0);
+  const manualActiveDirRef = useRef<string | null>(null);
 
   const lastVolumeUpdateRef = useRef<number>(0);
   const isMicMutedRef = useRef(false);
@@ -109,25 +109,12 @@ const App: React.FC = () => {
   const lastInteractionTimeRef = useRef<number>(Date.now());
   const isUserSpeakingRef = useRef<boolean>(false);
   const wasUserSpeakingRef = useRef<boolean>(false);
-  const pendingAIAudioBuffersRef = useRef<AudioBuffer[]>([]);
-  const isHoldingAIResponseRef = useRef<boolean>(false);
   const SILENCE_TIMEOUT = 3000;
-  const RESPONSE_RELEASE_DELAY_MS = 450;
   const TURN_END_SILENCE_MS = 1100;
-  const TRANSCRIPT_COMMIT_DEBOUNCE_MS = 520;
-  const TRANSCRIPT_COMMIT_RECHECK_MS = 180;
+  const ECHO_TAIL_GUARD_MS = 650;
   const SPEECH_START_DEBOUNCE = 150;
   const speechStartTimeRef = useRef<number>(0);
   const noiseFloorRef = useRef<number>(0.01);
-  const hasCompletedAudioTurnRef = useRef<boolean>(false);
-  const sentAudioChunksInCurrentTurnRef = useRef<number>(0);
-  const transcriptionInputEnabledRef = useRef<boolean>(false);
-  const transcriptFinalPartsRef = useRef<string[]>([]);
-  const transcriptInterimRef = useRef<string>('');
-  const lastFinalChunkRef = useRef<string>('');
-  const transcriptCommitTimerRef = useRef<number | null>(null);
-  const lastCommittedTranscriptRef = useRef<string>('');
-  const conversationFeedLimit = 6;
 
   // Autonomous Motion & Nap Refs
   const autoMoveTimeoutRef = useRef<any>(null);
@@ -138,12 +125,16 @@ const App: React.FC = () => {
   }, [voiceConfig]);
 
   useEffect(() => {
-    isAISpeakingRef.current = emoState.isSpeaking;
-  }, [emoState.isSpeaking]);
-
-  useEffect(() => {
     isMicMutedRef.current = isMicMuted;
   }, [isMicMuted]);
+
+  useEffect(() => {
+    if (!error) return;
+    const timer = setTimeout(() => {
+      setError(null);
+    }, 7000);
+    return () => clearTimeout(timer);
+  }, [error]);
 
   useEffect(() => {
     enableCameraRef.current = enableCamera;
@@ -230,111 +221,153 @@ const App: React.FC = () => {
     emoState.emotion
   ]);
 
-  const handleApiKeyChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const val = e.target.value.trim();
-    setApiKey(val);
-    localStorage.setItem("gemini_api_key", val);
-  };
 
-  const getEnvKey = () => {
-    return (import.meta as any).env?.VITE_GEMINI_API_KEY;
-  };
+  const clearEmotionSettleTimer = useCallback(() => {
+    if (emotionSettleTimerRef.current) {
+      clearTimeout(emotionSettleTimerRef.current);
+      emotionSettleTimerRef.current = null;
+    }
+  }, []);
 
-  const playAudioBuffer = useCallback(async (buffer: AudioBuffer) => {
-    if (!audioContextRef.current || audioContextRef.current.state === 'closed') {
-      // Init context if needed (rare case if called from test button before start)
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      audioContextRef.current = new AudioContextClass();
+  const scheduleEmotionSettle = useCallback((emotionHint?: EmoEmotion) => {
+    clearEmotionSettleTimer();
+    const delayMs = emotionHint === EmoEmotion.SAD ? 5500 : 3800;
+
+    emotionSettleTimerRef.current = setTimeout(() => {
+      emotionSettleTimerRef.current = null;
+      setEmoState(prev => {
+        if (
+          !prev.isConnected ||
+          prev.isSpeaking ||
+          prev.isThinking ||
+          prev.musicState?.isActive ||
+          prev.emotion === EmoEmotion.NEUTRAL ||
+          prev.emotion === EmoEmotion.SLEEPY ||
+          prev.emotion === EmoEmotion.NAP
+        ) {
+          return prev;
+        }
+        return {
+          ...prev,
+          emotion: EmoEmotion.NEUTRAL,
+          dynamicConfig: { label: 'NEUTRAL' }
+        };
+      });
+    }, delayMs);
+  }, [clearEmotionSettleTimer]);
+
+  const ensureOutputAudioContext = useCallback((): AudioContext => {
+    const existing = outputAudioContextRef.current;
+    if (existing && existing.state !== 'closed') {
+      return existing;
     }
 
-    const ctx = audioContextRef.current;
+    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
+    let outCtx: AudioContext;
+    try {
+      outCtx = new AudioContextClass({ sampleRate: 24000 });
+    } catch {
+      outCtx = new AudioContextClass();
+    }
+    outputAudioContextRef.current = outCtx;
+    return outCtx;
+  }, []);
+
+  const unlockOutputAudio = useCallback(async (outCtx?: AudioContext) => {
+    const ctx = outCtx || ensureOutputAudioContext();
+    if (ctx.state === 'closed') return false;
+
     if (ctx.state === 'suspended') {
       try {
         await ctx.resume();
-      } catch (error) {
-        console.warn('[App] Failed to resume audio context', error);
-        return;
+      } catch (err) {
+        console.warn('[App] Output audio context resume blocked until user tap', err);
       }
     }
 
+    if (ctx.state === 'running') {
+      setIsAudioBlocked(false);
+      // Play a 1-sample silent buffer to ensure Safari/Chrome audio output stays unlocked
+      try {
+        const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
+        const silentSrc = ctx.createBufferSource();
+        silentSrc.buffer = silent;
+        silentSrc.connect(ctx.destination);
+        silentSrc.start(0);
+      } catch {
+        // Ignore unlock helper errors
+      }
+      return true;
+    }
+
+    setIsAudioBlocked(true);
+    return false;
+  }, [ensureOutputAudioContext]);
+
+  const scheduleBufferOnOutputCtx = useCallback((ctx: AudioContext, buffer: AudioBuffer) => {
+    if (!buffer || buffer.length === 0 || ctx.state !== 'running') return;
+
+    clearEmotionSettleTimer();
+    isAISpeakingRef.current = true;
+    isUserSpeakingRef.current = false;
+
     const now = ctx.currentTime;
     const isStartOfResponse = audioSourcesRef.current.length === 0;
-    const BRIDGE_DURATION = 0.03; // Keep a tiny bridge to avoid audio clicks while feeling immediate
+    const BRIDGE_DURATION = 0.03; // Tiny audio buffer lead-in to avoid clicks
     const MAX_GAP_TOLERANCE = 0.1; // 100ms tolerance to consider chunks consecutive
 
     if (isStartOfResponse) {
-      // If the last scheduled time is recent, don't add another bridge delay
       if (nextStartTimeRef.current > now - MAX_GAP_TOLERANCE) {
-        // Keep flowing from last scheduled time
         if (nextStartTimeRef.current < now) nextStartTimeRef.current = now;
       } else {
-        // Truly a new response start or a long silence
         nextStartTimeRef.current = now + BRIDGE_DURATION;
       }
-
-      setEmoState(prev => ({ ...prev, isThinking: true, isListening: false, isSpeaking: false }));
-
-      setTimeout(() => {
-        setEmoState(prev => {
-          if (prev.isThinking) {
-            isUserSpeakingRef.current = false;
-            return { ...prev, isThinking: false, isSpeaking: true };
-          }
-          return prev;
-        });
-      }, BRIDGE_DURATION * 1000);
-    } else {
-      setEmoState(prev => {
-        if (!prev.isSpeaking) return { ...prev, isSpeaking: true, isListening: false, isThinking: false };
-        return prev;
-      });
+    } else if (nextStartTimeRef.current < now) {
+      nextStartTimeRef.current = now;
     }
 
     // USE VOICE CONFIG
     const config = voiceConfigRef.current;
+    const safePitch = Math.max(0.5, Math.min(2.0, Number(config.pitch) || 1.0));
+    const safeTimbre = Math.max(-12, Math.min(12, Number(config.timbre) || 0));
+    const safeRobotic = Math.max(0, Math.min(0.95, Number(config.robotic) || 0));
 
     const source = ctx.createBufferSource();
     source.buffer = buffer;
 
     // 1. PITCH / SPEED
-    source.playbackRate.value = config.pitch;
+    source.playbackRate.value = safePitch;
 
     // 2. TIMBRE (EQ)
     const eq = ctx.createBiquadFilter();
     eq.type = 'highshelf';
-    eq.frequency.value = 8000; // Shifted higher for cleaner sparkle
-    eq.gain.value = Math.min(12, config.timbre); // CAPPED at +12dB to prevent digital clipping/cracking
+    eq.frequency.value = 8000;
+    eq.gain.value = safeTimbre;
 
     source.connect(eq);
 
     // 3. ROBOTIC EFFECT & MIXING
     let lastNode: AudioNode = eq;
 
-    if (config.robotic > 0) {
+    if (safeRobotic > 0) {
       const delay = ctx.createDelay();
-      delay.delayTime.value = 0.010; // 10ms for metallic resonance
+      delay.delayTime.value = 0.010;
 
       const feedback = ctx.createGain();
-      feedback.gain.value = Math.min(0.8, config.robotic * 0.85); // LOWER feedback cap to prevent oscillation/cracking
+      feedback.gain.value = Math.min(0.8, safeRobotic * 0.85);
 
       const wetGain = ctx.createGain();
-      wetGain.gain.value = config.robotic; // 0.0 to 1.0
+      wetGain.gain.value = safeRobotic;
 
       const dryGain = ctx.createGain();
       dryGain.gain.value = 1.0;
 
-      // Split
       eq.connect(dryGain);
       eq.connect(delay);
-
-      // Delay Loop
       delay.connect(feedback);
       feedback.connect(delay);
-
-      // Output
       delay.connect(wetGain);
 
-      // Merge
       const master = ctx.createGain();
       dryGain.connect(master);
       wetGain.connect(master);
@@ -344,202 +377,163 @@ const App: React.FC = () => {
 
     lastNode.connect(ctx.destination);
 
-    source.start(nextStartTimeRef.current);
-    // Adjustment for duration based on pitch/speed
-    const scaledDuration = buffer.duration / config.pitch;
+    try {
+      source.start(nextStartTimeRef.current);
+    } catch (err) {
+      console.error('[App] Failed to start audio source:', err);
+      if (audioSourcesRef.current.length === 0) {
+        isAISpeakingRef.current = false;
+        setEmoState(prev => ({ ...prev, isSpeaking: false, isThinking: false, isListening: true }));
+      }
+      return;
+    }
+
+    setEmoState(prev => {
+      if (prev.isSpeaking && !prev.isListening && !prev.isThinking) {
+        return prev;
+      }
+      return { ...prev, isSpeaking: true, isListening: false, isThinking: false };
+    });
+
+    const scaledDuration = buffer.duration / safePitch;
     nextStartTimeRef.current += scaledDuration;
 
+    const remainingPlaybackMs = Math.max(0, (nextStartTimeRef.current - ctx.currentTime) * 1000);
+    echoCooldownUntilRef.current = Math.max(
+      echoCooldownUntilRef.current,
+      Date.now() + remainingPlaybackMs + ECHO_TAIL_GUARD_MS
+    );
+
     audioSourcesRef.current.push(source);
+
+    if (speakingWatchdogTimerRef.current) {
+      clearTimeout(speakingWatchdogTimerRef.current);
+    }
+    speakingWatchdogTimerRef.current = setTimeout(() => {
+      speakingWatchdogTimerRef.current = null;
+      if (audioSourcesRef.current.length > 0 && ctx.currentTime >= nextStartTimeRef.current - 0.05) {
+        audioSourcesRef.current = [];
+        isAISpeakingRef.current = false;
+        setEmoState(prev => {
+          scheduleEmotionSettle(prev.emotion);
+          return { ...prev, isSpeaking: false, isThinking: false, isListening: true };
+        });
+      }
+    }, remainingPlaybackMs + 700);
 
     source.onended = () => {
       audioSourcesRef.current = audioSourcesRef.current.filter(s => s !== source);
       if (audioSourcesRef.current.length === 0) {
-        setEmoState(prev => ({ ...prev, isSpeaking: false, isListening: true }));
+        if (speakingWatchdogTimerRef.current) {
+          clearTimeout(speakingWatchdogTimerRef.current);
+          speakingWatchdogTimerRef.current = null;
+        }
+        isAISpeakingRef.current = false;
+        echoCooldownUntilRef.current = Math.max(
+          echoCooldownUntilRef.current,
+          Date.now() + ECHO_TAIL_GUARD_MS
+        );
+        setEmoState(prev => {
+          scheduleEmotionSettle(prev.emotion);
+          return { ...prev, isSpeaking: false, isThinking: false, isListening: true };
+        });
         isUserSpeakingRef.current = false;
         lastVoiceActivityTimeRef.current = 0;
       }
     };
-  }, []);
+  }, [clearEmotionSettleTimer, scheduleEmotionSettle]);
 
-  const startSpeechTranscription = useCallback(async () => {
-    if (!SpeechTranscriptionService.isSupported() || !streamRef.current || isMicMutedRef.current) {
-      transcriptionInputEnabledRef.current = false;
-      return false;
+  const flushPendingOutputBuffers = useCallback(() => {
+    const ctx = outputAudioContextRef.current;
+    if (!ctx || ctx.state !== 'running') return;
+    setIsAudioBlocked(false);
+    while (pendingOutputBuffersRef.current.length > 0) {
+      const nextBuf = pendingOutputBuffersRef.current.shift();
+      if (nextBuf) {
+        scheduleBufferOnOutputCtx(ctx, nextBuf);
+      }
     }
+  }, [scheduleBufferOnOutputCtx]);
 
-    if (!speechTranscriptionRef.current) {
-      speechTranscriptionRef.current = new SpeechTranscriptionService({
-        onTranscript: (transcript, isFinal) => {
-          if (!transcript.trim()) {
-            return;
-          }
+  const playAudioBuffer = useCallback((buffer: AudioBuffer) => {
+    if (!buffer || buffer.length === 0) return;
 
-          const chunk = transcript.trim();
+    const ctx = ensureOutputAudioContext();
+    if (ctx.state === 'closed') return;
 
-          if (isFinal) {
-            if (lastFinalChunkRef.current !== chunk) {
-              transcriptFinalPartsRef.current.push(chunk);
-              lastFinalChunkRef.current = chunk;
+    if (ctx.state === 'suspended') {
+      // Queue instead of moving lips silently while AudioContext is suspended
+      if (pendingOutputBuffersRef.current.length >= 64) {
+        pendingOutputBuffersRef.current.shift();
+      }
+      pendingOutputBuffersRef.current.push(buffer);
+
+      if (!isResumingOutputRef.current) {
+        isResumingOutputRef.current = true;
+        void ctx.resume()
+          .then(() => {
+            isResumingOutputRef.current = false;
+            if (ctx.state === 'running') {
+              flushPendingOutputBuffers();
+            } else {
+              setIsAudioBlocked(true);
             }
-            transcriptInterimRef.current = '';
-          } else {
-            transcriptInterimRef.current = chunk;
-          }
-
-          const finalPrefix = transcriptFinalPartsRef.current.join(' ').trim();
-          const currentTranscript = `${finalPrefix}${transcriptInterimRef.current ? `${finalPrefix ? ' ' : ''}${transcriptInterimRef.current}` : ''}`.trim();
-
-          // Keep the UI live while the user speaks.
-          setLiveTranscript(currentTranscript);
-
-          if (transcriptCommitTimerRef.current) {
-            window.clearTimeout(transcriptCommitTimerRef.current);
-          }
-
-          const tryCommitTranscript = () => {
-            const now = Date.now();
-            const recentlyActive = lastVoiceActivityTimeRef.current > 0
-              && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
-            const userStillSpeaking = isUserSpeakingRef.current || recentlyActive;
-
-            if (userStillSpeaking) {
-              transcriptCommitTimerRef.current = window.setTimeout(tryCommitTranscript, TRANSCRIPT_COMMIT_RECHECK_MS);
-              return;
-            }
-
-            const finalPrefix = transcriptFinalPartsRef.current.join(' ').trim();
-            if (!finalPrefix) {
-              transcriptCommitTimerRef.current = window.setTimeout(tryCommitTranscript, TRANSCRIPT_COMMIT_RECHECK_MS);
-              return;
-            }
-
-            const finalTranscript = finalPrefix;
-            transcriptCommitTimerRef.current = null;
-
-            if (!finalTranscript || finalTranscript === lastCommittedTranscriptRef.current) {
-              return;
-            }
-
-            lastCommittedTranscriptRef.current = finalTranscript;
-            setLiveAIResponse('');
-            pushConversationEntry('user', finalTranscript);
-            lastInteractionTimeRef.current = Date.now();
-            transcriptionInputEnabledRef.current = true;
-            hasCompletedAudioTurnRef.current = true;
-            sentAudioChunksInCurrentTurnRef.current = 0;
-            isUserSpeakingRef.current = false;
-            wasUserSpeakingRef.current = false;
-
-            geminiServiceRef.current?.sendUserTranscript(finalTranscript);
-            transcriptFinalPartsRef.current = [];
-            transcriptInterimRef.current = '';
-            lastFinalChunkRef.current = '';
-          };
-
-          transcriptCommitTimerRef.current = window.setTimeout(tryCommitTranscript, TRANSCRIPT_COMMIT_DEBOUNCE_MS);
-        },
-        onListeningChange: (isListening) => {
-          if (isMicMutedRef.current) {
-            return;
-          }
-
-          setEmoState(prev => {
-            if (prev.isSpeaking) {
-              return prev;
-            }
-
-            return { ...prev, isListening };
+          })
+          .catch(() => {
+            isResumingOutputRef.current = false;
+            setIsAudioBlocked(true);
           });
-        },
-        onError: (message) => {
-          console.warn('[SpeechTranscription]', message);
-          transcriptionInputEnabledRef.current = false;
-        }
-      });
-    }
-
-    const started = await speechTranscriptionRef.current.start();
-    transcriptionInputEnabledRef.current = started;
-    return started;
-  }, []);
-
-  const stopSpeechTranscription = useCallback(() => {
-    transcriptionInputEnabledRef.current = false;
-    transcriptFinalPartsRef.current = [];
-    transcriptInterimRef.current = '';
-    lastFinalChunkRef.current = '';
-    lastCommittedTranscriptRef.current = '';
-    if (transcriptCommitTimerRef.current) {
-      window.clearTimeout(transcriptCommitTimerRef.current);
-      transcriptCommitTimerRef.current = null;
-    }
-    speechTranscriptionRef.current?.stop();
-  }, []);
-
-  const pushConversationEntry = useCallback((role: 'user' | 'ai', text: string) => {
-    const trimmed = text.trim();
-    if (!trimmed) {
+      }
       return;
     }
 
-    setConversationFeed(prev => {
-      const next = [...prev, {
-        id: `${Date.now()}-${Math.random().toString(16).slice(2)}`,
-        role,
-        text: trimmed
-      }];
-
-      return next.slice(-conversationFeedLimit);
-    });
-  }, []);
+    if (pendingOutputBuffersRef.current.length > 0) {
+      flushPendingOutputBuffers();
+    }
+    scheduleBufferOnOutputCtx(ctx, buffer);
+  }, [ensureOutputAudioContext, flushPendingOutputBuffers, scheduleBufferOnOutputCtx]);
 
   // Synthetic Voice Tester for Settings
   const handleVoiceTest = useCallback((type: 'greeting' | 'chirp') => {
-    if (!audioContextRef.current) {
-      const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-      audioContextRef.current = new AudioContextClass();
-    }
-    const ctx = audioContextRef.current;
-    const sampleRate = ctx.sampleRate;
-    const duration = 0.5;
-    const frameCount = sampleRate * duration;
-    const buffer = ctx.createBuffer(1, frameCount, sampleRate);
-    const data = buffer.getChannelData(0);
+    const ctx = ensureOutputAudioContext();
+    void unlockOutputAudio(ctx).then(() => {
+      const sampleRate = ctx.sampleRate;
+      const duration = 0.5;
+      const frameCount = Math.floor(sampleRate * duration);
+      const buffer = ctx.createBuffer(1, frameCount, sampleRate);
+      const data = buffer.getChannelData(0);
 
-    for (let i = 0; i < frameCount; i++) {
-      const t = i / sampleRate;
-      if (type === 'greeting') {
-        // Simple sine sweep "Hello-ish" tone
-        const freq = 400 + (t > 0.25 ? 200 : 0) - (t * 100);
-        data[i] = Math.sin(t * freq * 2 * Math.PI) * 0.3;
-      } else {
-        // Robotic Chirp
-        const mod = Math.sin(t * 50 * 2 * Math.PI) * 200;
-        data[i] = Math.sin(t * (800 + mod) * 2 * Math.PI) * 0.3 * (1 - t / duration);
+      for (let i = 0; i < frameCount; i++) {
+        const t = i / sampleRate;
+        if (type === 'greeting') {
+          const freq = 400 + (t > 0.25 ? 200 : 0) - (t * 100);
+          data[i] = Math.sin(t * freq * 2 * Math.PI) * 0.3;
+        } else {
+          const mod = Math.sin(t * 50 * 2 * Math.PI) * 200;
+          data[i] = Math.sin(t * (800 + mod) * 2 * Math.PI) * 0.3 * (1 - t / duration);
+        }
       }
-    }
 
-    playAudioBuffer(buffer);
-  }, [playAudioBuffer]);
+      playAudioBuffer(buffer);
+    });
+  }, [ensureOutputAudioContext, playAudioBuffer, unlockOutputAudio]);
 
   const stopAudioPlayback = useCallback(() => {
+    clearEmotionSettleTimer();
+    if (speakingWatchdogTimerRef.current) {
+      clearTimeout(speakingWatchdogTimerRef.current);
+      speakingWatchdogTimerRef.current = null;
+    }
+    pendingOutputBuffersRef.current = [];
     audioSourcesRef.current.forEach(source => {
       try { source.stop(); } catch (e) { }
     });
     audioSourcesRef.current = [];
     nextStartTimeRef.current = 0;
+    isAISpeakingRef.current = false;
+    echoCooldownUntilRef.current = Date.now() + 250;
     setEmoState(prev => ({ ...prev, isSpeaking: false, isThinking: false }));
-  }, []);
-
-  const flushQueuedAIAudio = useCallback(() => {
-    if (pendingAIAudioBuffersRef.current.length === 0) return;
-    const queued = pendingAIAudioBuffersRef.current;
-    pendingAIAudioBuffersRef.current = [];
-    isHoldingAIResponseRef.current = false;
-    for (const chunk of queued) {
-      playAudioBuffer(chunk);
-    }
-  }, [playAudioBuffer]);
+  }, [clearEmotionSettleTimer]);
 
   const handleToggleCamera = useCallback(async (active: boolean) => {
     if (active && !enableCameraRef.current) {
@@ -563,14 +557,16 @@ const App: React.FC = () => {
           videoIntervalRef.current = setInterval(() => {
             if (canvasRef.current && videoRef.current && geminiServiceRef.current) {
               const context = canvasRef.current.getContext('2d');
-              if (context && videoRef.current.readyState === 4) {
+              if (context && videoRef.current.readyState >= 2 && videoRef.current.videoWidth > 0 && videoRef.current.videoHeight > 0) {
                 canvasRef.current.width = videoRef.current.videoWidth;
                 canvasRef.current.height = videoRef.current.videoHeight;
                 context.drawImage(videoRef.current, 0, 0);
 
                 const base64Data = canvasRef.current.toDataURL('image/jpeg', 0.5);
                 const cleanData = base64Data.split(',')[1];
-                geminiServiceRef.current.sendImageChunk(cleanData);
+                if (cleanData) {
+                  geminiServiceRef.current.sendImageChunk(cleanData);
+                }
               }
             }
           }, 1000);
@@ -591,6 +587,37 @@ const App: React.FC = () => {
       setIsCameraStreaming(false);
     }
   }, []);
+
+  const triggerHaptic = useCallback((pattern: number | number[]) => {
+    try {
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(pattern);
+      }
+    } catch {
+      // Ignore unsupported or blocked Vibration API calls
+    }
+  }, []);
+
+  const handleManualMoveStart = useCallback((direction: 'forward' | 'backward' | 'left' | 'right') => {
+    manualActiveDirRef.current = direction;
+    triggerHaptic(25);
+    void bluetoothRobotRef.current?.sendCommand(direction);
+  }, [triggerHaptic]);
+
+  const handleManualMoveEnd = useCallback((direction?: string) => {
+    if (direction && manualActiveDirRef.current !== direction) {
+      return;
+    }
+    manualActiveDirRef.current = null;
+    triggerHaptic(12);
+    void bluetoothRobotRef.current?.sendCommand('stop');
+  }, [triggerHaptic]);
+
+  const handleManualStop = useCallback(() => {
+    manualActiveDirRef.current = null;
+    triggerHaptic([20, 30, 20]);
+    void bluetoothRobotRef.current?.sendCommand('stop');
+  }, [triggerHaptic]);
 
   const handlePlaybackError = useCallback(() => {
     stopAudioPlayback();
@@ -613,66 +640,70 @@ const App: React.FC = () => {
   }, [stopAudioPlayback]);
 
   const startSession = async () => {
-    if (emoState.isConnected || isConnecting) return;
+    if (isSessionStartingOrActiveRef.current || emoState.isConnected || isConnecting) return;
+    isSessionStartingOrActiveRef.current = true;
 
     try {
       setIsConnecting(true);
       setError(null);
 
-      const envKey = getEnvKey();
-      const storedKey = localStorage.getItem("gemini_api_key") || "";
-
-      // SANITIZE: Remove any stored key that is clearly garbage
-      const isStoredKeyValid = storedKey.length > 20
-        && storedKey !== 'undefined'
-        && storedKey !== 'null'
-        && /^[A-Za-z0-9_\-]+$/.test(storedKey); // Gemini keys are alphanumeric
-
-      if (!isStoredKeyValid && storedKey) {
-        // Silently clear the bad key
-        localStorage.removeItem("gemini_api_key");
-        setApiKey("");
-      }
-
-      const effectiveKey = (isStoredKeyValid ? storedKey : null)
-        || envKey
-        || 'MOCK_KEY';
-
-      const isReal = effectiveKey !== 'MOCK_KEY'
-        && effectiveKey !== 'undefined'
-        && effectiveKey.length > 20;
-
-      setIsRealMode(isReal);
-      if (!isReal && !apiKey)
-        setShowSettings(true);
-
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       const ctx = new AudioContextClass();
       audioContextRef.current = ctx;
+
+      // Initialize & unlock dedicated 24kHz playback AudioContext synchronously inside user click
+      const outCtx = ensureOutputAudioContext();
+      void unlockOutputAudio(outCtx);
 
       if (ctx.state === 'suspended') {
         await ctx.resume();
       }
 
-      let stream;
+      let stream: MediaStream;
       try {
-        const constraints: MediaStreamConstraints = {
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-            channelCount: 1,
-            sampleRate: 48000
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+              sampleRate: 48000
+            }
+          });
+        } catch (constraintErr: any) {
+          if (constraintErr?.name === 'NotAllowedError' || constraintErr?.name === 'PermissionDeniedError') {
+            throw constraintErr;
           }
-        };
-
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: {
+                echoCancellation: true,
+                noiseSuppression: true,
+                autoGainControl: true
+              }
+            });
+          } catch (basicErr: any) {
+            if (basicErr?.name === 'NotAllowedError' || basicErr?.name === 'PermissionDeniedError') {
+              throw basicErr;
+            }
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          }
+        }
         streamRef.current = stream;
-
-      } catch (err) {
+      } catch (err: any) {
         console.warn("Media access failed.", err);
-        if (isReal) throw new Error("Microphone access is required for Real Mode.");
+        if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
+          throw new Error("Microphone permission denied. Please allow microphone access.");
+        }
+        if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+          throw new Error("No microphone found on this device.");
+        }
+        throw new Error("Microphone access is required.");
       }
+
+      // Re-verify output audio context wasn't suspended by mic permission / route change
+      await unlockOutputAudio(outCtx);
 
       if (stream) {
         const analyzer = ctx.createAnalyser();
@@ -696,7 +727,15 @@ const App: React.FC = () => {
         const processor = ctx.createScriptProcessor(4096, 1, 1);
 
         processor.onaudioprocess = (e) => {
-          if (ctx.state === 'suspended') ctx.resume();
+          if (!isSessionStartingOrActiveRef.current) return;
+          if (ctx.state === 'closed') return;
+          if (ctx.state === 'suspended') {
+            const nowMs = Date.now();
+            if (nowMs - lastAudioResumeAttemptRef.current > 1000) {
+              lastAudioResumeAttemptRef.current = nowMs;
+              void ctx.resume().catch(() => {});
+            }
+          }
 
           if (isMicMutedRef.current) return;
 
@@ -709,8 +748,12 @@ const App: React.FC = () => {
           for (let i = 0; i < inputData.length; i += 10) sum += inputData[i] * inputData[i];
           const rms = Math.sqrt(sum / (inputData.length / 10));
 
-          // Half-duplex guard: avoid feeding AI output back into ASR input.
-          if (isAISpeakingRef.current || audioSourcesRef.current.length > 0) {
+          // Half-duplex + echo-tail guard: prevent AI playback & speaker tail from feeding back into mic ASR.
+          if (
+            isAISpeakingRef.current ||
+            audioSourcesRef.current.length > 0 ||
+            now < echoCooldownUntilRef.current
+          ) {
             speechStartTimeRef.current = 0;
             isUserSpeakingRef.current = false;
             wasUserSpeakingRef.current = false;
@@ -723,7 +766,7 @@ const App: React.FC = () => {
             noiseFloorRef.current = noiseFloorRef.current * 0.999 + rms * 0.001;
           }
 
-          const MIN_LOUDNESS_THRESHOLD = 0.015;
+          const MIN_LOUDNESS_THRESHOLD = 0.008;
           const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * 1.6);
           const isSignalAboveNoise = rms > dynamicThreshold;
 
@@ -740,13 +783,8 @@ const App: React.FC = () => {
             speechStartTimeRef.current = 0;
           }
 
-          const STREAM_SILENCE_TAIL_MS = 350;
-          const withinStreamTail = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < STREAM_SILENCE_TAIL_MS);
-
-          if (!transcriptionInputEnabledRef.current && geminiServiceRef.current && (isSignalAboveNoise || withinStreamTail)) {
+          if (geminiServiceRef.current) {
             geminiServiceRef.current.sendAudioChunk(downsampledData);
-            hasCompletedAudioTurnRef.current = false;
-            sentAudioChunksInCurrentTurnRef.current += 1;
           }
 
           if (now - lastVolumeUpdateRef.current > 50) {
@@ -756,7 +794,6 @@ const App: React.FC = () => {
               const withinSilenceWindow = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < SILENCE_TIMEOUT);
               const isListening = isSignalAboveNoise || withinSilenceWindow;
               const timeSinceVoice = now - lastVoiceActivityTimeRef.current;
-              const userLikelySpeaking = isUserSpeakingRef.current && (timeSinceVoice < RESPONSE_RELEASE_DELAY_MS);
               const speakingTurnActive = isUserSpeakingRef.current && (timeSinceVoice < TURN_END_SILENCE_MS);
 
               let isThinking = prev.isThinking;
@@ -771,20 +808,7 @@ const App: React.FC = () => {
               const userJustStopped = wasUserSpeakingRef.current && !speakingTurnActive;
               if (userJustStopped) {
                 isThinking = true;
-                if (!transcriptionInputEnabledRef.current && geminiServiceRef.current && !hasCompletedAudioTurnRef.current) {
-                  if (sentAudioChunksInCurrentTurnRef.current >= 3) {
-                    console.log(`[App] Completing audio turn after ${Math.round(timeSinceVoice)}ms silence (chunks=${sentAudioChunksInCurrentTurnRef.current})`);
-                    geminiServiceRef.current.completeAudioTurn();
-                    hasCompletedAudioTurnRef.current = true;
-                  }
-                }
-                // Mark end of this utterance only after sustained silence.
                 isUserSpeakingRef.current = false;
-                sentAudioChunksInCurrentTurnRef.current = 0;
-              }
-
-              if (userJustStopped) {
-                flushQueuedAIAudio();
               }
               wasUserSpeakingRef.current = speakingTurnActive;
 
@@ -854,7 +878,9 @@ const App: React.FC = () => {
       const applyFaceUpdateSmoothly = (emotion: EmoEmotion, config: DynamicFaceConfig) => {
         const now = Date.now();
         const elapsed = now - lastFaceUpdateAtRef.current;
-        const MIN_FACE_UPDATE_GAP_MS = 90;
+        const MIN_FACE_UPDATE_GAP_MS = 150;
+
+        clearEmotionSettleTimer();
 
         if (pendingFaceUpdateTimerRef.current) {
           clearTimeout(pendingFaceUpdateTimerRef.current);
@@ -867,6 +893,9 @@ const App: React.FC = () => {
             const sameLabel = (prev.dynamicConfig?.label || "") === (config?.label || "");
             if (sameEmotion && sameLabel) {
               return prev;
+            }
+            if (!isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
+              scheduleEmotionSettle(emotion);
             }
             return { ...prev, emotion, dynamicConfig: config };
           });
@@ -881,30 +910,19 @@ const App: React.FC = () => {
         pendingFaceUpdateTimerRef.current = setTimeout(commit, MIN_FACE_UPDATE_GAP_MS - elapsed);
       };
 
-      const gemini = new GeminiLiveService(effectiveKey, ctx, {
+      const gemini = new GeminiLiveService(outCtx, {
         onAudioData: (buffer) => {
           if (musicActiveRef.current && musicModeRef.current === 'original') {
             return;
           }
 
-          const now = Date.now();
-          const userLikelySpeaking = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < RESPONSE_RELEASE_DELAY_MS);
-          const shouldHoldForBargeIn = userLikelySpeaking && !hasCompletedAudioTurnRef.current;
-
-          if (shouldHoldForBargeIn) {
-            isHoldingAIResponseRef.current = true;
-            pendingAIAudioBuffersRef.current.push(buffer);
-            if (pendingAIAudioBuffersRef.current.length > 120) {
-              pendingAIAudioBuffersRef.current.shift();
-            }
-            return;
-          }
-
-          if (pendingAIAudioBuffersRef.current.length > 0) {
-            flushQueuedAIAudio();
-          }
-
           playAudioBuffer(buffer);
+        },
+        onInputTranscript: (text) => {
+          const cleanText = text.trim();
+          if (cleanText) {
+            setLiveTranscript(cleanText);
+          }
         },
         onModelText: (text) => {
           const cleanText = text.trim();
@@ -913,38 +931,35 @@ const App: React.FC = () => {
           }
 
           setLiveAIResponse(cleanText);
-          pushConversationEntry('ai', cleanText);
         },
         onFaceUpdate: (emotion, config) => {
           applyFaceUpdateSmoothly(emotion, config);
         },
         onInterrupted: () => {
           stopAudioPlayback();
-          sentAudioChunksInCurrentTurnRef.current = 0;
+          clearEmotionSettleTimer();
           setEmoState(prev => ({
             ...prev,
             isSpeaking: false,
             isThinking: false,
-            emotion: EmoEmotion.SURPRISED,
-            dynamicConfig: { label: 'SURPRISED' }
+            isListening: true,
+            emotion: prev.emotion === EmoEmotion.NAP ? EmoEmotion.NAP : EmoEmotion.NEUTRAL,
+            dynamicConfig: prev.emotion === EmoEmotion.NAP ? prev.dynamicConfig : { label: 'NEUTRAL' }
           }));
-          setTimeout(() => setEmoState(prev => ({
-            ...prev,
-            emotion: EmoEmotion.NEUTRAL,
-            dynamicConfig: { label: 'NEUTRAL' }
-          })), 1500);
         },
         onTurnComplete: () => {
-          const now = Date.now();
-          const userLikelySpeaking = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
-          const canFlushAfterTurn = hasCompletedAudioTurnRef.current || !userLikelySpeaking;
-          if (canFlushAfterTurn && pendingAIAudioBuffersRef.current.length > 0) {
-            console.log(`[App] Flushing ${pendingAIAudioBuffersRef.current.length} queued AI audio chunk(s) after turn complete`);
-            flushQueuedAIAudio();
-          }
+        },
+        onConnected: () => {
+          setError(null);
+        },
+        onDisconnected: () => {
+          endSession(undefined, true);
+        },
+        onError: (message: string) => {
+          setError(message);
         },
         onRobotControl: async (action: string, duration?: number) => {
-          if (bluetoothRobotRef.current && isRobotConnected) {
+          if (bluetoothRobotRef.current && bluetoothRobotRef.current.getConnectionStatus()) {
             console.log('[App] Robot command:', action);
             await bluetoothRobotRef.current.sendCommand(action);
 
@@ -985,7 +1000,7 @@ const App: React.FC = () => {
                 setEmoState(prev => ({
                   ...prev,
                   musicState: {
-                    ...prev.musicState!,
+                    ...(prev.musicState ?? { isActive: false }),
                     songName: track.title,
                     artist: track.artist,
                     coverArtUrl: track.coverUrl,
@@ -998,7 +1013,7 @@ const App: React.FC = () => {
                 setEmoState(prev => ({
                   ...prev,
                   musicState: {
-                    ...prev.musicState!,
+                    ...(prev.musicState ?? { isActive: false }),
                     songName: "Track Not Found",
                     artist: "Try another song",
                     audioUrl: undefined
@@ -1031,8 +1046,6 @@ const App: React.FC = () => {
       await gemini.connect();
       geminiServiceRef.current = gemini;
 
-      await startSpeechTranscription();
-
       setEmoState(prev => ({ ...prev, isConnected: true, emotion: EmoEmotion.HAPPY, dynamicConfig: { label: 'HAPPY' } }));
       setTimeout(() => {
         setEmoState(prev => prev.isConnected ? ({ ...prev, emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } }) : prev);
@@ -1040,16 +1053,44 @@ const App: React.FC = () => {
 
     } catch (e: any) {
       console.error(e);
-      if (audioContextRef.current) audioContextRef.current.close();
-      if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
+      isSessionStartingOrActiveRef.current = false;
+      if (inputProcessorRef.current) {
+        inputProcessorRef.current.onaudioprocess = null;
+        try { inputProcessorRef.current.disconnect(); } catch {}
+        inputProcessorRef.current = null;
+      }
+      if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+        void audioContextRef.current.close().catch(() => {});
+      }
+      audioContextRef.current = null;
+      if (outputAudioContextRef.current && outputAudioContextRef.current.state !== 'closed') {
+        void outputAudioContextRef.current.close().catch(() => {});
+      }
+      outputAudioContextRef.current = null;
+      pendingOutputBuffersRef.current = [];
+      if (speakingWatchdogTimerRef.current) {
+        clearTimeout(speakingWatchdogTimerRef.current);
+        speakingWatchdogTimerRef.current = null;
+      }
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(t => t.stop());
+        streamRef.current = null;
+      }
+      geminiServiceRef.current = null;
       setError(e.message || "Initialization failed.");
     } finally {
       setIsConnecting(false);
     }
   };
 
-  const endSession = (e?: React.MouseEvent) => {
+  const endSession = (e?: React.MouseEvent, preserveError = false) => {
     if (e) e.stopPropagation();
+    isSessionStartingOrActiveRef.current = false;
+    isAISpeakingRef.current = false;
+    echoCooldownUntilRef.current = 0;
+    if (!preserveError) {
+      setError(null);
+    }
 
     if (videoIntervalRef.current) clearInterval(videoIntervalRef.current);
     if (napCheckIntervalRef.current) clearInterval(napCheckIntervalRef.current);
@@ -1058,6 +1099,13 @@ const App: React.FC = () => {
       clearTimeout(pendingFaceUpdateTimerRef.current);
       pendingFaceUpdateTimerRef.current = null;
     }
+    if (speakingWatchdogTimerRef.current) {
+      clearTimeout(speakingWatchdogTimerRef.current);
+      speakingWatchdogTimerRef.current = null;
+    }
+    clearEmotionSettleTimer();
+    pendingOutputBuffersRef.current = [];
+    setIsAudioBlocked(false);
 
     if (videoStreamRef.current) {
       videoStreamRef.current.getTracks().forEach(t => t.stop());
@@ -1066,34 +1114,29 @@ const App: React.FC = () => {
     setIsCameraStreaming(false);
 
     if (geminiServiceRef.current) geminiServiceRef.current.disconnect();
-    stopSpeechTranscription();
-    if (speechTranscriptionRef.current) {
-      speechTranscriptionRef.current.destroy();
-      speechTranscriptionRef.current = null;
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
     }
-    if (streamRef.current) streamRef.current.getTracks().forEach(t => t.stop());
-    if (audioContextRef.current) audioContextRef.current.close();
-    if (inputProcessorRef.current) inputProcessorRef.current.disconnect();
+    if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+      void audioContextRef.current.close().catch(() => {});
+    }
+    audioContextRef.current = null;
+    if (outputAudioContextRef.current && outputAudioContextRef.current.state !== 'closed') {
+      void outputAudioContextRef.current.close().catch(() => {});
+    }
+    outputAudioContextRef.current = null;
+    if (inputProcessorRef.current) {
+      inputProcessorRef.current.onaudioprocess = null;
+      try { inputProcessorRef.current.disconnect(); } catch {}
+      inputProcessorRef.current = null;
+    }
 
     audioSourcesRef.current = [];
     geminiServiceRef.current = null;
     isUserSpeakingRef.current = false;
     wasUserSpeakingRef.current = false;
-    isHoldingAIResponseRef.current = false;
-    hasCompletedAudioTurnRef.current = false;
-    sentAudioChunksInCurrentTurnRef.current = 0;
-    pendingAIAudioBuffersRef.current = [];
     lastVoiceActivityTimeRef.current = 0;
-    transcriptionInputEnabledRef.current = false;
-    transcriptFinalPartsRef.current = [];
-    transcriptInterimRef.current = '';
-    lastFinalChunkRef.current = '';
-    lastCommittedTranscriptRef.current = '';
-    if (transcriptCommitTimerRef.current) {
-      clearTimeout(transcriptCommitTimerRef.current);
-      transcriptCommitTimerRef.current = null;
-    }
-    setConversationFeed([]);
     setLiveTranscript('');
     setLiveAIResponse('');
     setEmoState({
@@ -1123,26 +1166,23 @@ const App: React.FC = () => {
 
   useEffect(() => { return () => endSession(); }, []);
 
-  useEffect(() => {
-    if (!emoState.isConnected || !geminiServiceRef.current) {
+  const handleScreenTap = () => {
+    if (!emoState.isConnected && !isConnecting && !showSettings) {
+      void startSession();
       return;
     }
-
-    if (isMicMuted) {
-      stopSpeechTranscription();
-      return;
+    const outCtx = outputAudioContextRef.current;
+    if (outCtx && outCtx.state === 'suspended') {
+      void unlockOutputAudio(outCtx).then((ok) => {
+        if (ok) flushPendingOutputBuffers();
+      });
     }
-
-    void startSpeechTranscription();
-  }, [emoState.isConnected, isMicMuted, startSpeechTranscription, stopSpeechTranscription]);
-
-  const envKey = getEnvKey();
-  const hasValidKey = (!!apiKey && apiKey.length > 20) || (!!envKey && envKey.length > 20);
+  };
 
   return (
     <div
       className="w-screen h-screen bg-black overflow-hidden relative cursor-pointer select-none"
-      onClick={!emoState.isConnected && !isConnecting && !showSettings ? startSession : undefined}
+      onClick={handleScreenTap}
     >
       <div className={`w-full h-full transition-all duration-1000 ${emoState.isConnected ? 'opacity-100' : 'opacity-40'} ${emoState.musicState?.isActive ? 'scale-75' : ''} ${emoState.emotion === EmoEmotion.NAP ? 'opacity-40 grayscale-[0.5]' : ''}`}>
         <CatTechFace state={emoState} />
@@ -1178,7 +1218,6 @@ const App: React.FC = () => {
         </button>
       )}
 
-      <video ref={videoRef} className="hidden" muted playsInline />
       <canvas ref={canvasRef} className="hidden" />
 
       <video
@@ -1201,7 +1240,7 @@ const App: React.FC = () => {
                 <Mic className="w-6 h-6" />
                 <span>TAP SCREEN TO WAKE</span>
                 <span className="text-xs opacity-50 text-cyan-700 mt-2">
-                  {hasValidKey ? "SYSTEM READY (REAL)" : "SYSTEM READY (MOCK)"}
+                  SYSTEM READY
                 </span>
               </div>
             )}
@@ -1212,7 +1251,7 @@ const App: React.FC = () => {
       <div className="absolute top-6 right-6 z-50 flex gap-4 pointer-events-auto">
         <button
           onClick={(e) => { e.stopPropagation(); setShowSettings(prev => !prev); }}
-          className={`p-3 rounded-full transition-all duration-300 backdrop-blur-md border border-transparent hover:border-white/20 ${showSettings ? 'bg-cyan-500/20 text-cyan-400 border-cyan-500/50' : 'bg-white/5 text-white/50 hover:bg-white/10'} ${!hasValidKey ? 'animate-pulse ring-2 ring-cyan-500/50' : ''}`}
+          className={`p-3 rounded-full transition-all duration-300 backdrop-blur-md border border-transparent hover:border-white/20 ${showSettings ? 'bg-cyan-500/20 text-cyan-400 border-cyan-500/50' : 'bg-white/5 text-white/50 hover:bg-white/10'}`}
         >
           <Settings size={24} />
         </button>
@@ -1240,8 +1279,8 @@ const App: React.FC = () => {
         <>
           <div className="absolute top-6 left-6 z-50 text-cyan-500/40 flex items-center gap-2 pointer-events-none">
             <Activity size={16} />
-            <span className={`text-xs font-mono ${isRealMode ? "text-green-500" : "text-cyan-500"}`}>
-              {isRealMode ? "LIVE_REAL" : "LIVE_MOCK"}
+            <span className="text-xs font-mono text-green-500">
+              LIVE
             </span>
             {isRobotConnected && (
               <span className="ml-2 text-xs font-mono text-purple-400">🤖 BODY</span>
@@ -1316,9 +1355,26 @@ const App: React.FC = () => {
         </>
       )}
 
-      {showSettings && (
-        <div className="absolute inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in duration-200 p-4" onClick={() => setShowSettings(false)}>
-          <div className="bg-[#0a0a0a] border border-white/10 rounded-3xl w-[90%] max-w-md shadow-2xl relative flex flex-col max-h-[85vh] overflow-hidden" onClick={e => e.stopPropagation()}>
+      <AnimatePresence>
+        {showSettings && (
+          <motion.div
+            key="settings-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.2, ease: 'easeOut' }}
+            className="absolute inset-0 z-[60] flex items-center justify-center bg-black/60 backdrop-blur-sm p-4"
+            onClick={() => setShowSettings(false)}
+          >
+            <motion.div
+              key="settings-modal"
+              initial={{ opacity: 0, scale: 0.94, y: 14 }}
+              animate={{ opacity: 1, scale: 1, y: 0 }}
+              exit={{ opacity: 0, scale: 0.96, y: 10 }}
+              transition={{ type: 'spring', stiffness: 380, damping: 28 }}
+              className="bg-[#0a0a0a] border border-white/10 rounded-3xl w-[90%] max-w-md shadow-2xl relative flex flex-col max-h-[85vh] overflow-hidden"
+              onClick={e => e.stopPropagation()}
+            >
 
             <div className="flex justify-between items-center p-6 pb-4 border-b border-white/5 shrink-0 bg-[#0a0a0a] z-10">
               <h2 className="text-lg font-bold text-white flex items-center gap-2 tracking-wide">
@@ -1331,31 +1387,8 @@ const App: React.FC = () => {
 
             <div className="overflow-y-auto custom-scrollbar p-6 space-y-8">
 
-              {/* API Key */}
-              <div className="relative group">
-                <label className="block text-[10px] font-mono text-cyan-500/70 mb-2 uppercase tracking-widest font-semibold">Gemini API Key</label>
-                <div className="relative">
-                  <Key className="absolute left-4 top-1/2 -translate-y-1/2 text-white/20 w-4 h-4 group-focus-within:text-cyan-400 transition-colors" />
-                  <input
-                    type={showKey ? "text" : "password"}
-                    value={apiKey}
-                    onChange={handleApiKeyChange}
-                    placeholder={envKey ? "Using Env Key (Override here...)" : "Enter API Key to activate Real Mode"}
-                    className="w-full bg-white/5 border border-white/10 rounded-xl py-4 pl-12 pr-12 text-sm text-white focus:outline-none focus:border-cyan-500/50 focus:bg-white/10 transition-all font-mono shadow-inner"
-                    autoComplete="off"
-                    spellCheck="false"
-                  />
-                  <button
-                    onClick={() => setShowKey(!showKey)}
-                    className="absolute right-4 top-1/2 -translate-y-1/2 text-white/20 hover:text-white/60 transition-colors p-1"
-                  >
-                    {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-              </div>
-
               {/* VOICE SYNTHESIS SETTINGS */}
-              <div className="pt-6 border-t border-white/10">
+              <div>
                 <div className="flex items-center gap-2 mb-4 text-[10px] font-mono text-cyan-400 opacity-80 uppercase tracking-widest font-semibold">
                   <Volume2 size={12} />
                   <span>Voice Synthesis Engine</span>
@@ -1557,35 +1590,94 @@ const App: React.FC = () => {
               {/* Memory */}
               <div className="pt-6 border-t border-white/10">
                 <h3 className="text-[10px] font-mono text-cyan-500/70 mb-2 uppercase tracking-widest font-semibold">Memory Management</h3>
-                <button
-                  onClick={() => {
-                    if (window.confirm("Are you sure you want to clear all long-term memory? Cattech will forget everything you've told it.")) {
-                      localStorage.removeItem("cattech_memory");
-                      alert("Robot memory has been wiped.");
-                    }
-                  }}
-                  className="w-full bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20 py-3 rounded-xl text-xs font-mono flex items-center justify-center gap-2 transition-all group"
-                >
-                  <Trash2 size={14} className="group-hover:scale-110 transition-transform" />
-                  CLEAR ROBOT MEMORY
-                </button>
+                {confirmClearMemory ? (
+                  <div className="flex gap-2">
+                    <button
+                      onClick={() => {
+                        try {
+                          localStorage.removeItem("cattech_memory");
+                          localStorage.removeItem("cattech_recent_conversation");
+                        } catch {
+                          // Ignore storage errors
+                        }
+                        setConfirmClearMemory(false);
+                        setMemoryClearedNotice(true);
+                        setTimeout(() => setMemoryClearedNotice(false), 3000);
+                      }}
+                      className="flex-1 bg-red-500/20 border border-red-500/50 text-red-300 hover:bg-red-500/30 py-3 rounded-xl text-xs font-mono font-bold transition-all"
+                    >
+                      CONFIRM WIPE
+                    </button>
+                    <button
+                      onClick={() => setConfirmClearMemory(false)}
+                      className="px-4 bg-white/5 border border-white/10 text-white/70 hover:bg-white/10 py-3 rounded-xl text-xs font-mono transition-all"
+                    >
+                      CANCEL
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={() => setConfirmClearMemory(true)}
+                    className="w-full bg-red-500/10 border border-red-500/20 text-red-400 hover:bg-red-500/20 py-3 rounded-xl text-xs font-mono flex items-center justify-center gap-2 transition-all group"
+                  >
+                    <Trash2 size={14} className="group-hover:scale-110 transition-transform" />
+                    {memoryClearedNotice ? "ROBOT MEMORY WIPED" : "CLEAR ROBOT MEMORY"}
+                  </button>
+                )}
               </div>
             </div>
 
-          </div>
-        </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {isAudioBlocked && emoState.isConnected && !error && (
+        <button
+          onClick={() => {
+            const outCtx = outputAudioContextRef.current;
+            if (outCtx) {
+              void unlockOutputAudio(outCtx).then((ok) => {
+                if (ok) flushPendingOutputBuffers();
+              });
+            }
+          }}
+          className="absolute top-20 left-1/2 -translate-x-1/2 bg-cyan-950/90 text-cyan-200 px-5 py-2.5 rounded-xl text-xs font-mono tracking-wider border border-cyan-500/40 z-[70] shadow-xl flex items-center gap-2 backdrop-blur-md hover:bg-cyan-900/90 transition-colors"
+        >
+          <Volume2 size={14} className="text-cyan-400 animate-pulse" />
+          TAP ANYWHERE TO ENABLE SOUND
+        </button>
       )}
 
       {error && (
-        <div className="absolute top-20 left-1/2 -translate-x-1/2 bg-red-950/90 text-red-200 px-6 py-4 rounded-xl text-sm border border-red-500/30 z-[70] shadow-xl flex items-center gap-3 backdrop-blur-md">
-          <div className="w-2 h-2 bg-red-500 rounded-full animate-pulse"></div>
-          {error}
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className="absolute top-20 left-1/2 -translate-x-1/2 bg-red-950/90 text-red-200 px-5 py-3 rounded-xl text-sm border border-red-500/30 z-[70] shadow-xl flex items-center gap-3 backdrop-blur-md max-w-[90vw]"
+        >
+          <div className="w-2 h-2 bg-red-500 rounded-full animate-pulse shrink-0"></div>
+          <span className="truncate">{error}</span>
+          <button
+            onClick={() => setError(null)}
+            aria-label="Dismiss error"
+            className="text-red-300/70 hover:text-white transition-colors ml-1 shrink-0"
+          >
+            <X size={16} />
+          </button>
         </div>
       )}
 
-      {emoState.isConnected && isRobotConnected && (
-        <div className="absolute bottom-8 left-8 z-50 pointer-events-auto">
-          <div className="bg-black/80 backdrop-blur-md border border-purple-500/30 rounded-2xl p-4 shadow-2xl">
+      <AnimatePresence>
+        {emoState.isConnected && isRobotConnected && (
+          <motion.div
+            key="manual-override"
+            initial={{ opacity: 0, y: 20, scale: 0.92 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 16, scale: 0.94 }}
+            transition={{ type: 'spring', stiffness: 360, damping: 26 }}
+            className="absolute bottom-8 left-8 z-50 pointer-events-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="bg-black/80 backdrop-blur-md border border-purple-500/30 rounded-2xl p-4 shadow-2xl">
             <div className="text-[10px] text-purple-400 font-mono mb-3 uppercase tracking-widest text-center">
               Manual Override
             </div>
@@ -1593,10 +1685,13 @@ const App: React.FC = () => {
             <div className="grid grid-cols-3 gap-2 w-[140px]">
               <div></div>
               <button
-                onMouseDown={() => bluetoothRobotRef.current?.sendCommand('forward')}
-                onMouseUp={() => bluetoothRobotRef.current?.sendCommand('stop')}
-                onTouchStart={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('forward'); }}
-                onTouchEnd={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('stop'); }}
+                aria-label="Move forward"
+                onMouseDown={() => handleManualMoveStart('forward')}
+                onMouseUp={() => handleManualMoveEnd('forward')}
+                onMouseLeave={() => handleManualMoveEnd('forward')}
+                onTouchStart={(e) => { e.preventDefault(); handleManualMoveStart('forward'); }}
+                onTouchEnd={(e) => { e.preventDefault(); handleManualMoveEnd('forward'); }}
+                onTouchCancel={() => handleManualMoveEnd('forward')}
                 className="p-3 bg-purple-500/20 hover:bg-purple-500/40 rounded-lg border border-purple-500/30 transition-all active:scale-95"
               >
                 <div className="text-white text-xl">↑</div>
@@ -1604,25 +1699,32 @@ const App: React.FC = () => {
               <div></div>
 
               <button
-                onMouseDown={() => bluetoothRobotRef.current?.sendCommand('left')}
-                onMouseUp={() => bluetoothRobotRef.current?.sendCommand('stop')}
-                onTouchStart={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('left'); }}
-                onTouchEnd={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('stop'); }}
+                aria-label="Turn left"
+                onMouseDown={() => handleManualMoveStart('left')}
+                onMouseUp={() => handleManualMoveEnd('left')}
+                onMouseLeave={() => handleManualMoveEnd('left')}
+                onTouchStart={(e) => { e.preventDefault(); handleManualMoveStart('left'); }}
+                onTouchEnd={(e) => { e.preventDefault(); handleManualMoveEnd('left'); }}
+                onTouchCancel={() => handleManualMoveEnd('left')}
                 className="p-3 bg-purple-500/20 hover:bg-purple-500/40 rounded-lg border border-purple-500/30 transition-all active:scale-95"
               >
                 <div className="text-white text-xl">←</div>
               </button>
               <button
-                onClick={() => bluetoothRobotRef.current?.sendCommand('stop')}
+                aria-label="Stop movement"
+                onClick={handleManualStop}
                 className="p-3 bg-red-500/20 hover:bg-red-500/40 rounded-lg border border-red-500/30 transition-all active:scale-95"
               >
                 <div className="text-white text-lg">■</div>
               </button>
               <button
-                onMouseDown={() => bluetoothRobotRef.current?.sendCommand('right')}
-                onMouseUp={() => bluetoothRobotRef.current?.sendCommand('stop')}
-                onTouchStart={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('right'); }}
-                onTouchEnd={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('stop'); }}
+                aria-label="Turn right"
+                onMouseDown={() => handleManualMoveStart('right')}
+                onMouseUp={() => handleManualMoveEnd('right')}
+                onMouseLeave={() => handleManualMoveEnd('right')}
+                onTouchStart={(e) => { e.preventDefault(); handleManualMoveStart('right'); }}
+                onTouchEnd={(e) => { e.preventDefault(); handleManualMoveEnd('right'); }}
+                onTouchCancel={() => handleManualMoveEnd('right')}
                 className="p-3 bg-purple-500/20 hover:bg-purple-500/40 rounded-lg border border-purple-500/30 transition-all active:scale-95"
               >
                 <div className="text-white text-xl">→</div>
@@ -1630,19 +1732,23 @@ const App: React.FC = () => {
 
               <div></div>
               <button
-                onMouseDown={() => bluetoothRobotRef.current?.sendCommand('backward')}
-                onMouseUp={() => bluetoothRobotRef.current?.sendCommand('stop')}
-                onTouchStart={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('backward'); }}
-                onTouchEnd={(e) => { e.preventDefault(); bluetoothRobotRef.current?.sendCommand('stop'); }}
+                aria-label="Move backward"
+                onMouseDown={() => handleManualMoveStart('backward')}
+                onMouseUp={() => handleManualMoveEnd('backward')}
+                onMouseLeave={() => handleManualMoveEnd('backward')}
+                onTouchStart={(e) => { e.preventDefault(); handleManualMoveStart('backward'); }}
+                onTouchEnd={(e) => { e.preventDefault(); handleManualMoveEnd('backward'); }}
+                onTouchCancel={() => handleManualMoveEnd('backward')}
                 className="p-3 bg-purple-500/20 hover:bg-purple-500/40 rounded-lg border border-purple-500/30 transition-all active:scale-95"
               >
                 <div className="text-white text-xl">↓</div>
               </button>
               <div></div>
             </div>
-          </div>
-        </div>
-      )}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
     </div>
   );
 };

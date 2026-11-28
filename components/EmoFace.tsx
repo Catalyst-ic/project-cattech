@@ -12,16 +12,22 @@ export const EmoFace: React.FC<EmoFaceProps> = ({ state }) => {
   
   // Blinking logic
   useEffect(() => {
+    let blinkEndTimeout: ReturnType<typeof setTimeout> | null = null;
+    const blinkTimeout: { current: ReturnType<typeof setTimeout> | null } = { current: null };
+
     const triggerBlink = () => {
       setBlink(true);
-      setTimeout(() => setBlink(false), 200);
+      blinkEndTimeout = setTimeout(() => setBlink(false), 200);
       const nextBlink = Math.random() * 3000 + 2000; // Random blink between 2s and 5s
       blinkTimeout.current = setTimeout(triggerBlink, nextBlink);
     };
-    
-    let blinkTimeout = { current: setTimeout(triggerBlink, 3000) };
-    
-    return () => clearTimeout(blinkTimeout.current);
+
+    blinkTimeout.current = setTimeout(triggerBlink, 3000);
+
+    return () => {
+      if (blinkTimeout.current) clearTimeout(blinkTimeout.current);
+      if (blinkEndTimeout) clearTimeout(blinkEndTimeout);
+    };
   }, []);
 
   // Speaking mouth animation

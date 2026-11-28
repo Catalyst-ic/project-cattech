@@ -33,15 +33,21 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
         if (state.emotion === EmoEmotion.NAP || state.emotion === EmoEmotion.SLEEPY || state.emotion === EmoEmotion.SURPRISED || state.emotion === EmoEmotion.SCARED) return;
         if (state.emotion === EmoEmotion.DYNAMIC && state.dynamicConfig?.animation === 'freeze') return;
 
+        let blinkTimeout: ReturnType<typeof setTimeout>;
+        let blinkEndTimeout: ReturnType<typeof setTimeout> | null = null;
+
         const triggerBlink = () => {
             setBlink(true);
-            setTimeout(() => setBlink(false), 300);
+            blinkEndTimeout = setTimeout(() => setBlink(false), 300);
             const nextBlink = Math.random() * 3000 + 2000;
-            blinkTimeout.current = setTimeout(triggerBlink, nextBlink);
+            blinkTimeout = setTimeout(triggerBlink, nextBlink);
         };
 
-        let blinkTimeout = { current: setTimeout(triggerBlink, 3000) };
-        return () => clearTimeout(blinkTimeout.current);
+        blinkTimeout = setTimeout(triggerBlink, 3000);
+        return () => {
+            clearTimeout(blinkTimeout);
+            if (blinkEndTimeout) clearTimeout(blinkEndTimeout);
+        };
     }, [state.emotion, state.dynamicConfig?.animation]);
 
     // Speaking mouth animation
@@ -227,8 +233,9 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
                 color = "bg-blue-500";
                 shadow = "shadow-[0_0_6vmin_rgba(59,130,246,0.6)]";
                 borderRadius = "rounded-[8vmin]";
-                const sadRot = isListeningMode ? "4deg" : "8deg";
-                transform = isLeft ? `rotate-[${sadRot}] translate-y-[2vmin]` : `-rotate-[${sadRot}] translate-y-[2vmin]`;
+                transform = isLeft
+                    ? (isListeningMode ? "rotate-[4deg] translate-y-[2vmin]" : "rotate-[8deg] translate-y-[2vmin]")
+                    : (isListeningMode ? "-rotate-[4deg] translate-y-[2vmin]" : "-rotate-[8deg] translate-y-[2vmin]");
                 if (isListeningMode) height = "h-[26vmin]";
                 break;
 
@@ -526,14 +533,11 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
 
         const defaultSize = isListeningMode ? "w-[35%] h-[35%]" : "w-[25%] h-[25%]";
 
-        // Calculate pupil position based on eye direction (FOR ROBOT MOVEMENT)
-        // FIX: Only apply offsets when moving, and use 50% as base for true centering.
         const pupilX = state.isMoving ? (eyeDirection.x || 0) : 0;
         const pupilY = state.isMoving ? (eyeDirection.y || 0) : 0;
 
         let className = `absolute bg-black/20 blur-[2px] rounded-full transition-all duration-500 ${defaultSize}`;
 
-        // Use 50% base for perfect centering when not moving
         let style: React.CSSProperties = {
             left: `${50 + pupilX}%`,
             top: `${50 + pupilY}%`,
@@ -555,7 +559,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
         }
 
         return <div className={className} style={style}></div>;
-    }
+    };
 
     const renderEyelid = () => {
         if (state.emotion !== EmoEmotion.SLEEPY) return null;
@@ -685,21 +689,16 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
             );
         }
         return null;
-    }
+    };
 
     const renderThoughtBubble = () => {
-        // STRICTLY reserved for Thinking Emotion (Case 1 & 2)
-        // The "Bridge State" (isThinking=true) must NOT show the bubble.
         if (state.emotion === EmoEmotion.THINKING && !state.isSpeaking) {
             return (
                 <div className="absolute top-[12%] right-[18%] z-40 animate-[thinking-float_3s_ease-in-out_infinite] opacity-90 transition-opacity duration-300">
                     <div className="relative drop-shadow-[0_0_2vmin_rgba(255,255,255,0.4)]">
-                        {/* Cloud Composition */}
                         <div className="w-[14vmin] h-[9vmin] bg-white rounded-[4vmin]"></div>
                         <div className="absolute -top-[4vmin] left-[2vmin] w-[7vmin] h-[7vmin] bg-white rounded-full"></div>
                         <div className="absolute -top-[2vmin] right-[1vmin] w-[6vmin] h-[6vmin] bg-white rounded-full"></div>
-
-                        {/* Trailing Dots */}
                         <div className="absolute bottom-[0vmin] -left-[2vmin] w-[2.5vmin] h-[2.5vmin] bg-white rounded-full"></div>
                         <div className="absolute -bottom-[3vmin] -left-[4vmin] w-[1.5vmin] h-[1.5vmin] bg-white rounded-full opacity-80"></div>
                     </div>
@@ -729,7 +728,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
                 ))}
             </>
         );
-    }
+    };
 
     const getContainerStyle = () => {
         let style = "w-full h-full relative overflow-hidden bg-black transition-all duration-700 ease-[cubic-bezier(0.4,0,0.2,1)] ";
@@ -756,7 +755,6 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
             if (anim === 'breathe') style += "animate-[breathe_4s_ease-in-out_infinite] ";
         }
 
-        // Nap Mode Breathing Effect (via explicit emotion check)
         if (state.emotion === EmoEmotion.NAP) {
             style += "animate-[breathe_5s_ease-in-out_infinite] scale-95 ";
         }

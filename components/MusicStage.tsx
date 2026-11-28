@@ -26,6 +26,9 @@ export const MusicStage: React.FC<MusicStageProps> = ({ musicState, volume, isSp
   const [beatScale, setBeatScale] = useState(1);
   const [strumY, setStrumY] = useState(0);
 
+  const onPlaybackErrorRef = useRef(onPlaybackError);
+  onPlaybackErrorRef.current = onPlaybackError;
+
   // Cleanup Function
   const cleanup = () => {
     if (animFrameRef.current) {
@@ -47,7 +50,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({ musicState, volume, isSp
 
     if (audioCtxRef.current) {
         if (audioCtxRef.current.state !== 'closed') {
-            audioCtxRef.current.close();
+            void audioCtxRef.current.close().catch(() => {});
         }
         audioCtxRef.current = null;
     }
@@ -60,6 +63,8 @@ export const MusicStage: React.FC<MusicStageProps> = ({ musicState, volume, isSp
         setPlaybackStatus('idle');
         return;
     }
+
+    let isCancelled = false;
 
     // New Track Requested
     cleanup();
@@ -90,10 +95,11 @@ export const MusicStage: React.FC<MusicStageProps> = ({ musicState, volume, isSp
 
             // Event Listeners
             const handleCanPlay = async () => {
+                if (isCancelled) return;
                 try {
                     // Try to hook up visualizer - ONLY if CORS is enabled
                     // If we had to strip CORS in the error handler, we skip this to avoid silencing output
-                    if (audio.crossOrigin === "anonymous") {
+                    if (audio.crossOrigin === "anonymous" && !sourceRef.current) {
                         try {
                             const source = ctx.createMediaElementSource(audio);
                             source.connect(analyser);
@@ -105,14 +111,19 @@ export const MusicStage: React.FC<MusicStageProps> = ({ musicState, volume, isSp
                     }
 
                     await audio.play();
-                    setPlaybackStatus('playing');
-                    startVisualizer();
+                    if (!isCancelled) {
+                        setPlaybackStatus('playing');
+                        startVisualizer();
+                    }
                 } catch (e: any) {
-                    onPlaybackError();
+                    if (!isCancelled) {
+                        onPlaybackErrorRef.current();
+                    }
                 }
             };
 
             const handleError = (e: Event) => {
+                if (isCancelled) return;
                 const target = e.target as HTMLAudioElement;
                 
                 // RETRY LOGIC FOR CORS/NETWORK ERRORS
@@ -127,7 +138,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({ musicState, volume, isSp
                 }
 
                 // Call parent callback to handle error gracefully
-                onPlaybackError();
+                onPlaybackErrorRef.current();
             };
             
             // Force start time on metadata load as a failsafe
@@ -144,13 +155,18 @@ export const MusicStage: React.FC<MusicStageProps> = ({ musicState, volume, isSp
             audio.load();
 
         } catch (e: any) {
-             onPlaybackError();
+             if (!isCancelled) {
+                 onPlaybackErrorRef.current();
+             }
         }
     };
 
     initAudio();
 
-    return cleanup;
+    return () => {
+        isCancelled = true;
+        cleanup();
+    };
   }, [isActive, audioUrl, startOffset]); // Re-run if offset changes
 
   const startVisualizer = () => {

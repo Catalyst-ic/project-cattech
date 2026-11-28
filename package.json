@@ -4,17 +4,28 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 3000",
+    "dev": "tsx server.ts",
     "build": "vite build",
+    "lint": "tsc --noEmit --strict",
+    "start": "node server.ts",
     "preview": "vite preview"
   },
   "dependencies": {
+    "@google/genai": "^3.6.1",
+    "@types/express": "^5.0.6",
+    "@types/ws": "^8.18.2",
+    "express": "^5.3.0",
+    "framer-motion": "^14.14.0",
+    "lucide-react": "0.344.0",
     "react": "^19.2.4",
     "react-dom": "^19.2.3",
-    "lucide-react": "0.344.0"
+    "tsx": "^4.23.15",
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.14.0",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^5.0.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.0"
