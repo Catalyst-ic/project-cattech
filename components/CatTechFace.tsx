@@ -20,6 +20,8 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
     const [lidHeight, setLidHeight] = useState(0);
     const [isLidDrooping, setIsLidDrooping] = useState(false);
     const [eyeDirection, setEyeDirection] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+    const [gaze, setGaze] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
+    const [isYawning, setIsYawning] = useState(false);
 
     // Nap Animation State
     const [zzzParticles, setZzzParticles] = useState<{ id: number, left: number }[]>([]);
@@ -234,6 +236,85 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
         }
     }, [state.isMoving, state.movementDirection, state.movementVector]);
 
+    // Idle Gaze Loop
+    useEffect(() => {
+        const shouldCenter =
+            state.isMoving ||
+            state.isSpeaking ||
+            state.emotion === EmoEmotion.NAP ||
+            state.emotion === EmoEmotion.SLEEPY;
+
+        if (shouldCenter) {
+            setGaze(prev => (prev.x === 0 && prev.y === 0 ? prev : { x: 0, y: 0 }));
+            return;
+        }
+
+        const maxX = state.isListening ? 1 : 3;
+        const maxY = state.isListening ? 1 : 2;
+
+        if (state.isListening) {
+            setGaze(prev => {
+                const clampedX = Math.max(-1, Math.min(1, prev.x));
+                const clampedY = Math.max(-1, Math.min(1, prev.y));
+                return clampedX === prev.x && clampedY === prev.y ? prev : { x: clampedX, y: clampedY };
+            });
+        }
+
+        let timer: ReturnType<typeof setTimeout> | null = null;
+
+        const pickCentered = (max: number) => {
+            const sample = (Math.random() - Math.random()) * max;
+            return Number(sample.toFixed(2));
+        };
+
+        const scheduleNext = () => {
+            const delay = 1500 + Math.random() * 3500;
+            timer = setTimeout(() => {
+                const returnToCenter = Math.random() < 0.35;
+                const next = returnToCenter
+                    ? { x: 0, y: 0 }
+                    : { x: pickCentered(maxX), y: pickCentered(maxY) };
+                setGaze(prev => (prev.x === next.x && prev.y === next.y ? prev : next));
+                scheduleNext();
+            }, delay);
+        };
+
+        scheduleNext();
+        return () => {
+            if (timer) clearTimeout(timer);
+        };
+    }, [state.isMoving, state.isSpeaking, state.isListening, state.emotion]);
+
+    // Idle Yawn (40s idle -> one ~1.8s yawn)
+    useEffect(() => {
+        const canIdleYawn =
+            !state.isListening &&
+            !state.isSpeaking &&
+            !state.isThinking &&
+            !state.isMoving &&
+            state.emotion !== EmoEmotion.NAP &&
+            state.emotion !== EmoEmotion.SLEEPY;
+
+        if (!canIdleYawn) {
+            setIsYawning(false);
+            return;
+        }
+
+        let endTimer: ReturnType<typeof setTimeout> | null = null;
+        const startTimer = setTimeout(() => {
+            setIsYawning(true);
+            endTimer = setTimeout(() => {
+                setIsYawning(false);
+            }, 1800);
+        }, 40000);
+
+        return () => {
+            clearTimeout(startTimer);
+            if (endTimer) clearTimeout(endTimer);
+            setIsYawning(false);
+        };
+    }, [state.isListening, state.isSpeaking, state.isThinking, state.isMoving, state.emotion]);
+
     // Sleepy Breathing Loop
     useEffect(() => {
         if (state.emotion === EmoEmotion.SLEEPY) {
@@ -355,7 +436,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
                 shadow = "shadow-[0_0_6vmin_rgba(52,211,153,0.8)]";
                 borderRadius = "rounded-t-full";
                 transform = isLeft ? "-rotate-[15deg] translate-y-[2vmin]" : "rotate-[15deg] translate-y-[2vmin]";
-                if (isListeningMode) transform += " scale(1.05)";
+                if (isListeningMode) transform += " scale-105";
                 break;
 
             case EmoEmotion.FUNNY:
@@ -545,6 +626,29 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
                 break;
         }
 
+        if (isYawning && !blink) {
+            const halfHeightMap: Record<string, string> = {
+                'h-[38vmin]': 'h-[19vmin]',
+                'h-[36vmin]': 'h-[18vmin]',
+                'h-[34vmin]': 'h-[17vmin]',
+                'h-[32vmin]': 'h-[16vmin]',
+                'h-[30vmin]': 'h-[15vmin]',
+                'h-[28vmin]': 'h-[14vmin]',
+                'h-[26vmin]': 'h-[13vmin]',
+                'h-[24vmin]': 'h-[12vmin]',
+                'h-[22vmin]': 'h-[11vmin]',
+                'h-[20vmin]': 'h-[10vmin]',
+                'h-[18vmin]': 'h-[9vmin]',
+                'h-[16vmin]': 'h-[8vmin]',
+                'h-[14vmin]': 'h-[7vmin]',
+                'h-[12vmin]': 'h-[6vmin]',
+                'h-[8vmin]': 'h-[4vmin]',
+                'h-[4vmin]': 'h-[2vmin]',
+                'h-[3vmin]': 'h-[2vmin]',
+            };
+            height = halfHeightMap[height] || "h-[16vmin]";
+        }
+
         if (blink) {
             height = "!h-[1.5vmin]";
             borderRadius = "!rounded-full";
@@ -566,7 +670,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
             return (
                 <>
                     <div className={`absolute -top-[2vmin] ${isLeft ? '-left-[2vmin]' : '-right-[2vmin]'} text-yellow-200 animate-pulse`} style={{ fontSize: '4vmin' }}>✦</div>
-                    <div className={`absolute -bottom-[1vmin] ${isLeft ? '-right-[2vmin]' : '-left-[2vmin]'} text-white animate-bounce`} style={{ fontSize: '3vmin', animationDuration: '2s' }}>✧</div>
+                    <div className={`absolute -bottom-[1vmin] ${isLeft ? '-right-[2vmin]' : '-left-[2vmin]'} text-white animate-[soft-float_3s_ease-in-out_infinite]`} style={{ fontSize: '3vmin' }}>✧</div>
                 </>
             );
         }
@@ -574,7 +678,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
         if (state.emotion === EmoEmotion.RELIEVED) {
             if (!isLeft) {
                 return (
-                    <div className="absolute -top-[5vmin] -right-[4vmin] text-cyan-200 animate-[bounce_3s_infinite]" style={{ fontSize: '6vmin', opacity: 0.8 }}>
+                    <div className="absolute -top-[5vmin] -right-[4vmin] text-cyan-200 animate-[soft-float_3s_ease-in-out_infinite]" style={{ fontSize: '6vmin', opacity: 0.8 }}>
                         💧
                     </div>
                 );
@@ -605,7 +709,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
                     <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[50%] h-[50%] bg-blue-700/50 rounded-full blur-[2px]"></div>
                     <div className="absolute top-[35%] right-[35%] w-[15%] h-[15%] bg-white/20 rounded-full"></div>
                     <div className="absolute bottom-[-5%] left-[-10%] w-[120%] h-[25%] bg-white rounded-[50%] animate-pulse opacity-90"></div>
-                    <div className="absolute bottom-[-2%] right-[-10%] w-[80%] h-[20%] bg-white rounded-[50%] animate-bounce opacity-80" style={{ animationDuration: '3s' }}></div>
+                    <div className="absolute bottom-[-2%] right-[-10%] w-[80%] h-[20%] bg-white rounded-[50%] animate-[soft-float_3s_ease-in-out_infinite] opacity-80"></div>
                     <div className={`absolute top-[20%] ${isLeft ? 'right-[30%]' : 'left-[30%]'} w-[15%] h-[15%] bg-white rounded-full rounded-tr-none -rotate-45 animate-tearFall`} style={{ opacity: 0 }}></div>
                 </>
             );
@@ -628,7 +732,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
                 >
                     <div className="text-yellow-200 animate-spin" style={{ fontSize: '14vmin', animationDuration: '3s' }}>⭐</div>
                     <div className="absolute top-[15%] right-[15%] text-white animate-pulse" style={{ fontSize: '4vmin' }}>✦</div>
-                    <div className="absolute bottom-[20%] left-[15%] text-white animate-bounce" style={{ fontSize: '3vmin', animationDelay: '0.5s' }}>✨</div>
+                    <div className="absolute bottom-[20%] left-[15%] text-white animate-[soft-float_3s_ease-in-out_infinite]" style={{ fontSize: '3vmin', animationDelay: '0.5s' }}>✨</div>
                 </div>
             );
         }
@@ -715,6 +819,11 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
         // NAP MOUTH: Small "o" to indicate snore/breathing
         if (state.emotion === EmoEmotion.NAP) {
             return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[3vmin] h-[3vmin] border-[0.6vmin] border-purple-300 rounded-full opacity-60 animate-[pulse_3s_infinite]" />;
+        }
+
+        // IDLE YAWN MOUTH: Small open "o"
+        if (isYawning) {
+            return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[5vmin] h-[5vmin] border-[0.8vmin] border-white rounded-full opacity-90 transition-opacity duration-300 ease-out" />;
         }
 
         // BRIDGE STATE: Minimal circular mouth during the interaction gap
@@ -886,7 +995,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
     };
 
     const getContainerStyle = () => {
-        let style = "w-full h-full relative overflow-hidden bg-black transition-all duration-700 ease-[cubic-bezier(0.4,0,0.2,1)] ";
+        let style = "w-full h-full relative overflow-hidden bg-black transition-all duration-700 ease-[cubic-bezier(0.2,0,0,1)] ";
 
         if (state.isListening && !state.isSpeaking && state.emotion !== EmoEmotion.ANGRY && !state.isThinking && state.emotion !== EmoEmotion.NAP) {
             style += "scale-105 ";
@@ -898,20 +1007,14 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
 
         if (state.emotion === EmoEmotion.DYNAMIC && state.dynamicConfig?.animation) {
             const anim = state.dynamicConfig.animation;
-            if (anim === 'shake') style += "animate-[shake_0.5s_infinite] ";
-            if (anim === 'shiver') style += "animate-[shiver_0.2s_infinite] ";
             if (anim === 'freeze') style += "scale-100 ";
-            if (anim === 'bounce') style += "animate-bounce ";
-            if (anim === 'nod') style += "animate-[nod_1s_ease-in-out_infinite] ";
-            if (anim === 'dizzy') style += "animate-[spin_4s_linear_infinite] ";
             if (anim === 'zoom') style += "scale-125 ";
             if (anim === 'tilt_left') style += "-rotate-12 ";
             if (anim === 'tilt_right') style += "rotate-12 ";
-            if (anim === 'breathe') style += "animate-[breathe_4s_ease-in-out_infinite] ";
         }
 
         if (state.emotion === EmoEmotion.NAP) {
-            style += "animate-[breathe_5s_ease-in-out_infinite] scale-95 ";
+            style += "scale-95 ";
         }
 
         switch (state.emotion) {
@@ -920,12 +1023,35 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
             case EmoEmotion.EXCITED: style += "scale-105"; break;
             case EmoEmotion.ANGRY: style += "scale-110"; break;
             case EmoEmotion.SAD: style += "translate-y-[4vmin] scale-95"; break;
-            case EmoEmotion.FUNNY: style += "animate-[giggle_0.4s_infinite]"; break;
-            case EmoEmotion.CONFUSED: style += "animate-[confused-sway_3s_infinite_ease-in-out]"; break;
-            case EmoEmotion.SCARED: style += "animate-[shiver_0.15s_infinite] scale-95"; break;
+            case EmoEmotion.SCARED: style += "scale-95"; break;
             case EmoEmotion.RELIEVED: style += "translate-y-[2vmin]"; break;
         }
         return style;
+    };
+
+    const getContainerAnimationStyle = () => {
+        let animClass = "";
+
+        if (state.emotion === EmoEmotion.DYNAMIC && state.dynamicConfig?.animation) {
+            const anim = state.dynamicConfig.animation;
+            if (anim === 'shake') animClass += "animate-[shake_0.5s_infinite] ";
+            if (anim === 'shiver') animClass += "animate-[shiver_0.2s_infinite] ";
+            if (anim === 'bounce') animClass += "animate-[soft-float_3s_ease-in-out_infinite] ";
+            if (anim === 'nod') animClass += "animate-[nod_1s_ease-in-out_infinite] ";
+            if (anim === 'dizzy') animClass += "animate-[spin_4s_linear_infinite] ";
+            if (anim === 'breathe') animClass += "animate-[breathe_4s_ease-in-out_infinite] ";
+        }
+
+        if (state.emotion === EmoEmotion.NAP) {
+            animClass += "animate-[breathe_5s_ease-in-out_infinite] ";
+        }
+
+        switch (state.emotion) {
+            case EmoEmotion.FUNNY: animClass += "animate-[giggle_0.4s_infinite]"; break;
+            case EmoEmotion.CONFUSED: animClass += "animate-[confused-sway_3s_infinite_ease-in-out]"; break;
+            case EmoEmotion.SCARED: animClass += "animate-[shiver_0.15s_infinite]"; break;
+        }
+        return animClass;
     };
 
     return (
@@ -971,6 +1097,10 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
             0%, 100% { transform: translateY(0); }
             50% { transform: translateY(-1.5vmin); }
          }
+         @keyframes soft-float {
+            0%, 100% { transform: translateY(0); }
+            50% { transform: translateY(-0.5vmin); }
+         }
          @keyframes zzz-float {
             0% { transform: translateY(0) scale(0.5); opacity: 0; }
             20% { opacity: 1; transform: translateY(-2vmin) scale(1); }
@@ -982,43 +1112,55 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, o
          }
        `}</style>
 
-            <div
-                className="absolute inset-0 -translate-y-[10%] pointer-events-none transition-transform duration-150 ease-out"
-                style={
-                    state.isMoving && state.movementVector
-                        ? {
-                              transform: `translate3d(${state.movementVector.x * 3}vmin, ${-state.movementVector.y * 2.5}vmin, 0) rotate(${state.movementVector.x * 6}deg) scale(${1 + state.movementVector.y * 0.05})`,
-                          }
-                        : undefined
-                }
-            >
-                <div className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[80vmin] h-[80vmin] rounded-full blur-[100px] pointer-events-none transition-colors duration-1000 ${state.emotion === EmoEmotion.ANGRY ? "bg-red-950/60 animate-pulse" :
-                        state.emotion === EmoEmotion.HAPPY ? "bg-green-900/20" :
-                            state.emotion === EmoEmotion.SAD ? "bg-blue-900/20" :
-                                state.emotion === EmoEmotion.FUNNY ? "bg-orange-900/20" :
-                                    state.emotion === EmoEmotion.EXCITED ? "bg-pink-900/20" :
-                                        state.emotion === EmoEmotion.MISCHIEVOUS ? "bg-fuchsia-900/20" :
-                                            state.emotion === EmoEmotion.SCARED ? "bg-indigo-900/30" :
-                                                state.emotion === EmoEmotion.RELIEVED ? "bg-teal-900/20" :
-                                                    state.emotion === EmoEmotion.NAP ? "bg-purple-950/40" :
-                                                        "bg-cyan-900/10"
-                    }`}></div>
+            <div className={`w-full h-full relative ${getContainerAnimationStyle()}`}>
+                <div className="absolute inset-0 -translate-y-[10%] pointer-events-none">
+                    <div
+                        className="absolute inset-0 pointer-events-none transition-transform duration-150 ease-out"
+                        style={
+                            state.isMoving && state.movementVector
+                                ? {
+                                      transform: `translate3d(${state.movementVector.x * 3}vmin, ${-state.movementVector.y * 2.5}vmin, 0) rotate(${state.movementVector.x * 6}deg) scale(${1 + state.movementVector.y * 0.05})`,
+                                  }
+                                : undefined
+                        }
+                    >
+                        <div className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[80vmin] h-[80vmin] rounded-full blur-[100px] pointer-events-none transition-colors duration-1000 ${state.emotion === EmoEmotion.ANGRY ? "bg-red-950/60 animate-pulse" :
+                                state.emotion === EmoEmotion.HAPPY ? "bg-green-900/20" :
+                                    state.emotion === EmoEmotion.SAD ? "bg-blue-900/20" :
+                                        state.emotion === EmoEmotion.FUNNY ? "bg-orange-900/20" :
+                                            state.emotion === EmoEmotion.EXCITED ? "bg-pink-900/20" :
+                                                state.emotion === EmoEmotion.MISCHIEVOUS ? "bg-fuchsia-900/20" :
+                                                    state.emotion === EmoEmotion.SCARED ? "bg-indigo-900/30" :
+                                                        state.emotion === EmoEmotion.RELIEVED ? "bg-teal-900/20" :
+                                                            state.emotion === EmoEmotion.NAP ? "bg-purple-950/40" :
+                                                                "bg-cyan-900/10"
+                            }`}></div>
 
-                <div className={getEyeStyles(true)}>
-                    {renderEyelid()}
-                    {renderPupil(true)}
-                </div>
-                <div className={getEyeStyles(false)}>
-                    {renderEyelid()}
-                    {renderPupil(false)}
+                        <div
+                            className="absolute inset-0 pointer-events-none"
+                            style={{
+                                transform: `translate3d(${gaze.x}vmin, ${gaze.y}vmin, 0)`,
+                                transition: 'transform 120ms ease-out',
+                            }}
+                        >
+                            <div className={getEyeStyles(true)}>
+                                {renderEyelid()}
+                                {renderPupil(true)}
+                            </div>
+                            <div className={getEyeStyles(false)}>
+                                {renderEyelid()}
+                                {renderPupil(false)}
+                            </div>
+                        </div>
+
+                        {renderMouth()}
+                    </div>
                 </div>
 
-                {renderMouth()}
+                {renderThoughtBubble()}
+                {renderHands()}
+                {renderZzz()}
             </div>
-
-            {renderThoughtBubble()}
-            {renderHands()}
-            {renderZzz()}
         </div>
     );
 };

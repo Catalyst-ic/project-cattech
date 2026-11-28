@@ -108,6 +108,14 @@ const App: React.FC = () => {
     emotion: EmoEmotion.SLEEPY,
     dynamicConfig: { label: 'SLEEPY' }
   });
+  const lastGeminiFaceRef = useRef<{ emotion: EmoEmotion; dynamicConfig?: DynamicFaceConfig }>({
+    emotion: EmoEmotion.SLEEPY,
+    dynamicConfig: { label: 'SLEEPY' }
+  });
+  const geminiFaceEpochRef = useRef<number>(0);
+  const lastAccentAtRef = useRef<number>(0);
+  const accentRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const obstacleActiveRef = useRef<boolean>(false);
   const lastAudioResumeAttemptRef = useRef<number>(0);
   const manualActiveDirRef = useRef<string | null>(null);
   const lastJoystickCommandRef = useRef<JoystickDirection>('stop');
@@ -161,6 +169,10 @@ const App: React.FC = () => {
   useEffect(() => {
     latestFaceRef.current = { emotion: emoState.emotion, dynamicConfig: emoState.dynamicConfig };
   }, [emoState.emotion, emoState.dynamicConfig]);
+
+  useEffect(() => {
+    obstacleActiveRef.current = emoState.obstacleDetected || false;
+  }, [emoState.obstacleDetected]);
 
   useEffect(() => {
     const buffer = new Float32Array(new ArrayBuffer(256 * 4));
@@ -275,6 +287,39 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const swapEmotion = useCallback((
+    emotion: EmoEmotion,
+    config: DynamicFaceConfig,
+    options?: {
+      guard?: (prev: EmoState) => boolean;
+      afterSwap?: () => void;
+    }
+  ) => {
+    const current = latestFaceRef.current;
+    const nextConfigJson = JSON.stringify(config || {});
+    if (current.emotion === emotion && JSON.stringify(current.dynamicConfig || {}) === nextConfigJson) {
+      return;
+    }
+
+    setBlinkTrigger(n => n + 1);
+    if (blinkSwapTimerRef.current) {
+      clearTimeout(blinkSwapTimerRef.current);
+    }
+    blinkSwapTimerRef.current = setTimeout(() => {
+      blinkSwapTimerRef.current = null;
+      setEmoState(prev => {
+        if (options?.guard && !options.guard(prev)) {
+          return prev;
+        }
+        if (prev.emotion === emotion && JSON.stringify(prev.dynamicConfig || {}) === nextConfigJson) {
+          return prev;
+        }
+        return { ...prev, emotion, dynamicConfig: config };
+      });
+      options?.afterSwap?.();
+    }, 90);
+  }, []);
+
   const logSpeakingChange = useCallback(
     (nextSpeaking: boolean, reason: 'chunk' | 'onended' | 'watchdog' | 'interrupt' | 'stop') => {
       if (prevSpeakingLoggedRef.current !== nextSpeaking) {
@@ -307,33 +352,25 @@ const App: React.FC = () => {
         return;
       }
 
-      setBlinkTrigger(n => n + 1);
-      if (blinkSwapTimerRef.current) {
-        clearTimeout(blinkSwapTimerRef.current);
-      }
-      blinkSwapTimerRef.current = setTimeout(() => {
-        blinkSwapTimerRef.current = null;
-        setEmoState(prev => {
-          if (
-            !prev.isConnected ||
-            prev.isSpeaking ||
-            prev.isThinking ||
-            prev.musicState?.isActive ||
-            prev.emotion === EmoEmotion.NEUTRAL ||
-            prev.emotion === EmoEmotion.SLEEPY ||
-            prev.emotion === EmoEmotion.NAP
-          ) {
-            return prev;
+      swapEmotion(
+        EmoEmotion.NEUTRAL,
+        { label: 'NEUTRAL' },
+        {
+          guard: prev =>
+            prev.isConnected &&
+            !prev.isSpeaking &&
+            !prev.isThinking &&
+            !prev.musicState?.isActive &&
+            prev.emotion !== EmoEmotion.NEUTRAL &&
+            prev.emotion !== EmoEmotion.SLEEPY &&
+            prev.emotion !== EmoEmotion.NAP,
+          afterSwap: () => {
+            lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
           }
-          return {
-            ...prev,
-            emotion: EmoEmotion.NEUTRAL,
-            dynamicConfig: { label: 'NEUTRAL' }
-          };
-        });
-      }, 90);
+        }
+      );
     }, delayMs);
-  }, [clearEmotionSettleTimer]);
+  }, [clearEmotionSettleTimer, swapEmotion]);
 
   const ensureOutputAudioContext = useCallback((): AudioContext => {
     const existing = outputAudioContextRef.current;
@@ -903,9 +940,28 @@ const App: React.FC = () => {
               speechStartTimeRef.current = now;
             }
             if (now - speechStartTimeRef.current > SPEECH_START_DEBOUNCE) {
+              const wasUserSpeaking = isUserSpeakingRef.current;
               lastVoiceActivityTimeRef.current = now;
               isUserSpeakingRef.current = true;
               lastInteractionTimeRef.current = now;
+
+              if (!wasUserSpeaking) {
+                const currentEmotion = latestFaceRef.current.emotion;
+                if (
+                  currentEmotion !== EmoEmotion.NEUTRAL &&
+                  currentEmotion !== EmoEmotion.NAP &&
+                  currentEmotion !== EmoEmotion.SLEEPY &&
+                  !musicActiveRef.current
+                ) {
+                  if (accentRestoreTimerRef.current) {
+                    clearTimeout(accentRestoreTimerRef.current);
+                    accentRestoreTimerRef.current = null;
+                  }
+                  geminiFaceEpochRef.current += 1;
+                  lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+                  swapEmotion(EmoEmotion.NEUTRAL, { label: 'NEUTRAL' });
+                }
+              }
             }
           } else {
             speechStartTimeRef.current = 0;
@@ -915,7 +971,9 @@ const App: React.FC = () => {
             geminiServiceRef.current.sendAudioChunk(downsampledData);
           }
 
-          if (now - lastVolumeUpdateRef.current > 50) {
+          if (now - lastVolumeUpdateRef.current >= 100) {
+            lastVolumeUpdateRef.current = now;
+            const nextVolume = rms * 6;
             setEmoState(prev => {
               if (prev.isSpeaking) return prev;
 
@@ -940,9 +998,16 @@ const App: React.FC = () => {
               }
               wasUserSpeakingRef.current = speakingTurnActive;
 
-              return { ...prev, volumeLevel: rms * 6, isListening, isThinking };
+              if (
+                prev.isListening === isListening &&
+                prev.isThinking === isThinking &&
+                Math.abs(prev.volumeLevel - nextVolume) < 0.03
+              ) {
+                return prev;
+              }
+
+              return { ...prev, volumeLevel: nextVolume, isListening, isThinking };
             });
-            lastVolumeUpdateRef.current = now;
           }
         };
 
@@ -1029,31 +1094,14 @@ const App: React.FC = () => {
         }
 
         const commit = () => {
-          const current = latestFaceRef.current;
-          const nextConfigJson = JSON.stringify(config || {});
-          if (current.emotion === emotion && JSON.stringify(current.dynamicConfig || {}) === nextConfigJson) {
-            return;
-          }
-
-          setBlinkTrigger(n => n + 1);
-          if (blinkSwapTimerRef.current) {
-            clearTimeout(blinkSwapTimerRef.current);
-          }
-          blinkSwapTimerRef.current = setTimeout(() => {
-            blinkSwapTimerRef.current = null;
-            setEmoState(prev => {
-              const sameEmotion = prev.emotion === emotion;
-              const sameConfig = JSON.stringify(prev.dynamicConfig || {}) === nextConfigJson;
-              if (sameEmotion && sameConfig) {
-                return prev;
-              }
+          swapEmotion(emotion, config, {
+            afterSwap: () => {
+              lastFaceUpdateAtRef.current = Date.now();
               if (!isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
                 scheduleEmotionSettle(emotion);
               }
-              return { ...prev, emotion, dynamicConfig: config };
-            });
-            lastFaceUpdateAtRef.current = Date.now();
-          }, 90);
+            }
+          });
         };
 
         if (elapsed >= MIN_FACE_UPDATE_GAP_MS) {
@@ -1085,21 +1133,86 @@ const App: React.FC = () => {
           }
 
           setLiveAIResponse(cleanText);
+
+          if (
+            latestFaceRef.current.emotion === EmoEmotion.NAP ||
+            musicActiveRef.current ||
+            obstacleActiveRef.current
+          ) {
+            return;
+          }
+
+          const now = Date.now();
+          if (now - lastAccentAtRef.current < 2500) {
+            return;
+          }
+
+          let accentEmotion: EmoEmotion | null = null;
+          if (cleanText.endsWith('!')) {
+            accentEmotion = EmoEmotion.HAPPY;
+          } else if (cleanText.endsWith('?')) {
+            accentEmotion = EmoEmotion.CURIOUS;
+          }
+
+          if (!accentEmotion) {
+            return;
+          }
+
+          lastAccentAtRef.current = now;
+          const epochAtAccent = geminiFaceEpochRef.current;
+          swapEmotion(accentEmotion, { label: accentEmotion });
+
+          if (accentRestoreTimerRef.current) {
+            clearTimeout(accentRestoreTimerRef.current);
+          }
+          accentRestoreTimerRef.current = setTimeout(() => {
+            accentRestoreTimerRef.current = null;
+            if (!isSessionStartingOrActiveRef.current) return;
+            if (geminiFaceEpochRef.current !== epochAtAccent) return;
+            if (
+              latestFaceRef.current.emotion === EmoEmotion.NAP ||
+              musicActiveRef.current ||
+              obstacleActiveRef.current
+            ) {
+              return;
+            }
+            const restoreTarget = lastGeminiFaceRef.current;
+            swapEmotion(
+              restoreTarget.emotion,
+              restoreTarget.dynamicConfig || { label: restoreTarget.emotion.toUpperCase() }
+            );
+          }, 1200);
         },
         onFaceUpdate: (emotion, config) => {
+          lastGeminiFaceRef.current = { emotion, dynamicConfig: config };
+          geminiFaceEpochRef.current += 1;
+          if (accentRestoreTimerRef.current) {
+            clearTimeout(accentRestoreTimerRef.current);
+            accentRestoreTimerRef.current = null;
+          }
           applyFaceUpdateSmoothly(emotion, config);
         },
         onInterrupted: () => {
           stopAudioPlayback('interrupt');
           clearEmotionSettleTimer();
-          setEmoState(prev => ({
-            ...prev,
-            isSpeaking: false,
-            isThinking: false,
-            isListening: true,
-            emotion: prev.emotion === EmoEmotion.NAP ? EmoEmotion.NAP : EmoEmotion.NEUTRAL,
-            dynamicConfig: prev.emotion === EmoEmotion.NAP ? prev.dynamicConfig : { label: 'NEUTRAL' }
-          }));
+          if (accentRestoreTimerRef.current) {
+            clearTimeout(accentRestoreTimerRef.current);
+            accentRestoreTimerRef.current = null;
+          }
+          geminiFaceEpochRef.current += 1;
+          setEmoState(prev => {
+            if (prev.emotion !== EmoEmotion.NAP) {
+              lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+            }
+            return {
+              ...prev,
+              isSpeaking: false,
+              isThinking: false,
+              isListening: true,
+              emotion: prev.emotion === EmoEmotion.NAP ? EmoEmotion.NAP : EmoEmotion.NEUTRAL,
+              dynamicConfig: prev.emotion === EmoEmotion.NAP ? prev.dynamicConfig : { label: 'NEUTRAL' }
+            };
+          });
         },
         onTurnComplete: () => {
         },
@@ -1199,6 +1312,9 @@ const App: React.FC = () => {
 
       await gemini.connect();
       geminiServiceRef.current = gemini;
+      lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+      geminiFaceEpochRef.current = 0;
+      lastAccentAtRef.current = 0;
 
       setEmoState(prev => ({ ...prev, isConnected: true, emotion: EmoEmotion.HAPPY, dynamicConfig: { label: 'HAPPY' } }));
       setTimeout(() => {
@@ -1263,6 +1379,12 @@ const App: React.FC = () => {
       clearTimeout(blinkSwapTimerRef.current);
       blinkSwapTimerRef.current = null;
     }
+    if (accentRestoreTimerRef.current) {
+      clearTimeout(accentRestoreTimerRef.current);
+      accentRestoreTimerRef.current = null;
+    }
+    lastAccentAtRef.current = 0;
+    lastGeminiFaceRef.current = { emotion: EmoEmotion.SLEEPY, dynamicConfig: { label: 'SLEEPY' } };
     if (speakingWatchdogTimerRef.current) {
       clearTimeout(speakingWatchdogTimerRef.current);
       speakingWatchdogTimerRef.current = null;
