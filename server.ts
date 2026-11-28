@@ -539,6 +539,7 @@ async function startServer() {
   });
 
   const wss = new WebSocketServer({ noServer: true });
+  const hmrStub = new WebSocketServer({ noServer: true });
 
   wss.on("error", (err) => {
     console.error("[Server] WebSocketServer error:", err);
@@ -546,9 +547,18 @@ async function startServer() {
 
   server.on("upgrade", (req, socket, head) => {
     const pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`).pathname;
+    const protocolHeader = req.headers["sec-websocket-protocol"];
+    const hasViteHmrProtocol = Array.isArray(protocolHeader)
+      ? protocolHeader.some((p) => p.includes("vite-hmr"))
+      : typeof protocolHeader === "string" && protocolHeader.includes("vite-hmr");
+
     if (pathname === "/api/live") {
       wss.handleUpgrade(req, socket, head, (ws) => {
         wss.emit("connection", ws, req);
+      });
+    } else if (hasViteHmrProtocol) {
+      hmrStub.handleUpgrade(req, socket, head, (ws) => {
+        ws.on("error", () => {});
       });
     } else {
       socket.destroy();
