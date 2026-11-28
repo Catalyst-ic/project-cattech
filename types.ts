@@ -59,6 +59,7 @@ export interface EmoState {
   volumeLevel: number; // 0-1 for mic visualization
   isMoving?: boolean;
   movementDirection?: string;
+  movementVector?: { x: number; y: number };
   obstacleDetected?: boolean;
   obstacleDirection?: string;
   avoidanceEnabled?: boolean;

@@ -8,6 +8,7 @@ import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
 import { searchTrack } from './services/musicSearchService';
 import { EdgeDetectionService } from './services/edgeDetection';
+import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
 import { AnimatePresence, motion } from 'framer-motion';
 
 const App: React.FC = () => {
@@ -69,9 +70,12 @@ const App: React.FC = () => {
   const [liveTranscript, setLiveTranscript] = useState('');
   const [liveAIResponse, setLiveAIResponse] = useState('');
   const [isAudioBlocked, setIsAudioBlocked] = useState(false);
+  const [blinkTrigger, setBlinkTrigger] = useState(0);
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const outputAudioContextRef = useRef<AudioContext | null>(null);
+  const outputAnalyserRef = useRef<AnalyserNode | null>(null);
+  const outputLevelRef = useRef<number>(0);
   const bluetoothRobotRef = useRef<BluetoothRobotService | null>(null);
   const geminiServiceRef = useRef<GeminiLiveService | null>(null);
   const nextStartTimeRef = useRef<number>(0);
@@ -93,13 +97,20 @@ const App: React.FC = () => {
   const musicModeRef = useRef<'original' | 'karaoke'>('original');
   const voiceConfigRef = useRef<VoiceConfig>(voiceConfig);
   const isAISpeakingRef = useRef<boolean>(false);
+  const prevSpeakingLoggedRef = useRef<boolean>(false);
   const echoCooldownUntilRef = useRef<number>(0);
   const isSessionStartingOrActiveRef = useRef<boolean>(false);
   const lastFaceUpdateAtRef = useRef<number>(0);
   const pendingFaceUpdateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const blinkSwapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const emotionSettleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestFaceRef = useRef<{ emotion: EmoEmotion; dynamicConfig?: DynamicFaceConfig }>({
+    emotion: EmoEmotion.SLEEPY,
+    dynamicConfig: { label: 'SLEEPY' }
+  });
   const lastAudioResumeAttemptRef = useRef<number>(0);
   const manualActiveDirRef = useRef<string | null>(null);
+  const lastJoystickCommandRef = useRef<JoystickDirection>('stop');
 
   const lastVolumeUpdateRef = useRef<number>(0);
   const isMicMutedRef = useRef(false);
@@ -146,6 +157,41 @@ const App: React.FC = () => {
       musicModeRef.current = emoState.musicState.mode;
     }
   }, [emoState.musicState?.isActive, emoState.musicState?.mode]);
+
+  useEffect(() => {
+    latestFaceRef.current = { emotion: emoState.emotion, dynamicConfig: emoState.dynamicConfig };
+  }, [emoState.emotion, emoState.dynamicConfig]);
+
+  useEffect(() => {
+    const buffer = new Float32Array(new ArrayBuffer(256 * 4));
+    let rafId = 0;
+
+    const tick = () => {
+      const analyser = outputAnalyserRef.current;
+      const ctx = outputAudioContextRef.current;
+      let rms = 0;
+
+      if (analyser && ctx && ctx.state === 'running') {
+        analyser.getFloatTimeDomainData(buffer);
+        let sum = 0;
+        for (let i = 0; i < buffer.length; i++) {
+          const sample = buffer[i];
+          sum += sample * sample;
+        }
+        rms = Math.sqrt(sum / buffer.length);
+      }
+
+      const prev = outputLevelRef.current;
+      const alpha = rms > prev ? 0.55 : 0.14;
+      const smoothed = prev + alpha * (rms - prev);
+      outputLevelRef.current = smoothed < 0.0005 ? 0 : smoothed;
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
 
   useEffect(() => {
     if (emoState.isSpeaking || emoState.isListening || emoState.isMoving || emoState.isThinking) {
@@ -229,36 +275,75 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const logSpeakingChange = useCallback(
+    (nextSpeaking: boolean, reason: 'chunk' | 'onended' | 'watchdog' | 'interrupt' | 'stop') => {
+      if (prevSpeakingLoggedRef.current !== nextSpeaking) {
+        prevSpeakingLoggedRef.current = nextSpeaking;
+        console.log(`[App] isSpeaking -> ${nextSpeaking} (${reason}) @ ${new Date().toISOString()}`);
+      }
+    },
+    []
+  );
+
   const scheduleEmotionSettle = useCallback((emotionHint?: EmoEmotion) => {
     clearEmotionSettleTimer();
-    const delayMs = emotionHint === EmoEmotion.SAD ? 5500 : 3800;
+    let delayMs = 3800;
+    if (emotionHint === EmoEmotion.EXCITED || emotionHint === EmoEmotion.FUNNY || emotionHint === EmoEmotion.HAPPY) {
+      delayMs = 5000;
+    } else if (emotionHint === EmoEmotion.ANGRY) {
+      delayMs = 4000;
+    } else if (emotionHint === EmoEmotion.SAD) {
+      delayMs = 6000;
+    }
 
     emotionSettleTimerRef.current = setTimeout(() => {
       emotionSettleTimerRef.current = null;
-      setEmoState(prev => {
-        if (
-          !prev.isConnected ||
-          prev.isSpeaking ||
-          prev.isThinking ||
-          prev.musicState?.isActive ||
-          prev.emotion === EmoEmotion.NEUTRAL ||
-          prev.emotion === EmoEmotion.SLEEPY ||
-          prev.emotion === EmoEmotion.NAP
-        ) {
-          return prev;
-        }
-        return {
-          ...prev,
-          emotion: EmoEmotion.NEUTRAL,
-          dynamicConfig: { label: 'NEUTRAL' }
-        };
-      });
+      const current = latestFaceRef.current;
+      if (
+        current.emotion === EmoEmotion.NEUTRAL ||
+        current.emotion === EmoEmotion.SLEEPY ||
+        current.emotion === EmoEmotion.NAP
+      ) {
+        return;
+      }
+
+      setBlinkTrigger(n => n + 1);
+      if (blinkSwapTimerRef.current) {
+        clearTimeout(blinkSwapTimerRef.current);
+      }
+      blinkSwapTimerRef.current = setTimeout(() => {
+        blinkSwapTimerRef.current = null;
+        setEmoState(prev => {
+          if (
+            !prev.isConnected ||
+            prev.isSpeaking ||
+            prev.isThinking ||
+            prev.musicState?.isActive ||
+            prev.emotion === EmoEmotion.NEUTRAL ||
+            prev.emotion === EmoEmotion.SLEEPY ||
+            prev.emotion === EmoEmotion.NAP
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            emotion: EmoEmotion.NEUTRAL,
+            dynamicConfig: { label: 'NEUTRAL' }
+          };
+        });
+      }, 90);
     }, delayMs);
   }, [clearEmotionSettleTimer]);
 
   const ensureOutputAudioContext = useCallback((): AudioContext => {
     const existing = outputAudioContextRef.current;
     if (existing && existing.state !== 'closed') {
+      if (!outputAnalyserRef.current) {
+        const analyser = existing.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.connect(existing.destination);
+        outputAnalyserRef.current = analyser;
+      }
       return existing;
     }
 
@@ -269,6 +354,10 @@ const App: React.FC = () => {
     } catch {
       outCtx = new AudioContextClass();
     }
+    const analyser = outCtx.createAnalyser();
+    analyser.fftSize = 256;
+    analyser.connect(outCtx.destination);
+    outputAnalyserRef.current = analyser;
     outputAudioContextRef.current = outCtx;
     return outCtx;
   }, []);
@@ -307,9 +396,19 @@ const App: React.FC = () => {
   const scheduleBufferOnOutputCtx = useCallback((ctx: AudioContext, buffer: AudioBuffer) => {
     if (!buffer || buffer.length === 0 || ctx.state !== 'running') return;
 
-    clearEmotionSettleTimer();
-    isAISpeakingRef.current = true;
-    isUserSpeakingRef.current = false;
+    const channelData = buffer.getChannelData(0);
+    let peak = 0;
+    for (let i = 0; i < channelData.length; i++) {
+      const abs = Math.abs(channelData[i]);
+      if (abs > peak) peak = abs;
+    }
+    const isNearSilent = peak < 0.01;
+
+    if (!isNearSilent) {
+      clearEmotionSettleTimer();
+      isAISpeakingRef.current = true;
+      isUserSpeakingRef.current = false;
+    }
 
     const now = ctx.currentTime;
     const isStartOfResponse = audioSourcesRef.current.length === 0;
@@ -375,7 +474,11 @@ const App: React.FC = () => {
       lastNode = master;
     }
 
-    lastNode.connect(ctx.destination);
+    if (outputAnalyserRef.current) {
+      lastNode.connect(outputAnalyserRef.current);
+    } else {
+      lastNode.connect(ctx.destination);
+    }
 
     try {
       source.start(nextStartTimeRef.current);
@@ -383,17 +486,21 @@ const App: React.FC = () => {
       console.error('[App] Failed to start audio source:', err);
       if (audioSourcesRef.current.length === 0) {
         isAISpeakingRef.current = false;
+        logSpeakingChange(false, 'stop');
         setEmoState(prev => ({ ...prev, isSpeaking: false, isThinking: false, isListening: true }));
       }
       return;
     }
 
-    setEmoState(prev => {
-      if (prev.isSpeaking && !prev.isListening && !prev.isThinking) {
-        return prev;
-      }
-      return { ...prev, isSpeaking: true, isListening: false, isThinking: false };
-    });
+    if (!isNearSilent) {
+      logSpeakingChange(true, 'chunk');
+      setEmoState(prev => {
+        if (prev.isSpeaking && !prev.isListening && !prev.isThinking) {
+          return prev;
+        }
+        return { ...prev, isSpeaking: true, isListening: false, isThinking: false };
+      });
+    }
 
     const scaledDuration = buffer.duration / safePitch;
     nextStartTimeRef.current += scaledDuration;
@@ -414,6 +521,7 @@ const App: React.FC = () => {
       if (audioSourcesRef.current.length > 0 && ctx.currentTime >= nextStartTimeRef.current - 0.05) {
         audioSourcesRef.current = [];
         isAISpeakingRef.current = false;
+        logSpeakingChange(false, 'watchdog');
         setEmoState(prev => {
           scheduleEmotionSettle(prev.emotion);
           return { ...prev, isSpeaking: false, isThinking: false, isListening: true };
@@ -429,6 +537,7 @@ const App: React.FC = () => {
           speakingWatchdogTimerRef.current = null;
         }
         isAISpeakingRef.current = false;
+        logSpeakingChange(false, 'onended');
         echoCooldownUntilRef.current = Math.max(
           echoCooldownUntilRef.current,
           Date.now() + ECHO_TAIL_GUARD_MS
@@ -441,7 +550,7 @@ const App: React.FC = () => {
         lastVoiceActivityTimeRef.current = 0;
       }
     };
-  }, [clearEmotionSettleTimer, scheduleEmotionSettle]);
+  }, [clearEmotionSettleTimer, logSpeakingChange, scheduleEmotionSettle]);
 
   const flushPendingOutputBuffers = useCallback(() => {
     const ctx = outputAudioContextRef.current;
@@ -518,7 +627,7 @@ const App: React.FC = () => {
     });
   }, [ensureOutputAudioContext, playAudioBuffer, unlockOutputAudio]);
 
-  const stopAudioPlayback = useCallback(() => {
+  const stopAudioPlayback = useCallback((reason: 'stop' | 'interrupt' = 'stop') => {
     clearEmotionSettleTimer();
     if (speakingWatchdogTimerRef.current) {
       clearTimeout(speakingWatchdogTimerRef.current);
@@ -531,9 +640,10 @@ const App: React.FC = () => {
     audioSourcesRef.current = [];
     nextStartTimeRef.current = 0;
     isAISpeakingRef.current = false;
+    logSpeakingChange(false, reason);
     echoCooldownUntilRef.current = Date.now() + 250;
     setEmoState(prev => ({ ...prev, isSpeaking: false, isThinking: false }));
-  }, [clearEmotionSettleTimer]);
+  }, [clearEmotionSettleTimer, logSpeakingChange]);
 
   const handleToggleCamera = useCallback(async (active: boolean) => {
     if (active && !enableCameraRef.current) {
@@ -618,6 +728,24 @@ const App: React.FC = () => {
     triggerHaptic([20, 30, 20]);
     void bluetoothRobotRef.current?.sendCommand('stop');
   }, [triggerHaptic]);
+
+  const handleJoystickChange = useCallback((direction: JoystickDirection, vector: { x: number; y: number }) => {
+    const isMoving = direction !== 'stop';
+    setEmoState(prev => ({
+      ...prev,
+      isMoving,
+      movementDirection: isMoving ? direction : undefined,
+      movementVector: isMoving ? vector : undefined,
+      obstacleDetected: false
+    }));
+
+    if (direction !== lastJoystickCommandRef.current) {
+      lastJoystickCommandRef.current = direction;
+      if (bluetoothRobotRef.current?.getConnectionStatus()) {
+        void bluetoothRobotRef.current.sendCommand(direction);
+      }
+    }
+  }, []);
 
   const handlePlaybackError = useCallback(() => {
     stopAudioPlayback();
@@ -849,7 +977,7 @@ const App: React.FC = () => {
 
             setTimeout(() => {
               setEmoState(prev => {
-                if (prev.obstacleDetected) {
+                if (prev.obstacleDetected && prev.emotion === EmoEmotion.ANGRY && prev.dynamicConfig?.label === 'OBSTACLE!') {
                   return {
                     ...prev,
                     emotion: EmoEmotion.NEUTRAL,
@@ -869,6 +997,19 @@ const App: React.FC = () => {
               dynamicConfig: { label: 'AVOIDED!' },
               movementDirection: newDirection
             }));
+
+            setTimeout(() => {
+              setEmoState(prev => {
+                if (prev.emotion === EmoEmotion.RELIEVED && prev.dynamicConfig?.label === 'AVOIDED!') {
+                  return {
+                    ...prev,
+                    emotion: EmoEmotion.NEUTRAL,
+                    dynamicConfig: { label: 'NEUTRAL' }
+                  };
+                }
+                return prev;
+              });
+            }, 2500);
           }
         );
       }
@@ -888,18 +1029,31 @@ const App: React.FC = () => {
         }
 
         const commit = () => {
-          setEmoState(prev => {
-            const sameEmotion = prev.emotion === emotion;
-            const sameLabel = (prev.dynamicConfig?.label || "") === (config?.label || "");
-            if (sameEmotion && sameLabel) {
-              return prev;
-            }
-            if (!isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
-              scheduleEmotionSettle(emotion);
-            }
-            return { ...prev, emotion, dynamicConfig: config };
-          });
-          lastFaceUpdateAtRef.current = Date.now();
+          const current = latestFaceRef.current;
+          const nextConfigJson = JSON.stringify(config || {});
+          if (current.emotion === emotion && JSON.stringify(current.dynamicConfig || {}) === nextConfigJson) {
+            return;
+          }
+
+          setBlinkTrigger(n => n + 1);
+          if (blinkSwapTimerRef.current) {
+            clearTimeout(blinkSwapTimerRef.current);
+          }
+          blinkSwapTimerRef.current = setTimeout(() => {
+            blinkSwapTimerRef.current = null;
+            setEmoState(prev => {
+              const sameEmotion = prev.emotion === emotion;
+              const sameConfig = JSON.stringify(prev.dynamicConfig || {}) === nextConfigJson;
+              if (sameEmotion && sameConfig) {
+                return prev;
+              }
+              if (!isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
+                scheduleEmotionSettle(emotion);
+              }
+              return { ...prev, emotion, dynamicConfig: config };
+            });
+            lastFaceUpdateAtRef.current = Date.now();
+          }, 90);
         };
 
         if (elapsed >= MIN_FACE_UPDATE_GAP_MS) {
@@ -936,7 +1090,7 @@ const App: React.FC = () => {
           applyFaceUpdateSmoothly(emotion, config);
         },
         onInterrupted: () => {
-          stopAudioPlayback();
+          stopAudioPlayback('interrupt');
           clearEmotionSettleTimer();
           setEmoState(prev => ({
             ...prev,
@@ -1048,7 +1202,11 @@ const App: React.FC = () => {
 
       setEmoState(prev => ({ ...prev, isConnected: true, emotion: EmoEmotion.HAPPY, dynamicConfig: { label: 'HAPPY' } }));
       setTimeout(() => {
-        setEmoState(prev => prev.isConnected ? ({ ...prev, emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } }) : prev);
+        setEmoState(prev =>
+          prev.isConnected && prev.emotion === EmoEmotion.HAPPY && prev.dynamicConfig?.label === 'HAPPY'
+            ? { ...prev, emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } }
+            : prev
+        );
       }, 2000);
 
     } catch (e: any) {
@@ -1067,6 +1225,8 @@ const App: React.FC = () => {
         void outputAudioContextRef.current.close().catch(() => {});
       }
       outputAudioContextRef.current = null;
+      outputAnalyserRef.current = null;
+      outputLevelRef.current = 0;
       pendingOutputBuffersRef.current = [];
       if (speakingWatchdogTimerRef.current) {
         clearTimeout(speakingWatchdogTimerRef.current);
@@ -1099,12 +1259,17 @@ const App: React.FC = () => {
       clearTimeout(pendingFaceUpdateTimerRef.current);
       pendingFaceUpdateTimerRef.current = null;
     }
+    if (blinkSwapTimerRef.current) {
+      clearTimeout(blinkSwapTimerRef.current);
+      blinkSwapTimerRef.current = null;
+    }
     if (speakingWatchdogTimerRef.current) {
       clearTimeout(speakingWatchdogTimerRef.current);
       speakingWatchdogTimerRef.current = null;
     }
     clearEmotionSettleTimer();
     pendingOutputBuffersRef.current = [];
+    logSpeakingChange(false, 'stop');
     setIsAudioBlocked(false);
 
     if (videoStreamRef.current) {
@@ -1126,6 +1291,8 @@ const App: React.FC = () => {
       void outputAudioContextRef.current.close().catch(() => {});
     }
     outputAudioContextRef.current = null;
+    outputAnalyserRef.current = null;
+    outputLevelRef.current = 0;
     if (inputProcessorRef.current) {
       inputProcessorRef.current.onaudioprocess = null;
       try { inputProcessorRef.current.disconnect(); } catch {}
@@ -1185,7 +1352,7 @@ const App: React.FC = () => {
       onClick={handleScreenTap}
     >
       <div className={`w-full h-full transition-all duration-1000 ${emoState.isConnected ? 'opacity-100' : 'opacity-40'} ${emoState.musicState?.isActive ? 'scale-75' : ''} ${emoState.emotion === EmoEmotion.NAP ? 'opacity-40 grayscale-[0.5]' : ''}`}>
-        <CatTechFace state={emoState} />
+        <CatTechFace state={emoState} blinkTrigger={blinkTrigger} outputLevelRef={outputLevelRef} />
       </div>
 
       <MusicStage
@@ -1538,6 +1705,12 @@ const App: React.FC = () => {
                     </label>
                   </div>
                 )}
+
+                <RobotJoystick
+                  isHardwareConnected={isRobotConnected}
+                  onVectorChange={handleJoystickChange}
+                  onHaptic={triggerHaptic}
+                />
 
                 <div className="mt-4 border-t border-white/10 pt-4">
                   <label className="flex items-center justify-between cursor-pointer">

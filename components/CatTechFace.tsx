@@ -3,11 +3,13 @@ import { EmoEmotion, EmoState } from '../types';
 
 interface CatTechFaceProps {
     state: EmoState;
+    blinkTrigger: number;
+    outputLevelRef: React.RefObject<number>;
 }
 
-export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
+export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, blinkTrigger, outputLevelRef }) => {
     const [blink, setBlink] = useState(false);
-    const [mouthOpen, setMouthOpen] = useState(0);
+    const [isBlinkOpening, setIsBlinkOpening] = useState(false);
     const [thinkingPhase, setThinkingPhase] = useState(0);
     const [isBreathing, setIsBreathing] = useState(false);
 
@@ -23,49 +25,144 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
     const [zzzParticles, setZzzParticles] = useState<{ id: number, left: number }[]>([]);
 
     const rafRef = useRef<number | null>(null);
+    const mouthContainerRef = useRef<HTMLDivElement | null>(null);
+    const pillMouthRef = useRef<HTMLDivElement | null>(null);
+    const belowThresholdSinceRef = useRef<number | null>(null);
+    const blinkSuppressRef = useRef(false);
+    const prevBlinkTriggerRef = useRef(blinkTrigger);
+    const triggerBlinkFnRef = useRef<((allowDouble?: boolean) => void) | null>(null);
     const thinkingTimeoutRef = useRef<any>(null);
     const lidTimeoutRef = useRef<any>(null);
     const listeningTimeoutRef = useRef<any>(null);
     const zzzIntervalRef = useRef<any>(null);
 
-    // Blinking logic
-    useEffect(() => {
-        if (state.emotion === EmoEmotion.NAP || state.emotion === EmoEmotion.SLEEPY || state.emotion === EmoEmotion.SURPRISED || state.emotion === EmoEmotion.SCARED) return;
-        if (state.emotion === EmoEmotion.DYNAMIC && state.dynamicConfig?.animation === 'freeze') return;
+    blinkSuppressRef.current =
+        state.emotion === EmoEmotion.NAP ||
+        state.emotion === EmoEmotion.SLEEPY ||
+        state.emotion === EmoEmotion.SURPRISED ||
+        state.emotion === EmoEmotion.SCARED ||
+        (state.emotion === EmoEmotion.DYNAMIC && state.dynamicConfig?.animation === 'freeze');
 
-        let blinkTimeout: ReturnType<typeof setTimeout>;
+    // Blinking logic (timer never resets on emotion changes)
+    useEffect(() => {
+        let blinkTimeout: ReturnType<typeof setTimeout> | null = null;
         let blinkEndTimeout: ReturnType<typeof setTimeout> | null = null;
+        let openPhaseTimeout: ReturnType<typeof setTimeout> | null = null;
+        let doubleBlinkTimeout: ReturnType<typeof setTimeout> | null = null;
+        let doubleBlinkEndTimeout: ReturnType<typeof setTimeout> | null = null;
+        let doubleOpenPhaseTimeout: ReturnType<typeof setTimeout> | null = null;
 
-        const triggerBlink = () => {
-            setBlink(true);
-            blinkEndTimeout = setTimeout(() => setBlink(false), 300);
-            const nextBlink = Math.random() * 3000 + 2000;
-            blinkTimeout = setTimeout(triggerBlink, nextBlink);
-        };
+        const fireSingleBlink = (allowDouble = false) => {
+            if (blinkSuppressRef.current) return;
 
-        blinkTimeout = setTimeout(triggerBlink, 3000);
-        return () => {
-            clearTimeout(blinkTimeout);
             if (blinkEndTimeout) clearTimeout(blinkEndTimeout);
-        };
-    }, [state.emotion, state.dynamicConfig?.animation]);
+            if (openPhaseTimeout) clearTimeout(openPhaseTimeout);
+            if (doubleBlinkTimeout) clearTimeout(doubleBlinkTimeout);
+            if (doubleBlinkEndTimeout) clearTimeout(doubleBlinkEndTimeout);
+            if (doubleOpenPhaseTimeout) clearTimeout(doubleOpenPhaseTimeout);
 
-    // Speaking mouth animation
-    useEffect(() => {
-        if (state.isSpeaking) {
-            const animateMouth = () => {
-                setMouthOpen(Math.random() * 0.8 + 0.2);
-                rafRef.current = requestAnimationFrame(animateMouth);
-            };
-            animateMouth();
-        } else {
-            setMouthOpen(0);
-            if (rafRef.current) cancelAnimationFrame(rafRef.current);
-        }
-        return () => {
-            if (rafRef.current) cancelAnimationFrame(rafRef.current);
+            setIsBlinkOpening(false);
+            setBlink(true);
+
+            blinkEndTimeout = setTimeout(() => {
+                setBlink(false);
+                setIsBlinkOpening(true);
+                openPhaseTimeout = setTimeout(() => setIsBlinkOpening(false), 160);
+
+                if (allowDouble && Math.random() < 0.15) {
+                    doubleBlinkTimeout = setTimeout(() => {
+                        if (blinkSuppressRef.current) return;
+                        setIsBlinkOpening(false);
+                        setBlink(true);
+                        doubleBlinkEndTimeout = setTimeout(() => {
+                            setBlink(false);
+                            setIsBlinkOpening(true);
+                            doubleOpenPhaseTimeout = setTimeout(() => setIsBlinkOpening(false), 160);
+                        }, 110);
+                    }, 140);
+                }
+            }, 110);
         };
-    }, [state.isSpeaking]);
+
+        triggerBlinkFnRef.current = fireSingleBlink;
+
+        const scheduleNext = () => {
+            const nextDelay = 2500 + Math.random() * 3500;
+            blinkTimeout = setTimeout(() => {
+                fireSingleBlink(true);
+                scheduleNext();
+            }, nextDelay);
+        };
+
+        scheduleNext();
+        return () => {
+            triggerBlinkFnRef.current = null;
+            if (blinkTimeout) clearTimeout(blinkTimeout);
+            if (blinkEndTimeout) clearTimeout(blinkEndTimeout);
+            if (openPhaseTimeout) clearTimeout(openPhaseTimeout);
+            if (doubleBlinkTimeout) clearTimeout(doubleBlinkTimeout);
+            if (doubleBlinkEndTimeout) clearTimeout(doubleBlinkEndTimeout);
+            if (doubleOpenPhaseTimeout) clearTimeout(doubleOpenPhaseTimeout);
+        };
+    }, []);
+
+    useEffect(() => {
+        if (prevBlinkTriggerRef.current === blinkTrigger) return;
+        prevBlinkTriggerRef.current = blinkTrigger;
+        if (!blinkSuppressRef.current) {
+            triggerBlinkFnRef.current?.(false);
+        }
+    }, [blinkTrigger]);
+
+    // Real audio-level mouth animation driven by outputLevelRef via DOM refs
+    useEffect(() => {
+        const THRESHOLD = 0.012;
+        const CLOSE_HOLD_MS = 120;
+
+        const updateMouth = (now: number) => {
+            const rawLevel = outputLevelRef.current ?? 0;
+            const isAbove = rawLevel > THRESHOLD;
+
+            if (isAbove) {
+                belowThresholdSinceRef.current = null;
+            } else if (belowThresholdSinceRef.current === null) {
+                belowThresholdSinceRef.current = now;
+            }
+
+            const isClosed = !isAbove && (now - (belowThresholdSinceRef.current ?? now) >= CLOSE_HOLD_MS);
+            const normalized = isClosed ? 0 : Math.min(1, Math.max(0, (rawLevel - THRESHOLD) / 0.18));
+
+            if (mouthContainerRef.current) {
+                if (isClosed) {
+                    mouthContainerRef.current.style.transform = 'scaleY(1)';
+                } else {
+                    const scaleY = 1 + normalized * 0.9;
+                    mouthContainerRef.current.style.transform = `scaleY(${scaleY.toFixed(3)})`;
+                }
+            }
+
+            if (pillMouthRef.current) {
+                if (isClosed) {
+                    pillMouthRef.current.style.height = '0vmin';
+                    pillMouthRef.current.style.opacity = '0';
+                } else {
+                    const heightVmin = Math.max(0.8, normalized * 8);
+                    pillMouthRef.current.style.height = `${heightVmin.toFixed(2)}vmin`;
+                    pillMouthRef.current.style.opacity = '0.9';
+                }
+            }
+
+            rafRef.current = requestAnimationFrame(updateMouth);
+        };
+
+        rafRef.current = requestAnimationFrame(updateMouth);
+        return () => {
+            if (rafRef.current !== null) {
+                cancelAnimationFrame(rafRef.current);
+                rafRef.current = null;
+            }
+        };
+    }, [outputLevelRef]);
 
     // Generic Thinking Animation Loop (Purple Face)
     useEffect(() => {
@@ -104,6 +201,13 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
 
     // Directional Eye Movement Based on Robot Movement
     useEffect(() => {
+        if (state.isMoving && state.movementVector) {
+            setEyeDirection({
+                x: state.movementVector.x * 40,
+                y: -state.movementVector.y * 30
+            });
+            return;
+        }
         if (state.isMoving && state.movementDirection) {
             const dir = state.movementDirection;
 
@@ -128,7 +232,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
         } else if (!state.isMoving) {
             setEyeDirection({ x: 0, y: 0 });
         }
-    }, [state.isMoving, state.movementDirection]);
+    }, [state.isMoving, state.movementDirection, state.movementVector]);
 
     // Sleepy Breathing Loop
     useEffect(() => {
@@ -193,7 +297,43 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
 
     const getEyeStyles = (isLeft: boolean) => {
         const overflow = (state.emotion === EmoEmotion.HAPPY || state.emotion === EmoEmotion.FUNNY || state.emotion === EmoEmotion.EXCITED || state.emotion === EmoEmotion.RELIEVED) ? "overflow-visible" : "overflow-hidden";
-        const base = `absolute top-1/2 -translate-y-1/2 transition-all duration-700 ease-[cubic-bezier(0.4,0,0.2,1)] ${overflow}`;
+        let durationClass = "duration-[400ms]";
+        if (blink) {
+            durationClass = "duration-[90ms]";
+        } else if (isBlinkOpening) {
+            durationClass = "duration-[150ms]";
+        } else {
+            switch (state.emotion) {
+                case EmoEmotion.SURPRISED:
+                case EmoEmotion.SCARED:
+                case EmoEmotion.EXCITED:
+                    durationClass = "duration-[150ms]";
+                    break;
+                case EmoEmotion.ANGRY:
+                    durationClass = "duration-[250ms]";
+                    break;
+                case EmoEmotion.HAPPY:
+                case EmoEmotion.FUNNY:
+                case EmoEmotion.MISCHIEVOUS:
+                case EmoEmotion.CURIOUS:
+                case EmoEmotion.CONFUSED:
+                    durationClass = "duration-[350ms]";
+                    break;
+                case EmoEmotion.SAD:
+                case EmoEmotion.RELIEVED:
+                case EmoEmotion.SLEEPY:
+                case EmoEmotion.THINKING:
+                    durationClass = "duration-[800ms]";
+                    break;
+                case EmoEmotion.NAP:
+                    durationClass = "duration-[1200ms]";
+                    break;
+                default:
+                    durationClass = "duration-[400ms]";
+                    break;
+            }
+        }
+        const base = `absolute top-1/2 -translate-y-1/2 transition-all ${durationClass} ease-[cubic-bezier(0.2,0,0,1)] ${overflow}`;
         let pos = isLeft ? "left-[18%]" : "right-[18%]";
 
         // Default Neutral
@@ -584,81 +724,96 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
             );
         }
 
-        if (state.isSpeaking) {
+        const renderEmotionMouthShape = () => {
+            // VAST DYNAMIC MOUTHS
+            if (state.emotion === EmoEmotion.DYNAMIC && state.dynamicConfig) {
+                const { mouthType } = state.dynamicConfig;
+                if (mouthType === 'smile') return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[8vmin] bg-white rounded-b-full shadow-[0_0_3vmin_rgba(255,255,255,0.5)]" />;
+                if (mouthType === 'frown') return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[12vmin] h-[6vmin] border-t-[1.5vmin] border-current rounded-t-full opacity-90" />;
+                if (mouthType === 'line') return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] h-[1vmin] bg-white rounded-full" />;
+                if (mouthType === 'open') return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[6vmin] h-[6vmin] bg-black border border-white rounded-full" />;
+                if (mouthType === 'small_o') return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[4vmin] h-[4vmin] border-[0.5vmin] border-white rounded-full" />;
+                if (mouthType === 'wavy') return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[14vmin] h-[2vmin] bg-transparent border-b-2 border-white rounded-[50%]" />;
+                if (mouthType === 'zigzag') return (
+                    <svg className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[4vmin] overflow-visible" viewBox="0 0 100 20">
+                        <path d="M0,10 L10,0 L20,10 L30,0 L40,10 L50,0 L60,10 L70,0 L80,10 L90,0 L100,10" fill="none" stroke="white" strokeWidth="5" strokeLinecap="round" />
+                    </svg>
+                );
+                if (mouthType === 'teeth') return (
+                    <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[6vmin] bg-white rounded-[1vmin] overflow-hidden flex items-center justify-center">
+                        <div className="w-full h-[0.5vmin] bg-black"></div>
+                        <div className="absolute top-0 left-[20%] w-[0.5vmin] h-full bg-black"></div>
+                        <div className="absolute top-0 left-[40%] w-[0.5vmin] h-full bg-black"></div>
+                        <div className="absolute top-0 left-[60%] w-[0.5vmin] h-full bg-black"></div>
+                        <div className="absolute top-0 left-[80%] w-[0.5vmin] h-full bg-black"></div>
+                    </div>
+                );
+                if (mouthType === 'smirk') return (
+                    <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] h-[4vmin] border-b-[1vmin] border-white rounded-full rotate-[-10deg]">
+                        <div className="absolute -right-[1vmin] -top-[1vmin] w-[2vmin] h-[1vmin] bg-white rounded-full rotate-45"></div>
+                    </div>
+                );
+            }
+
+            switch (state.emotion) {
+                case EmoEmotion.HAPPY:
+                    return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[8vmin] bg-white rounded-b-full shadow-[0_0_3vmin_rgba(255,255,255,0.5)]" />;
+                case EmoEmotion.EXCITED:
+                    return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[18vmin] h-[11vmin] bg-white rounded-b-[6vmin] rounded-t-[1vmin] shadow-[0_0_4vmin_rgba(255,255,255,0.7)]" />;
+                case EmoEmotion.FUNNY:
+                    return (
+                        <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[8vmin] bg-white rounded-b-full shadow-[0_0_3vmin_rgba(255,255,255,0.5)] overflow-hidden">
+                            <div className="absolute bottom-0 right-[20%] w-[7vmin] h-[7vmin] bg-red-400 rounded-t-full origin-bottom rotate-12 animate-pulse"></div>
+                        </div>
+                    );
+                case EmoEmotion.SAD:
+                    return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[12vmin] h-[6vmin] border-t-[1.5vmin] border-white rounded-t-full opacity-90 animate-pulse" />;
+                case EmoEmotion.SURPRISED:
+                    return <div className="absolute bottom-[15%] left-1/2 -translate-x-1/2 w-[6vmin] h-[6vmin] border-[1vmin] border-yellow-300 rounded-full" />;
+                case EmoEmotion.CURIOUS:
+                    return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[5vmin] h-[5vmin] border-[0.8vmin] border-cyan-200 rounded-[30%]" />;
+                case EmoEmotion.CONFUSED:
+                    return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] h-[3vmin] border-b-[1vmin] border-cyan-400 rounded-[50%] rotate-[-5deg]" />;
+                case EmoEmotion.MISCHIEVOUS:
+                    return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[10vmin] h-[4vmin] border-b-[1.2vmin] border-white rounded-[50%] -rotate-12 opacity-90" />;
+                case EmoEmotion.SCARED:
+                    return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[4vmin] h-[4vmin] border-[1vmin] border-white rounded-full animate-[shiver_0.1s_infinite]" />;
+                case EmoEmotion.RELIEVED:
+                    return <div className="absolute bottom-[22%] left-1/2 -translate-x-1/2 w-[10vmin] h-[5vmin] border-b-[1vmin] border-white rounded-full opacity-90" />;
+                case EmoEmotion.ANGRY:
+                    return (
+                        <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[28vmin] h-[12vmin]">
+                            <svg viewBox="0 0 100 40" className="w-full h-full overflow-visible">
+                                <path d="M2,20 L15,5 L25,35 L40,5 L50,35 L65,5 L80,35 L98,20" fill="none" stroke="#ef4444" strokeWidth="5" strokeLinecap="square" strokeLinejoin="bevel" />
+                            </svg>
+                        </div>
+                    );
+                default:
+                    return null;
+            }
+        };
+
+        const emotionMouth = renderEmotionMouthShape();
+        if (emotionMouth) {
             return (
                 <div
-                    className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] bg-white rounded-full transition-all duration-75 shadow-[0_0_3vmin_rgba(255,255,255,0.6)]"
-                    style={{ height: `${mouthOpen * 8}vmin`, opacity: 0.9 }}
-                />
-            );
-        }
-
-        // VAST DYNAMIC MOUTHS
-        if (state.emotion === EmoEmotion.DYNAMIC && state.dynamicConfig) {
-            const { mouthType } = state.dynamicConfig;
-            if (mouthType === 'smile') return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[8vmin] bg-white rounded-b-full shadow-[0_0_3vmin_rgba(255,255,255,0.5)]" />;
-            if (mouthType === 'frown') return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[12vmin] h-[6vmin] border-t-[1.5vmin] border-current rounded-t-full opacity-90" />;
-            if (mouthType === 'line') return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] h-[1vmin] bg-white rounded-full" />;
-            if (mouthType === 'open') return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[6vmin] h-[6vmin] bg-black border border-white rounded-full" />;
-            if (mouthType === 'small_o') return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[4vmin] h-[4vmin] border-[0.5vmin] border-white rounded-full" />;
-            if (mouthType === 'wavy') return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[14vmin] h-[2vmin] bg-transparent border-b-2 border-white rounded-[50%]" />;
-            if (mouthType === 'zigzag') return (
-                <svg className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[4vmin] overflow-visible" viewBox="0 0 100 20">
-                    <path d="M0,10 L10,0 L20,10 L30,0 L40,10 L50,0 L60,10 L70,0 L80,10 L90,0 L100,10" fill="none" stroke="white" strokeWidth="5" strokeLinecap="round" />
-                </svg>
-            );
-            if (mouthType === 'teeth') return (
-                <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[6vmin] bg-white rounded-[1vmin] overflow-hidden flex items-center justify-center">
-                    <div className="w-full h-[0.5vmin] bg-black"></div>
-                    <div className="absolute top-0 left-[20%] w-[0.5vmin] h-full bg-black"></div>
-                    <div className="absolute top-0 left-[40%] w-[0.5vmin] h-full bg-black"></div>
-                    <div className="absolute top-0 left-[60%] w-[0.5vmin] h-full bg-black"></div>
-                    <div className="absolute top-0 left-[80%] w-[0.5vmin] h-full bg-black"></div>
-                </div>
-            );
-            if (mouthType === 'smirk') return (
-                <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] h-[4vmin] border-b-[1vmin] border-white rounded-full rotate-[-10deg]">
-                    <div className="absolute -right-[1vmin] -top-[1vmin] w-[2vmin] h-[1vmin] bg-white rounded-full rotate-45"></div>
+                    ref={mouthContainerRef}
+                    className="absolute inset-0 pointer-events-none"
+                    style={{ transformOrigin: '50% 78%' }}
+                >
+                    {emotionMouth}
                 </div>
             );
         }
 
-        switch (state.emotion) {
-            case EmoEmotion.HAPPY:
-                return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[8vmin] bg-white rounded-b-full shadow-[0_0_3vmin_rgba(255,255,255,0.5)]" />;
-            case EmoEmotion.EXCITED:
-                return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[18vmin] h-[11vmin] bg-white rounded-b-[6vmin] rounded-t-[1vmin] shadow-[0_0_4vmin_rgba(255,255,255,0.7)]" />;
-            case EmoEmotion.FUNNY:
-                return (
-                    <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[16vmin] h-[8vmin] bg-white rounded-b-full shadow-[0_0_3vmin_rgba(255,255,255,0.5)] overflow-hidden">
-                        <div className="absolute bottom-0 right-[20%] w-[7vmin] h-[7vmin] bg-red-400 rounded-t-full origin-bottom rotate-12 animate-pulse"></div>
-                    </div>
-                );
-            case EmoEmotion.SAD:
-                return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[12vmin] h-[6vmin] border-t-[1.5vmin] border-white rounded-t-full opacity-90 animate-pulse" />;
-            case EmoEmotion.SURPRISED:
-                return <div className="absolute bottom-[15%] left-1/2 -translate-x-1/2 w-[6vmin] h-[6vmin] border-[1vmin] border-yellow-300 rounded-full" />;
-            case EmoEmotion.CURIOUS:
-                return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[5vmin] h-[5vmin] border-[0.8vmin] border-cyan-200 rounded-[30%]" />;
-            case EmoEmotion.CONFUSED:
-                return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] h-[3vmin] border-b-[1vmin] border-cyan-400 rounded-[50%] rotate-[-5deg]" />;
-            case EmoEmotion.MISCHIEVOUS:
-                return <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[10vmin] h-[4vmin] border-b-[1.2vmin] border-white rounded-[50%] -rotate-12 opacity-90" />;
-            case EmoEmotion.SCARED:
-                return <div className="absolute bottom-[18%] left-1/2 -translate-x-1/2 w-[4vmin] h-[4vmin] border-[1vmin] border-white rounded-full animate-[shiver_0.1s_infinite]" />;
-            case EmoEmotion.RELIEVED:
-                return <div className="absolute bottom-[22%] left-1/2 -translate-x-1/2 w-[10vmin] h-[5vmin] border-b-[1vmin] border-white rounded-full opacity-90" />;
-            case EmoEmotion.ANGRY:
-                return (
-                    <div className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[28vmin] h-[12vmin]">
-                        <svg viewBox="0 0 100 40" className="w-full h-full overflow-visible">
-                            <path d="M2,20 L15,5 L25,35 L40,5 L50,35 L65,5 L80,35 L98,20" fill="none" stroke="#ef4444" strokeWidth="5" strokeLinecap="square" strokeLinejoin="bevel" />
-                        </svg>
-                    </div>
-                );
-            default:
-                return null;
-        }
+        // Emotions with no mouth: show small white pill only while audio level is above threshold
+        return (
+            <div
+                ref={pillMouthRef}
+                className="absolute bottom-[20%] left-1/2 -translate-x-1/2 w-[12vmin] bg-white rounded-full shadow-[0_0_3vmin_rgba(255,255,255,0.6)] pointer-events-none"
+                style={{ height: '0vmin', opacity: 0 }}
+            />
+        );
     };
 
     const renderHands = () => {
@@ -827,7 +982,16 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
          }
        `}</style>
 
-            <div className="absolute inset-0 -translate-y-[10%] pointer-events-none">
+            <div
+                className="absolute inset-0 -translate-y-[10%] pointer-events-none transition-transform duration-150 ease-out"
+                style={
+                    state.isMoving && state.movementVector
+                        ? {
+                              transform: `translate3d(${state.movementVector.x * 3}vmin, ${-state.movementVector.y * 2.5}vmin, 0) rotate(${state.movementVector.x * 6}deg) scale(${1 + state.movementVector.y * 0.05})`,
+                          }
+                        : undefined
+                }
+            >
                 <div className={`absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[80vmin] h-[80vmin] rounded-full blur-[100px] pointer-events-none transition-colors duration-1000 ${state.emotion === EmoEmotion.ANGRY ? "bg-red-950/60 animate-pulse" :
                         state.emotion === EmoEmotion.HAPPY ? "bg-green-900/20" :
                             state.emotion === EmoEmotion.SAD ? "bg-blue-900/20" :
