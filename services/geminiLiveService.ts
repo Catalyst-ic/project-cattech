@@ -22,7 +22,9 @@ interface ServiceConfig {
         key?: string;
         mode?: 'original' | 'karaoke';
         start_offset?: number;
+        queue?: string[];
     }) => void;
+    onQueueControl?: (action: 'next' | 'previous' | 'add' | 'clear', songs?: string[]) => void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
 }
 
@@ -70,6 +72,8 @@ export class GeminiLiveService {
     private lastFaceEmotion: EmoEmotion | null = null;
     private lastFaceUpdateAt: number = 0;
     private hasAudioStartedInTurn: boolean = false;
+    private hasSpeechOrTextInTurn: boolean = false;
+    private hasToolCallInTurn: boolean = false;
     private cancelledToolCallIds: Set<string> = new Set();
     private pendingFaceUpdate: {
         emotion: EmoEmotion;
@@ -94,6 +98,8 @@ export class GeminiLiveService {
         this.cancelledToolCallIds.clear();
         this.currentInputTranscript = "";
         this.currentTurnTranscript = "";
+        this.hasSpeechOrTextInTurn = false;
+        this.hasToolCallInTurn = false;
 
         if (this.reconnectTimeoutId) {
             clearTimeout(this.reconnectTimeoutId);
@@ -133,9 +139,11 @@ export class GeminiLiveService {
 
             const now = Date.now();
 
-            // Only track the FIRST chunk of a new input session
+            // Only track the FIRST chunk of a new input session without clobbering an existing transcript
             if (!this.isProcessingInput) {
-                this.lastUserInput = "[User spoke - audio input received]";
+                if (!this.lastUserInput) {
+                    this.lastUserInput = "[User spoke - audio input received]";
+                }
                 this.lastInputTime = now;
                 this.isProcessingInput = true;
 
@@ -247,6 +255,8 @@ export class GeminiLiveService {
 
         this.clearPendingFaceUpdate();
         this.hasAudioStartedInTurn = false;
+        this.hasSpeechOrTextInTurn = false;
+        this.hasToolCallInTurn = false;
         this.isInThinkingState = false;
 
         if (this.websocket) {
@@ -474,7 +484,15 @@ Do this NOW.`;
                     let recentConversation = "";
                     try {
                         storedMemory = localStorage.getItem("cattech_memory") || "";
-                        recentConversation = localStorage.getItem("cattech_recent_conversation") || "";
+                        const rawRecent = localStorage.getItem("cattech_recent_conversation") || "";
+                        if (!isReconnection && rawRecent) {
+                            recentConversation = rawRecent
+                                .split("\n")
+                                .filter(line => !/\[(Searching Music:|Changed face to:|Entered Nap Mode|Stopped Music)/.test(line))
+                                .join("\n");
+                        } else {
+                            recentConversation = rawRecent;
+                        }
                     } catch {
                         // Ignore storage errors
                     }
@@ -621,6 +639,8 @@ Do this NOW.`;
                     this.isProcessingInput = false;
                     this.clearPendingFaceUpdate();
                     this.hasAudioStartedInTurn = false;
+                    this.hasSpeechOrTextInTurn = false;
+                    this.hasToolCallInTurn = false;
                     this.isInThinkingState = false;
                     this.websocket = null;
 
@@ -737,6 +757,7 @@ Do this NOW.`;
         if (!data || typeof data !== "object") return;
 
         if (data.type === "toolCall" && Array.isArray(data.functionCalls)) {
+            this.hasToolCallInTurn = true;
             for (const fc of data.functionCalls) {
                 try {
                     if (fc.name === 'update_face') {
@@ -868,6 +889,30 @@ Do this NOW.`;
                             id: fc.id,
                             name: fc.name
                         }]);
+                    } else if (fc.name === 'find_song_timestamps') {
+                        const args = (fc.args || {}) as any;
+                        const songQuery = typeof args.song === 'string' ? args.song.trim() : '';
+                        let lyricsResult: Record<string, unknown> = { found: false };
+
+                        if (songQuery) {
+                            try {
+                                const res = await fetch(`/api/music/lyrics?q=${encodeURIComponent(songQuery)}`);
+                                if (res.ok) {
+                                    const data = await res.json();
+                                    if (data && typeof data === 'object') {
+                                        lyricsResult = data;
+                                    }
+                                }
+                            } catch {
+                                lyricsResult = { found: false };
+                            }
+                        }
+
+                        this.sendToolResponse([{
+                            response: { result: lyricsResult },
+                            id: fc.id,
+                            name: fc.name
+                        }]);
                     } else if (fc.name === 'start_music_performance') {
                         const args = (fc.args || {}) as any;
                         if (this.config.onMusicControl) {
@@ -878,13 +923,27 @@ Do this NOW.`;
                                 chords: args.chords || ["C", "G", "Am", "F"],
                                 key: args.key || "C Major",
                                 mode: args.mode,
-                                start_offset: args.start_offset || 0
+                                start_offset: args.start_offset || 0,
+                                queue: Array.isArray(args.queue) ? args.queue : undefined
                             });
                         }
                         this.lastAIResponse += ` [Searching Music: ${args.search_query}]`;
 
                         this.sendToolResponse([{
                             response: { result: { status: "searching" } },
+                            id: fc.id,
+                            name: fc.name
+                        }]);
+                    } else if (fc.name === 'music_queue_control') {
+                        const args = (fc.args || {}) as any;
+                        if (this.config.onQueueControl) {
+                            this.config.onQueueControl(
+                                args.action,
+                                Array.isArray(args.songs) ? args.songs : undefined
+                            );
+                        }
+                        this.sendToolResponse([{
+                            response: { result: { status: 'ok' } },
                             id: fc.id,
                             name: fc.name
                         }]);
@@ -980,6 +1039,7 @@ Do this NOW.`;
                 if (!audioBuffer) return;
 
                 this.hasAudioStartedInTurn = true;
+                this.hasSpeechOrTextInTurn = true;
                 if (this.pendingFaceUpdate) {
                     this.flushPendingFaceUpdate();
                 }
@@ -1000,6 +1060,7 @@ Do this NOW.`;
         }
 
         if (data.type === "text" && typeof data.text === "string" && data.text.trim()) {
+            this.hasSpeechOrTextInTurn = true;
             this.lastAIResponse = data.text.trim();
             this.config.onModelText?.(this.lastAIResponse);
             return;
@@ -1019,6 +1080,7 @@ Do this NOW.`;
             this.currentTurnTranscript += data.text;
             const combined = this.currentTurnTranscript.trim();
             if (combined) {
+                this.hasSpeechOrTextInTurn = true;
                 this.config.onModelText?.(combined);
             }
             return;
@@ -1028,6 +1090,8 @@ Do this NOW.`;
             this.currentInputTranscript = "";
             this.currentTurnTranscript = "";
             this.hasAudioStartedInTurn = false;
+            this.hasSpeechOrTextInTurn = false;
+            this.hasToolCallInTurn = false;
             this.isInThinkingState = false;
             this.clearPendingFaceUpdate();
             this.config.onInterrupted();
@@ -1038,8 +1102,23 @@ Do this NOW.`;
             this.flushPendingFaceUpdate();
             this.hasAudioStartedInTurn = false;
             const spokenTranscript = this.currentTurnTranscript.trim();
+            const isToolOnlySubTurn = this.hasToolCallInTurn && !this.hasSpeechOrTextInTurn && !spokenTranscript;
+            this.hasToolCallInTurn = false;
+            this.hasSpeechOrTextInTurn = false;
+            this.currentTurnTranscript = "";
+
+            if (isToolOnlySubTurn) {
+                // Keep user transcript intact until the spoken follow-up turn finishes
+                this.lastAIResponse = "";
+                if (this.isInThinkingState) {
+                    this.isInThinkingState = false;
+                }
+                this.config.onTurnComplete();
+                return;
+            }
+
             if (spokenTranscript) {
-                if (!this.lastAIResponse || this.lastAIResponse.startsWith("[AI responded")) {
+                if (!this.lastAIResponse || this.lastAIResponse.startsWith("[AI responded") || /^\[Changed face to:[^\]]+\]$/.test(this.lastAIResponse.trim())) {
                     this.lastAIResponse = spokenTranscript;
                     this.config.onModelText?.(this.lastAIResponse);
                 } else {
@@ -1047,7 +1126,6 @@ Do this NOW.`;
                 }
             }
             this.currentInputTranscript = "";
-            this.currentTurnTranscript = "";
 
             if (this.isInThinkingState) {
                 this.isInThinkingState = false;

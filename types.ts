@@ -35,6 +35,10 @@ export interface VoiceConfig {
   scramble: number; // Reserved for future granulization. Default 0.0
 }
 
+export interface QueueItem {
+  query: string;
+}
+
 export interface MusicState {
   isActive: boolean;
   songName?: string;
@@ -45,8 +49,14 @@ export interface MusicState {
   musicKey?: string; // e.g. "C Major"
   coverArtUrl?: string;
   audioUrl?: string;
+  videoId?: string;
+  candidates?: string[];
+  durationSec?: number;
   mode?: 'original' | 'karaoke';
   startOffset?: number;
+  queue?: QueueItem[];
+  history?: QueueItem[];
+  currentQuery?: string;
 }
 
 export interface EmoState {

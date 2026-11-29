@@ -4,6 +4,17 @@ import path from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
 import { GoogleGenAI, Modality, Type } from "@google/genai";
 import type { FunctionDeclaration, LiveServerMessage, Session } from "@google/genai";
+import {
+  buildLyricsResult,
+  getCachedMusicSearch,
+  isYouTubeQuotaExceeded,
+  parseIso8601Duration,
+  rankMusicCandidates,
+  setCachedMusicSearch,
+  type CachedMusicSearchEntry,
+  type LrclibSearchRecord,
+  type MusicSearchCandidate,
+} from "./utils/musicSearchUtils.ts";
 
 const PORT = 3000;
 const HOST = "0.0.0.0";
@@ -201,6 +212,21 @@ const functionDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: "find_song_timestamps",
+    description:
+      "Looks up timestamped lyrics so you can start playback at a specific part. Call it BEFORE start_music_performance whenever the user asks for a particular part of a song (chorus, verse, bridge, a lyric line, 'skip the intro').",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        song: {
+          type: Type.STRING,
+          description: "Song title and artist to look up timestamped lyrics for.",
+        },
+      },
+      required: ["song"],
+    },
+  },
+  {
     name: "start_music_performance",
     description:
       "ACTIVATES MUSIC MODE. Call this tool to play music or recite lyrics. Do NOT fabricate URLs.",
@@ -238,10 +264,36 @@ const functionDeclarations: FunctionDeclaration[] = [
         start_offset: {
           type: Type.NUMBER,
           description:
-            "Start time in seconds. Defaults to 0 (beginning). ONLY set this if the user explicitly asks to start from a specific time or section. Otherwise, leave undefined to force start from 0.",
+            "Start time in seconds. Use 0 unless the user asked for a specific part; then use a time from find_song_timestamps, 1 second before the line's timestamp. Never guess a timestamp.",
+        },
+        queue: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            "Extra songs to play after this one, in order (each 'song title artist'). Use it when the user asks for several songs or says 'play something in a queue'. If they named no songs, pick 3-5 that fit what they asked for.",
         },
       },
       required: ["search_query", "mode"],
+    },
+  },
+  {
+    name: "music_queue_control",
+    description: "Controls the song queue while music is playing. Call it silently.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ["next", "previous", "add", "clear"],
+          description: "Queue action to perform.",
+        },
+        songs: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: "Array of songs (each 'song title artist') used by the add action.",
+        },
+      },
+      required: ["action"],
     },
   },
   {
@@ -343,10 +395,10 @@ EMOTION TIMING & NATURAL FLOW (CRITICAL)
 
 - Let facial expressions feel natural, calm, and proportional to the conversation—like a living companion, not a slideshow of random faces.
 - **Keep expressions steady across routine turns:** Stay on 'neutral', 'happy', or 'curious' during normal back-and-forth. Do NOT change your face on every single turn just for variety.
-- **At most once per response, BEFORE speaking:** If your emotional tone genuinely shifts for this reply, call \`update_face\` once right before you start speaking so the expression arrives with your voice.
+- **At most once per response, BEFORE speaking:** If your emotional tone genuinely shifts for this reply, call \`update_face\` once right before you start speaking so the expression arrives with your voice, then **immediately deliver your spoken reply**—never end a conversational turn silently on \`update_face\` alone.
 - **NEVER interrupt yourself mid-sentence** to call \`update_face\`. Finish your thought smoothly with the expression you started with.
 - **Reserve intense emotions** (\`excited\`, \`surprised\`, \`angry\`, \`scared\`, \`sad\`, \`thinking\`) strictly for moments that truly warrant them—never force extreme expressions onto casual remarks.
-- **Bridge State:** After the user stops speaking, respond promptly without calling \`update_face\` separately from your reply. Only use \`thinking\` sparingly when genuinely pausing on a difficult question.
+- **Bridge State:** After the user stops speaking, respond promptly with spoken audio without calling \`update_face\` separately unless your emotion genuinely shifts. Only use \`thinking\` sparingly when genuinely pausing on a difficult question.
 
 ════════════════════════════════════════════════════════════════════════════════
 MUSIC MODE (STRICT PROTOCOL)
@@ -358,10 +410,20 @@ MUSIC MODE (STRICT PROTOCOL)
 - Do not apologize for errors.
 - REMAIN SILENT.
 
-**START FROM BEGINNING:** By default, playback MUST start from 0:00.
-- **DO NOT** attempt to seek to the chorus, bridge, or "best part" unless explicitly commanded.
-- Only set \`start_offset\` if the user says "start from [time]" or "play the chorus" (implies seeking).
-- If the user says "play [song]", \`start_offset\` must be 0 or undefined.
+**START TIMESTAMP SELECTION:**
+- The default is still 0:00.
+- If the user asks for a part of the song, first call \`find_song_timestamps\` (silently). Pick the start from the returned lines: a quoted lyric means the first line that matches it; "chorus" means the first line of the lyrics that repeat the most; verse, bridge and outro are chosen from the structure of the lyrics; "solo" means the gap between lyric lines that is the longest. Then call \`start_music_performance\` with \`start_offset\` = that time minus 1 second (minimum 0).
+- If \`found\` is false or you cannot find the part, start from 0 and do not invent a timestamp. This is the only case where you may say one short sentence at the start of music, to say you could not find that part.
+- Never read the returned lyrics aloud or show them; use them only to choose a timestamp.
+- Keep the SILENCE rule otherwise.
+
+**QUEUE:**
+- If the user asks for several songs or says "play something in a queue", call \`start_music_performance\` once with the first song as \`search_query\` and the rest in \`queue\`. If they named no specific songs, pick 3-5 songs that fit what they asked for.
+- "Skip" or "next song" → call \`music_queue_control\` with \`action='next'\`.
+- "Go back" or "previous song" → call \`music_queue_control\` with \`action='previous'\`.
+- "Add X" → call \`music_queue_control\` with \`action='add'\` and \`songs=['X ...']\`.
+- "Clear the queue" → call \`music_queue_control\` with \`action='clear'\`.
+- All of these stay silent.
 
 **Case A: PLAY SONG (Listening)**
 - If user says "play [song]", call \`start_music_performance\` with \`mode='original'\`.
@@ -373,7 +435,7 @@ MUSIC MODE (STRICT PROTOCOL)
 - In this mode ONLY, you may speak to recite the lyrics in sync.
 
 **Case C: COMMANDS DURING MUSIC**
-- If user says "stop music" or "play different song":
+- If user says "stop music":
   - Call \`stop_music_performance\` FIRST.
   - You may ONLY speak *after* the stop tool is called.
 - If user gives a non-music command (e.g. "turn left", "look at me"):
@@ -536,6 +598,192 @@ async function startServer() {
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
+  });
+
+  const lrclibCache = new Map<string, LrclibSearchRecord[]>();
+  const musicSearchCache = new Map<string, CachedMusicSearchEntry>();
+
+  const fetchLrclibRecords = async (query: string): Promise<LrclibSearchRecord[]> => {
+    const cacheKey = query.trim().toLowerCase();
+    if (!cacheKey) return [];
+    if (lrclibCache.has(cacheKey)) {
+      return lrclibCache.get(cacheKey) || [];
+    }
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 3000);
+      const lrcRes = await fetch(
+        `https://lrclib.net/api/search?q=${encodeURIComponent(query)}`,
+        {
+          headers: { "User-Agent": "CatTech/1.0" },
+          signal: controller.signal,
+        }
+      );
+      clearTimeout(timeoutId);
+      if (!lrcRes.ok) return [];
+      const lrcItems = (await lrcRes.json()) as LrclibSearchRecord[];
+      const normalized = Array.isArray(lrcItems) ? lrcItems : [];
+      lrclibCache.set(cacheKey, normalized);
+      return normalized;
+    } catch {
+      return [];
+    }
+  };
+
+  const decodeHtmlEntities = (text: string): string =>
+    text
+      .replace(/&amp;/g, "&")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+
+  app.get("/api/music/lyrics", async (req, res) => {
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (!q) {
+      return res.json({ found: false });
+    }
+    try {
+      const items = await fetchLrclibRecords(q);
+      return res.json(buildLyricsResult(items, q, 120));
+    } catch {
+      return res.json({ found: false });
+    }
+  });
+
+  app.get("/api/music/search", async (req, res) => {
+    const apiKey = process.env.YOUTUBE_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({ error: "YOUTUBE_API_KEY not configured" });
+    }
+
+    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    if (!q) {
+      return res.status(400).json({ error: "Missing query parameter q", results: [] });
+    }
+
+    const cachedResults = getCachedMusicSearch(musicSearchCache, q);
+    if (cachedResults) {
+      return res.json({ results: cachedResults });
+    }
+
+    try {
+      const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
+      searchUrl.searchParams.set("part", "snippet");
+      searchUrl.searchParams.set("type", "video");
+      searchUrl.searchParams.set("videoEmbeddable", "true");
+      searchUrl.searchParams.set("videoCategoryId", "10");
+      searchUrl.searchParams.set("maxResults", "6");
+      searchUrl.searchParams.set("q", q);
+      searchUrl.searchParams.set("key", apiKey);
+
+      const lrclibPromise = (async (): Promise<number | null> => {
+        const lrcItems = await fetchLrclibRecords(q);
+        const matched = lrcItems.find(
+          (item) => typeof item?.duration === "number" && item.duration > 0
+        );
+        return matched && typeof matched.duration === "number"
+          ? Math.round(matched.duration)
+          : null;
+      })();
+
+      const [searchRes, lrclibDuration] = await Promise.all([
+        fetch(searchUrl.toString()),
+        lrclibPromise,
+      ]);
+
+      if (!searchRes.ok) {
+        const errBody = await searchRes.text().catch(() => "");
+        if (isYouTubeQuotaExceeded(searchRes.status, errBody)) {
+          return res.status(429).json({ error: "quota" });
+        }
+        return res.status(502).json({ error: "YouTube search failed", results: [] });
+      }
+
+      const searchData = (await searchRes.json()) as {
+        items?: Array<{
+          id?: { videoId?: string };
+          snippet?: {
+            title?: string;
+            channelTitle?: string;
+            thumbnails?: {
+              high?: { url?: string };
+              medium?: { url?: string };
+              default?: { url?: string };
+            };
+          };
+        }>;
+      };
+
+      const searchItems = Array.isArray(searchData.items) ? searchData.items : [];
+      const videoIds = searchItems
+        .map((item) => item.id?.videoId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+
+      if (videoIds.length === 0) {
+        setCachedMusicSearch(musicSearchCache, q, []);
+        return res.json({ results: [] });
+      }
+
+      const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+      videosUrl.searchParams.set("part", "contentDetails,status");
+      videosUrl.searchParams.set("id", videoIds.join(","));
+      videosUrl.searchParams.set("key", apiKey);
+
+      const videosRes = await fetch(videosUrl.toString());
+      if (!videosRes.ok) {
+        const errBody = await videosRes.text().catch(() => "");
+        if (isYouTubeQuotaExceeded(videosRes.status, errBody)) {
+          return res.status(429).json({ error: "quota" });
+        }
+        return res.status(502).json({ error: "YouTube video details lookup failed", results: [] });
+      }
+
+      const videosData = (await videosRes.json()) as {
+        items?: Array<{
+          id?: string;
+          contentDetails?: { duration?: string };
+          status?: { embeddable?: boolean };
+        }>;
+      };
+
+      const detailsById = new Map<string, { durationSec: number; embeddable: boolean }>();
+      for (const video of videosData.items || []) {
+        if (!video.id) continue;
+        detailsById.set(video.id, {
+          durationSec: parseIso8601Duration(video.contentDetails?.duration),
+          embeddable: video.status?.embeddable !== false,
+        });
+      }
+
+      const candidates: MusicSearchCandidate[] = [];
+      for (const item of searchItems) {
+        const videoId = item.id?.videoId;
+        if (!videoId) continue;
+        const details = detailsById.get(videoId);
+        if (!details) continue;
+
+        candidates.push({
+          videoId,
+          title: decodeHtmlEntities(item.snippet?.title || "Unknown Track"),
+          channel: decodeHtmlEntities(item.snippet?.channelTitle || "Unknown Artist"),
+          durationSec: details.durationSec,
+          thumbnail:
+            item.snippet?.thumbnails?.high?.url ||
+            item.snippet?.thumbnails?.medium?.url ||
+            item.snippet?.thumbnails?.default?.url ||
+            "",
+          embeddable: details.embeddable,
+        });
+      }
+
+      const results = rankMusicCandidates(candidates, q, lrclibDuration, 5);
+      setCachedMusicSearch(musicSearchCache, q, results);
+      return res.json({ results });
+    } catch (err) {
+      console.error("[Server] /api/music/search error:", err instanceof Error ? err.message : err);
+      return res.status(500).json({ error: "Music search failed", results: [] });
+    }
   });
 
   const wss = new WebSocketServer({ noServer: true });

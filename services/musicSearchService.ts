@@ -1,35 +1,62 @@
+export interface MusicSearchTrack {
+    title: string;
+    artist: string;
+    coverUrl?: string;
+    videoId: string;
+    candidates: string[];
+    durationSec: number;
+    genre: undefined;
+}
+
+interface ApiMusicSearchResult {
+    videoId: string;
+    title: string;
+    channel: string;
+    durationSec: number;
+    thumbnail: string;
+}
+
 /**
- * Searches for a track using the public iTunes Search API.
- * Maps the result to the format expected by App.tsx.
+ * Searches for a full-length track via the backend /api/music/search endpoint.
  */
-export async function searchTrack(query: string, mode: 'original' | 'karaoke' = 'original') {
+export async function searchTrack(
+    query: string,
+    mode: 'original' | 'karaoke' = 'original'
+): Promise<MusicSearchTrack | null> {
     try {
-        console.log(`[MusicSearch] Searching for: "${query}" in mode: ${mode}`);
+        const searchQuery =
+            mode === 'karaoke' && !/\bkaraoke\b/i.test(query)
+                ? `${query} karaoke`
+                : query;
 
-        // iTunes Search API URL
-        const encodedQuery = encodeURIComponent(query);
-        const url = `https://itunes.apple.com/search?term=${encodedQuery}&media=music&limit=1`;
+        console.log(`[MusicSearch] Searching for: "${searchQuery}" in mode: ${mode}`);
 
-        const response = await fetch(url);
+        const response = await fetch(`/api/music/search?q=${encodeURIComponent(searchQuery)}`);
+        if (response.status === 429) {
+            console.warn("[MusicSearch] YouTube quota exceeded");
+            return null;
+        }
         if (!response.ok) {
-            throw new Error(`iTunes API returned status: ${response.status}`);
+            throw new Error(`Music search API returned status: ${response.status}`);
         }
 
-        const data = await response.json();
+        const data = (await response.json()) as { results?: ApiMusicSearchResult[] };
+        const results = Array.isArray(data.results) ? data.results : [];
 
-        if (data.results && data.results.length > 0) {
-            const track = data.results[0];
-
+        if (results.length > 0) {
+            const [primary, ...rest] = results;
             return {
-                title: track.trackName,
-                artist: track.artistName,
-                coverUrl: track.artworkUrl100?.replace('100x100', '600x600'), // Get higher res if available
-                audioUrl: track.previewUrl,
-                genre: track.primaryGenreName
+                title: primary.title,
+                artist: primary.channel,
+                coverUrl: primary.thumbnail,
+                videoId: primary.videoId,
+                candidates: rest.map((r) => r.videoId),
+                durationSec: primary.durationSec,
+                genre: undefined,
             };
         }
 
-        console.warn(`[MusicSearch] No results found for: ${query}`);
+        console.warn(`[MusicSearch] No results found for: ${searchQuery}`);
         return null;
     } catch (error) {
         console.error("[MusicSearch] Search failed:", error);
