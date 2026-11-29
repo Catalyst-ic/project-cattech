@@ -539,7 +539,6 @@ async function startServer() {
   });
 
   const wss = new WebSocketServer({ noServer: true });
-  const hmrStub = new WebSocketServer({ noServer: true });
 
   wss.on("error", (err) => {
     console.error("[Server] WebSocketServer error:", err);
@@ -557,9 +556,7 @@ async function startServer() {
         wss.emit("connection", ws, req);
       });
     } else if (hasViteHmrProtocol) {
-      hmrStub.handleUpgrade(req, socket, head, (ws) => {
-        ws.on("error", () => {});
-      });
+      return;
     } else {
       socket.destroy();
     }
@@ -929,7 +926,7 @@ async function startServer() {
   if (isDev) {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: { server } },
       appType: "spa",
     });
     app.use(vite.middlewares);
