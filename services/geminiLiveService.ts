@@ -25,6 +25,7 @@ interface ServiceConfig {
         queue?: string[];
     }) => void;
     onQueueControl?: (action: 'next' | 'previous' | 'add' | 'clear', songs?: string[]) => void;
+    onVideoControl?: (fullscreen: boolean) => void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
 }
 
@@ -944,6 +945,17 @@ Do this NOW.`;
                         }
                         this.sendToolResponse([{
                             response: { result: { status: 'ok' } },
+                            id: fc.id,
+                            name: fc.name
+                        }]);
+                    } else if (fc.name === 'music_video_control') {
+                        const args = (fc.args || {}) as any;
+                        const fullscreen = Boolean(args.fullscreen);
+                        if (this.config.onVideoControl) {
+                            this.config.onVideoControl(fullscreen);
+                        }
+                        this.sendToolResponse([{
+                            response: { result: { status: 'ok', fullscreen } },
                             id: fc.id,
                             name: fc.name
                         }]);

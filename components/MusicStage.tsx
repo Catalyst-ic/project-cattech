@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { Loader2, Maximize2, Minimize2, Music, Pause, Play, SkipForward, Square } from 'lucide-react';
 import { MusicState } from '../types';
+import { cleanTrackTitle } from '../services/musicSearchService';
 
 interface YTPlayerOptions {
   width?: string | number;
@@ -25,6 +27,9 @@ interface YTPlayerInstance {
   playVideo: () => void;
   pauseVideo: () => void;
   getPlayerState: () => number;
+  getCurrentTime: () => number;
+  getDuration: () => number;
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void;
   destroy: () => void;
 }
 
@@ -98,22 +103,50 @@ function loadYouTubeIframeApi(): Promise<YTNamespace> {
   return ytIframeApiPromise;
 }
 
+function formatTime(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return '00:00';
+  }
+  const total = Math.floor(seconds);
+  const mins = Math.floor(total / 60);
+  const secs = total % 60;
+  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+}
+
 interface MusicStageProps {
   musicState: MusicState;
-  volume: number;
-  isSpeaking: boolean;
+  volume?: number;
+  isSpeaking?: boolean;
   onPlaybackError: () => void;
   onTrackEnded: () => void;
+  onStop?: () => void;
+  onNext?: () => void;
+  onToggleVideoFullscreen?: (fullscreen: boolean) => void;
 }
 
 export const MusicStage: React.FC<MusicStageProps> = ({
   musicState,
-  volume: _volume,
-  isSpeaking,
   onPlaybackError,
   onTrackEnded,
+  onStop,
+  onNext,
+  onToggleVideoFullscreen,
 }) => {
-  const { isActive, songName, artist, tempo = 100, genre, videoId, candidates, coverArtUrl, startOffset } = musicState;
+  const {
+    isActive,
+    songName,
+    artist,
+    genre,
+    album,
+    year,
+    videoId,
+    candidates,
+    durationSec,
+    coverArtUrl,
+    startOffset,
+    queue,
+    isVideoFullscreen,
+  } = musicState;
 
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const playerRef = useRef<YTPlayerInstance | null>(null);
@@ -121,14 +154,14 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   const hasLoadedVideoRef = useRef(false);
   const tapToPlayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const candidateIndexRef = useRef(0);
-  const animFrameRef = useRef<number | null>(null);
 
-  const [playbackStatus, setPlaybackStatus] = useState<'idle' | 'loading' | 'playing' | 'error'>('idle');
+  const [playbackStatus, setPlaybackStatus] = useState<'idle' | 'loading' | 'playing' | 'paused' | 'error'>('idle');
   const [showTapToPlay, setShowTapToPlay] = useState(false);
-
-  // Visuals
-  const [beatScale, setBeatScale] = useState(1);
-  const [strumY, setStrumY] = useState(0);
+  const [currentTimeSec, setCurrentTimeSec] = useState(0);
+  const [playerDurationSec, setPlayerDurationSec] = useState(0);
+  const [coverError, setCoverError] = useState(false);
+  const [backdropLoaded, setBackdropLoaded] = useState(false);
+  const [backdropError, setBackdropError] = useState(false);
 
   const onPlaybackErrorRef = useRef(onPlaybackError);
   onPlaybackErrorRef.current = onPlaybackError;
@@ -158,11 +191,18 @@ export const MusicStage: React.FC<MusicStageProps> = ({
       const state = playerRef.current?.getPlayerState?.();
       const playingState = window.YT?.PlayerState?.PLAYING ?? YT_PLAYER_STATE.PLAYING;
       const bufferingState = window.YT?.PlayerState?.BUFFERING ?? YT_PLAYER_STATE.BUFFERING;
-      if (state !== playingState && state !== bufferingState) {
+      const pausedState = window.YT?.PlayerState?.PAUSED ?? YT_PLAYER_STATE.PAUSED;
+      if (state !== playingState && state !== bufferingState && state !== pausedState) {
         setShowTapToPlay(true);
       }
     }, 3000);
   };
+
+  useEffect(() => {
+    setCoverError(false);
+    setBackdropLoaded(false);
+    setBackdropError(false);
+  }, [coverArtUrl]);
 
   // Create and destroy the single YT.Player instance with isActive lifecycle
   useEffect(() => {
@@ -170,6 +210,8 @@ export const MusicStage: React.FC<MusicStageProps> = ({
       clearTapToPlayTimer();
       setShowTapToPlay(false);
       setPlaybackStatus('idle');
+      setCurrentTimeSec(0);
+      setPlayerDurationSec(0);
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -201,8 +243,8 @@ export const MusicStage: React.FC<MusicStageProps> = ({
         playerReadyRef.current = false;
 
         const player = new YT.Player(hostEl, {
-          width: '200',
-          height: '200',
+          width: '100%',
+          height: '100%',
           playerVars: {
             autoplay: 1,
             controls: 0,
@@ -232,6 +274,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             onStateChange: (event) => {
               if (isCancelled) return;
               const playingState = window.YT?.PlayerState?.PLAYING ?? YT_PLAYER_STATE.PLAYING;
+              const pausedState = window.YT?.PlayerState?.PAUSED ?? YT_PLAYER_STATE.PAUSED;
               const bufferingState = window.YT?.PlayerState?.BUFFERING ?? YT_PLAYER_STATE.BUFFERING;
               const endedState = window.YT?.PlayerState?.ENDED ?? YT_PLAYER_STATE.ENDED;
 
@@ -239,6 +282,10 @@ export const MusicStage: React.FC<MusicStageProps> = ({
                 clearTapToPlayTimer();
                 setShowTapToPlay(false);
                 setPlaybackStatus('playing');
+              } else if (event.data === pausedState) {
+                clearTapToPlayTimer();
+                setShowTapToPlay(false);
+                setPlaybackStatus('paused');
               } else if (event.data === bufferingState) {
                 clearTapToPlayTimer();
                 setShowTapToPlay(false);
@@ -313,6 +360,8 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     candidateIndexRef.current = 0;
     setShowTapToPlay(false);
     setPlaybackStatus('loading');
+    setCurrentTimeSec(startOffset || 0);
+    setPlayerDurationSec(durationSec || 0);
 
     if (!videoId) {
       clearTapToPlayTimer();
@@ -337,234 +386,377 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     }
   }, [isActive, videoId, startOffset]);
 
-  // Smooth sine-wave visuals driven by tempo when playing
+  // Poll playback progress 4 times per second
   useEffect(() => {
-    if (animFrameRef.current) {
-      cancelAnimationFrame(animFrameRef.current);
-      animFrameRef.current = null;
-    }
+    if (!isActive || !videoId) return;
 
-    if (!isActive || playbackStatus !== 'playing') {
-      setBeatScale(1);
-      setStrumY(0);
-      return;
-    }
+    const timer = setInterval(() => {
+      const player = playerRef.current;
+      if (!player || !playerReadyRef.current) return;
+      try {
+        const cur = player.getCurrentTime?.() ?? 0;
+        const dur = player.getDuration?.() ?? 0;
+        if (Number.isFinite(cur) && cur >= 0) {
+          setCurrentTimeSec(cur);
+        }
+        if (Number.isFinite(dur) && dur > 0) {
+          setPlayerDurationSec(dur);
+        }
+      } catch {
+        // Ignore transient player polling errors
+      }
+    }, 250);
 
-    const startTime = performance.now();
-    const safeTempo = tempo > 0 ? tempo : 100;
-    const freqHz = safeTempo / 60;
+    return () => clearInterval(timer);
+  }, [isActive, videoId]);
 
-    const update = (now: number) => {
-      const elapsedSec = (now - startTime) / 1000;
-      const phase = 2 * Math.PI * freqHz * elapsedSec;
-      const normalizedBeat = (Math.sin(phase) + 1) / 2; // 0..1 smooth sine, no overshoot
-      setBeatScale(1 + normalizedBeat * 0.08); // 1 to 1.08
-      setStrumY(Math.sin(phase * 2) * 5);
-      animFrameRef.current = requestAnimationFrame(update);
-    };
-
-    animFrameRef.current = requestAnimationFrame(update);
-
-    return () => {
-      if (animFrameRef.current) {
-        cancelAnimationFrame(animFrameRef.current);
-        animFrameRef.current = null;
+  useEffect(() => {
+    if (!isActive || !isVideoFullscreen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onToggleVideoFullscreen?.(false);
       }
     };
-  }, [isActive, playbackStatus, tempo]);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isActive, isVideoFullscreen, onToggleVideoFullscreen]);
 
   if (!isActive) return null;
 
+  const isPlaying = playbackStatus === 'playing';
+  const isPaused = playbackStatus === 'paused';
+  const hasQueue = Boolean(queue && queue.length > 0);
+  const totalSec = playerDurationSec > 0 ? playerDurationSec : (durationSec || 0);
+  const progressPct = totalSec > 0 ? Math.min(100, Math.max(0, (currentTimeSec / totalSec) * 100)) : 0;
+  const metaParts = [album, year, genre].filter((part): part is string => Boolean(part && part.trim()));
+  const nextQueueTitle = hasQueue && queue ? cleanTrackTitle(queue[0].query, '').title : '';
+  const showCoverBackdrop = Boolean(coverArtUrl && !backdropError);
+  const showCardCover = Boolean(coverArtUrl && !coverError);
+
+  const handleTogglePlayPause = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    const player = playerRef.current;
+    if (!player || !playerReadyRef.current) return;
+    try {
+      if (isPlaying) {
+        player.pauseVideo();
+      } else {
+        setShowTapToPlay(false);
+        player.playVideo();
+      }
+    } catch {
+      // Ignore toggle errors while buffering
+    }
+  };
+
+  const handleSeek = (e: React.MouseEvent<HTMLDivElement>) => {
+    e.stopPropagation();
+    const player = playerRef.current;
+    if (!player || !playerReadyRef.current || totalSec <= 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+    const targetSec = ratio * totalSec;
+    setCurrentTimeSec(targetSec);
+    try {
+      player.seekTo(targetSec, true);
+    } catch {
+      // Ignore seek errors
+    }
+  };
+
   return (
-    <div className="absolute inset-0 pointer-events-none z-10 overflow-hidden animate-in fade-in duration-1000">
-      {/* Dynamic Background */}
-      <div className="absolute inset-0 bg-gradient-to-t from-indigo-950/90 via-transparent to-transparent z-0"></div>
-
-      {/* Visible YouTube Player Container (200x200 rounded at top-24 right-6) */}
-      <div
-        data-testid="youtube-player-container"
-        onClick={(e) => e.stopPropagation()}
-        className="absolute top-24 right-6 w-[200px] h-[200px] rounded-2xl overflow-hidden border border-white/15 bg-black/80 shadow-[0_0_30px_rgba(0,0,0,0.65)] pointer-events-auto z-30"
-      >
-        <div ref={playerContainerRef} className="w-full h-full" />
-        {showTapToPlay && (
-          <div className="absolute inset-0 flex items-center justify-center bg-black/75 backdrop-blur-sm z-10">
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                setShowTapToPlay(false);
-                playerRef.current?.playVideo();
-              }}
-              className="pointer-events-auto px-4 py-2 rounded-full bg-cyan-500 hover:bg-cyan-400 text-black font-mono text-xs font-bold tracking-wider shadow-[0_0_15px_rgba(34,211,238,0.6)] transition-colors cursor-pointer"
-            >
-              TAP TO PLAY
-            </button>
-          </div>
-        )}
-      </div>
-
-      {/* LOADING STATE */}
-      {playbackStatus === 'loading' && (
-        <div className="absolute top-20 left-1/2 -translate-x-1/2 flex flex-col items-center gap-3 z-30">
-          <div className="flex items-center gap-2 text-cyan-400 font-mono text-xs tracking-widest bg-black/50 px-4 py-2 rounded-full backdrop-blur-md border border-cyan-500/30">
-            <div className="w-2 h-2 bg-cyan-400 rounded-full animate-ping"></div>
-            LOADING STREAM...
-          </div>
-        </div>
+    <div className={`absolute inset-0 pointer-events-none ${isVideoFullscreen ? 'z-40' : 'z-20'} overflow-hidden transition-opacity duration-300 ease-out`}>
+      {/* Ambient Background Glow */}
+      {!isVideoFullscreen && (
+        showCoverBackdrop ? (
+          <img
+            key={coverArtUrl}
+            src={coverArtUrl}
+            alt=""
+            referrerPolicy="no-referrer"
+            onLoad={() => setBackdropLoaded(true)}
+            onError={() => setBackdropError(true)}
+            className={`absolute inset-0 w-full h-full object-cover blur-3xl scale-125 mix-blend-screen pointer-events-none transition-opacity duration-700 ease-out ${
+              backdropLoaded ? 'opacity-30' : 'opacity-0'
+            }`}
+          />
+        ) : (
+          <div className="absolute inset-0 bg-gradient-to-t from-indigo-950/90 via-transparent to-transparent z-0 transition-opacity duration-300 ease-out" />
+        )
       )}
 
-      {/* PLAYING STATE - Metadata & Visuals */}
-      {playbackStatus === 'playing' && (
-        <>
-          {/* Song Info Overlay - Only if Playing */}
-          <div className="absolute top-20 left-1/2 -translate-x-1/2 flex items-center gap-4 z-30 animate-in slide-in-from-top-4 fade-in duration-700 w-full max-w-lg justify-center">
-            {/* Cover Art */}
-            {coverArtUrl && (
-              <div className="w-16 h-16 rounded-lg shadow-[0_0_20px_rgba(0,0,0,0.5)] overflow-hidden border border-white/10 relative group">
-                <img src={coverArtUrl} alt="Cover" className="w-full h-full object-cover" />
-                <div className="absolute inset-0 bg-black/20 group-hover:bg-transparent transition-all"></div>
-              </div>
-            )}
+      {/* Viewport Dock: Loading Pill + (Now Playing Card + Video Tile beside it on >=640px, stacked on portrait) */}
+      <div className="absolute inset-0 p-4 sm:p-6 z-30 flex flex-col items-center justify-end gap-3 pointer-events-none">
+        {!isVideoFullscreen && playbackStatus === 'loading' && (
+          <div className="flex items-center gap-2 text-cyan-300 font-mono text-[10px] tracking-widest bg-black/50 px-3.5 py-1.5 rounded-full backdrop-blur-md border border-cyan-400/25 transition-opacity duration-200 ease-out">
+            <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
+            <span>LOADING STREAM...</span>
+          </div>
+        )}
 
-            <div className="flex flex-col items-start gap-1">
-              {musicState.queue && musicState.queue.length > 0 && (
-                <div className="text-cyan-400/80 font-mono text-[10px] tracking-wider uppercase truncate max-w-xs">
-                  NEXT: {musicState.queue[0].query}
+        <div className="w-[min(94vw,940px)] flex flex-col-reverse sm:flex-row items-center sm:items-end justify-center gap-3 pointer-events-none">
+          {/* Now Playing Glass Card */}
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`${
+              isVideoFullscreen ? 'hidden' : 'w-full sm:flex-1 sm:max-w-[720px] min-w-0'
+            } rounded-3xl bg-black/40 backdrop-blur-xl border border-white/10 shadow-[0_20px_50px_rgba(0,0,0,0.65)] p-4 pointer-events-auto transition-opacity duration-300 ease-out`}
+          >
+          <div className="flex items-center gap-4">
+            {/* Cover Art (96x96) */}
+            <div className="w-24 h-24 shrink-0 rounded-2xl overflow-hidden shadow-lg border border-white/10 bg-white/5 flex items-center justify-center">
+              {showCardCover ? (
+                <img
+                  src={coverArtUrl}
+                  alt={songName || 'Album cover'}
+                  referrerPolicy="no-referrer"
+                  onError={() => setCoverError(true)}
+                  className="w-full h-full object-cover"
+                />
+              ) : (
+                <Music className="w-8 h-8 text-white/40" aria-hidden="true" />
+              )}
+            </div>
+
+            {/* Text & Progress Column */}
+            <div className="flex-1 min-w-0 flex flex-col justify-center">
+              <div className="flex items-center gap-2 mb-0.5">
+                <span className="font-mono text-[10px] tracking-[0.2em] uppercase text-cyan-300/80">
+                  NOW PLAYING
+                </span>
+                <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
+                  {[0, 1, 2, 3].map((barIdx) => (
+                    <span
+                      key={barIdx}
+                      className="w-[2px] h-full rounded-full bg-cyan-400 origin-bottom"
+                      style={{
+                        animation: isPlaying
+                          ? `music-eq ${0.65 + barIdx * 0.14}s ease-in-out ${barIdx * 0.12}s infinite`
+                          : 'none',
+                        transform: isPlaying ? undefined : `scaleY(${0.35 + (barIdx % 2) * 0.25})`,
+                      }}
+                    />
+                  ))}
+                </span>
+              </div>
+
+              <div className="text-xl font-semibold text-white truncate leading-tight">
+                {songName || 'Unknown Track'}
+              </div>
+
+              <div className="text-sm text-white/70 truncate">
+                {artist || 'Unknown Artist'}
+              </div>
+
+              {metaParts.length > 0 && (
+                <div className="text-[11px] uppercase tracking-wider text-white/45 truncate mt-0.5">
+                  {metaParts.join(' · ')}
                 </div>
               )}
-              <div className="text-white/80 font-mono text-[10px] tracking-[0.2em] uppercase">NOW PLAYING</div>
-              <div className="text-cyan-300 font-bold text-lg drop-shadow-[0_0_10px_rgba(34,211,238,0.8)] max-w-xs truncate text-left">
-                {songName || "Unknown Track"}
+
+              {/* Seekable Progress Row */}
+              <div className="mt-2 flex items-center gap-2.5">
+                <span className="font-mono text-[10px] text-white/50 tabular-nums shrink-0">
+                  {formatTime(currentTimeSec)}
+                </span>
+                <div
+                  role="slider"
+                  aria-label="Seek track progress"
+                  aria-valuemin={0}
+                  aria-valuemax={Math.round(totalSec)}
+                  aria-valuenow={Math.round(currentTimeSec)}
+                  tabIndex={0}
+                  onClick={handleSeek}
+                  className="flex-1 h-5 flex items-center cursor-pointer pointer-events-auto"
+                >
+                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                    <div
+                      className="h-full rounded-full bg-cyan-400 transition-opacity duration-200 ease-out"
+                      style={{ width: `${progressPct}%` }}
+                    />
+                  </div>
+                </div>
+                <span className="font-mono text-[10px] text-white/50 tabular-nums shrink-0">
+                  {formatTime(totalSec)}
+                </span>
               </div>
-              <div className="text-white/60 text-sm font-normal truncate max-w-xs">
-                {artist || "Instrumental"}
-              </div>
-              <div className="text-white/40 text-[9px] font-mono mt-0.5">
-                {tempo} BPM • {musicState.musicKey}{genre ? ` • ${genre}` : ''}
-              </div>
+            </div>
+
+            {/* Playback Controls */}
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                aria-label={isPlaying ? 'Pause music' : 'Play music'}
+                onClick={handleTogglePlayPause}
+                className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+              >
+                {isPlaying && !isPaused ? (
+                  <Pause size={18} fill="currentColor" />
+                ) : (
+                  <Play size={18} fill="currentColor" className="ml-0.5" />
+                )}
+              </button>
+
+              {hasQueue && (
+                <button
+                  type="button"
+                  aria-label="Next song"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onNext?.();
+                  }}
+                  className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+                >
+                  <SkipForward size={18} fill="currentColor" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                aria-label="Stop music"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStop?.();
+                }}
+                className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+              >
+                <Square size={16} fill="currentColor" />
+              </button>
             </div>
           </div>
 
-          {/* Visual Elements - Instruments */}
-
-          {/* DRUM KIT (Left) */}
-          <div
-            className="absolute bottom-10 left-8 w-64 h-64 origin-bottom"
-            style={{ transform: `scale(${beatScale})` }}
-          >
-            <svg viewBox="0 0 250 250" className="w-full h-full drop-shadow-[0_20px_40px_rgba(0,0,0,0.6)]">
-              <defs>
-                <linearGradient id="drumShell" x1="0%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stopColor="#1a1a1a" />
-                  <stop offset="50%" stopColor="#444" />
-                  <stop offset="100%" stopColor="#1a1a1a" />
-                </linearGradient>
-                <linearGradient id="goldCymbal" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stopColor="#fbbf24" />
-                  <stop offset="50%" stopColor="#fffbeb" />
-                  <stop offset="100%" stopColor="#d97706" />
-                </linearGradient>
-              </defs>
-
-              <circle cx="125" cy="160" r="60" fill="url(#drumShell)" stroke="#222" strokeWidth="2" />
-              <circle cx="125" cy="160" r="54" fill="#eee" stroke="#999" strokeWidth="3" strokeDasharray="4,2" />
-              <ellipse cx="80" cy="105" rx="22" ry="10" fill="#ddd" stroke="#666" strokeWidth="2" />
-              <path d="M58,105 L58,140 Q80,150 102,140 L102,105" fill="url(#drumShell)" />
-              <ellipse cx="200" cy="145" rx="22" ry="10" fill="#ddd" stroke="#666" strokeWidth="2" />
-              <path d="M178,145 L178,190 Q200,200 222,190 L222,145" fill="url(#drumShell)" />
-              <rect x="30" y="90" width="4" height="120" fill="#888" transform="rotate(-5 32 150)" />
-              <ellipse
-                cx="32" cy="60" rx="38" ry="6"
-                fill="url(#goldCymbal)"
-                className={(beatScale > 1.06) ? "origin-center animate-[cymbal_0.2s_infinite]" : ""}
-              />
-              {(isSpeaking || beatScale > 1.05) && (
-                <>
-                  <rect x="90" y="80" width="4" height="55" rx="2" fill="#e5e5e5" className="origin-bottom animate-[drum-stick-l_0.3s_infinite]" />
-                  <rect x="130" y="80" width="4" height="55" rx="2" fill="#e5e5e5" className="origin-bottom animate-[drum-stick-r_0.3s_infinite]" />
-                </>
+          {hasQueue && queue && (
+            <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2 text-xs text-cyan-300/80">
+              <span className="truncate">Up next: {nextQueueTitle || queue[0].query}</span>
+              {queue.length > 1 && (
+                <span className="shrink-0 font-mono text-[11px] text-cyan-300/70">
+                  +{queue.length - 1} more
+                </span>
               )}
-            </svg>
+            </div>
+          )}
           </div>
 
-          {/* ELECTRIC GUITAR (Right) */}
-          <div
-            className="absolute bottom-12 right-8 w-52 h-72"
-            style={{ transform: `rotate(-12deg) translateY(${strumY}px)` }}
-          >
-            <svg viewBox="0 0 150 250" className="w-full h-full drop-shadow-[0_0_30px_rgba(236,72,153,0.4)]">
-              <defs>
-                <linearGradient id="bodyRed" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stopColor="#ef4444" />
-                  <stop offset="100%" stopColor="#991b1b" />
-                </linearGradient>
-                <linearGradient id="neckWood" x1="0%" y1="0%" x2="100%" y2="0%">
-                  <stop offset="0%" stopColor="#fcd34d" />
-                  <stop offset="100%" stopColor="#d97706" />
-                </linearGradient>
-              </defs>
+          {/* Visible YouTube Video Tile beside the Song Card (or Fullscreen when expanded) */}
+          <div className={isVideoFullscreen ? 'contents' : 'shrink-0 flex flex-col items-center gap-1'}>
+            <div
+              data-testid="youtube-player-container"
+              onClick={(e) => e.stopPropagation()}
+              className={
+                isVideoFullscreen
+                  ? 'fixed inset-0 w-screen h-screen bg-black z-40 pointer-events-auto'
+                  : 'relative w-[200px] h-[200px] rounded-2xl overflow-hidden border border-white/10 bg-black/80 shadow-[0_20px_50px_rgba(0,0,0,0.65)] pointer-events-auto'
+              }
+            >
+              <div
+                ref={playerContainerRef}
+                className="w-full h-full [&_iframe]:w-full [&_iframe]:h-full [&_iframe]:block"
+              />
+              {showTapToPlay && (
+                <div className="absolute inset-0 flex items-center justify-center bg-black/75 backdrop-blur-sm z-10 transition-opacity duration-200 ease-out">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowTapToPlay(false);
+                      playerRef.current?.playVideo();
+                    }}
+                    className="pointer-events-auto px-4 py-2 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black font-mono text-xs font-bold tracking-wider shadow-[0_0_15px_rgba(34,211,238,0.4)] transition-colors duration-200 ease-out cursor-pointer"
+                  >
+                    TAP TO PLAY
+                  </button>
+                </div>
+              )}
 
-              <path d="M50,80 C20,80 10,120 30,150 C10,180 50,220 90,200 C120,180 120,130 100,100 C110,80 80,70 70,80 Z" fill="url(#bodyRed)" stroke="#500" strokeWidth="1" />
-              <path d="M55,95 C45,105 50,130 55,150 C60,170 90,160 95,140 C100,120 90,100 85,90 Z" fill="#fff" opacity="0.9" />
-              <rect x="65" y="0" width="20" height="90" fill="url(#neckWood)" />
-              <path d="M65,0 L55,-25 C70,-40 95,-30 85,0 Z" fill="url(#neckWood)" />
-              <rect x="70" y="160" width="20" height="10" fill="#ccc" rx="1" />
-              <rect x="68" y="110" width="24" height="6" fill="#222" rx="2" transform="rotate(-5 80 113)" />
-              <rect x="72" y="140" width="24" height="6" fill="#222" rx="2" transform="rotate(-5 84 143)" />
+              {!isVideoFullscreen && (
+                <button
+                  type="button"
+                  aria-label="Fullscreen video"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleVideoFullscreen?.(true);
+                  }}
+                  className="absolute top-2 right-2 z-20 w-9 h-9 rounded-xl bg-black/60 hover:bg-black/85 text-white/85 hover:text-white border border-white/15 backdrop-blur-md flex items-center justify-center transition-colors duration-200 ease-out cursor-pointer pointer-events-auto"
+                >
+                  <Maximize2 size={15} />
+                </button>
+              )}
 
-              {[67, 70, 73, 76, 79, 82].map((x, i) => (
-                <line
-                  key={i}
-                  x1={x} y1="-20" x2={x + 4} y2="165"
-                  stroke="#eee"
-                  strokeWidth="0.5"
-                  className={(strumY !== 0) ? "animate-[vibrate_0.05s_infinite]" : ""}
-                />
-              ))}
-            </svg>
+              {isVideoFullscreen && (
+                <div
+                  onClick={(e) => e.stopPropagation()}
+                  className="fixed bottom-6 right-6 z-50 flex items-center gap-2 p-2 rounded-full bg-black/70 backdrop-blur-xl border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.75)] pointer-events-auto"
+                >
+                  <div className="hidden sm:flex flex-col max-w-[180px] pl-3 pr-1">
+                    <span className="text-xs font-semibold text-white truncate">{songName || 'Unknown Track'}</span>
+                    <span className="text-[10px] text-white/60 truncate">{artist || 'Unknown Artist'}</span>
+                  </div>
+
+                  <button
+                    type="button"
+                    aria-label={isPlaying ? 'Pause music' : 'Play music'}
+                    onClick={handleTogglePlayPause}
+                    className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                  >
+                    {isPlaying && !isPaused ? (
+                      <Pause size={18} fill="currentColor" />
+                    ) : (
+                      <Play size={18} fill="currentColor" className="ml-0.5" />
+                    )}
+                  </button>
+
+                  {hasQueue && (
+                    <button
+                      type="button"
+                      aria-label="Next song"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onNext?.();
+                      }}
+                      className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                    >
+                      <SkipForward size={18} fill="currentColor" />
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    aria-label="Exit fullscreen video"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleVideoFullscreen?.(false);
+                    }}
+                    className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/15 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                  >
+                    <Minimize2 size={18} />
+                  </button>
+
+                  <button
+                    type="button"
+                    aria-label="Stop music"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onStop?.();
+                    }}
+                    className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/35 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                  >
+                    <Square size={16} fill="currentColor" />
+                  </button>
+                </div>
+              )}
+            </div>
+            {!isVideoFullscreen && (
+              <span className="font-mono text-[9px] tracking-widest text-white/40 uppercase">VIDEO</span>
+            )}
           </div>
-
-          {/* PRO MICROPHONE (Center) */}
-          <div className="absolute bottom-0 left-1/2 -translate-x-1/2 w-28 h-80 z-20 transition-all duration-700">
-            <svg viewBox="0 0 80 250" className="w-full h-full">
-              <defs>
-                <radialGradient id="micGrille" cx="30%" cy="30%" r="60%">
-                  <stop offset="0%" stopColor="#e5e7eb" />
-                  <stop offset="100%" stopColor="#374151" />
-                </radialGradient>
-              </defs>
-
-              <rect x="38" y="100" width="4" height="150" fill="#374151" />
-              <path d="M20,250 L60,250 L40,100 Z" fill="#1f2937" opacity="0.8" />
-              <path d="M30,90 L50,90 L45,110 L35,110 Z" fill="#111" />
-              <rect x="32" y="50" width="16" height="40" fill="#1f2937" rx="2" />
-              <circle cx="40" cy="35" r="18" fill="url(#micGrille)" stroke="#9ca3af" strokeWidth="1" />
-            </svg>
-          </div>
-        </>
-      )}
+        </div>
+      </div>
 
       <style>{`
-        @keyframes drum-stick-l {
-          0%, 100% { transform: rotate(-10deg) translateY(0); }
-          50% { transform: rotate(-35deg) translateY(-8px); }
-        }
-        @keyframes drum-stick-r {
-          0%, 100% { transform: rotate(10deg) translateY(0); }
-          50% { transform: rotate(35deg) translateY(-8px); }
-        }
-        @keyframes vibrate {
-          0% { transform: translateX(0); }
-          50% { transform: translateX(1px); }
-          100% { transform: translateX(-1px); }
-        }
-        @keyframes cymbal {
-          0% { transform: rotate(0deg) scale(1); }
-          20% { transform: rotate(-5deg) scale(1.02); }
-          40% { transform: rotate(5deg) scale(1.02); }
-          60% { transform: rotate(-2deg); }
-          100% { transform: rotate(0deg); }
+        @keyframes music-eq {
+          0%, 100% { transform: scaleY(0.3); }
+          50% { transform: scaleY(1); }
         }
       `}</style>
     </div>

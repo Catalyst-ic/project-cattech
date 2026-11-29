@@ -2,11 +2,11 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { CatTechFace } from './components/CatTechFace';
 import { GeminiLiveService } from './services/geminiLiveService';
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem } from './types';
-import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Square, Volume2, PlayCircle, SkipForward } from 'lucide-react';
+import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle } from 'lucide-react';
 import { downsampleBuffer } from './utils/audioUtils';
 import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
-import { searchTrack } from './services/musicSearchService';
+import { cleanTrackTitle, fetchTrackMeta, searchTrack } from './services/musicSearchService';
 import { clampStartOffset } from './utils/musicSearchUtils';
 import { EdgeDetectionService } from './services/edgeDetection';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
@@ -1079,18 +1079,19 @@ const App: React.FC = () => {
         isActive: true,
         songName: "Searching...",
         artist: cleanQuery,
+        album: undefined,
+        year: undefined,
+        genre: undefined,
+        coverArtUrl: undefined,
         videoId: undefined,
         candidates: undefined,
         durationSec: undefined,
         mode: meta?.mode ?? prev.musicState?.mode ?? musicModeRef.current,
-        tempo: meta?.tempo ?? prev.musicState?.tempo,
-        genre: meta?.genre ?? prev.musicState?.genre,
-        musicKey: meta?.key ?? prev.musicState?.musicKey,
-        chordProgression: meta?.chords ?? prev.musicState?.chordProgression,
         startOffset,
         queue: [...musicQueueRef.current],
         history: [...musicHistoryRef.current],
-        currentQuery: cleanQuery
+        currentQuery: cleanQuery,
+        isVideoFullscreen: prev.musicState?.isVideoFullscreen
       }
     }));
 
@@ -1098,24 +1099,45 @@ const App: React.FC = () => {
     if (epoch !== musicSearchEpochRef.current) return;
 
     if (track) {
+      const cleaned = cleanTrackTitle(track.title, track.artist);
       const clampedStartOffset = clampStartOffset(startOffset, track.durationSec);
       setEmoState(prev => ({
         ...prev,
         musicState: {
           ...(prev.musicState ?? { isActive: false }),
-          songName: track.title,
-          artist: track.artist,
+          songName: cleaned.title,
+          artist: cleaned.artist,
+          album: undefined,
+          year: undefined,
+          genre: undefined,
           coverArtUrl: track.coverUrl,
           videoId: track.videoId,
           candidates: track.candidates,
           durationSec: track.durationSec,
           startOffset: clampedStartOffset,
-          genre: track.genre || prev.musicState?.genre,
           queue: [...musicQueueRef.current],
           history: [...musicHistoryRef.current],
           currentQuery: musicCurrentQueryRef.current
         }
       }));
+
+      void fetchTrackMeta(cleaned.title, cleaned.artist).then((trackMeta) => {
+        if (!trackMeta || epoch !== musicSearchEpochRef.current || !musicActiveRef.current) return;
+        setEmoState(prev => ({
+          ...prev,
+          musicState: prev.musicState?.isActive
+            ? {
+                ...prev.musicState,
+                songName: trackMeta.title || prev.musicState.songName,
+                artist: trackMeta.artist || prev.musicState.artist,
+                album: trackMeta.album,
+                year: trackMeta.year,
+                genre: trackMeta.genre,
+                coverArtUrl: trackMeta.coverUrl || prev.musicState.coverArtUrl
+              }
+            : prev.musicState
+        }));
+      });
     } else {
       musicActiveRef.current = false;
       setEmoState(prev => ({
@@ -1195,6 +1217,23 @@ const App: React.FC = () => {
   const handleTrackEnded = useCallback(() => {
     advanceQueue();
   }, [advanceQueue]);
+
+  const handleStopMusic = useCallback(() => {
+    stopAudioPlayback();
+    musicSearchEpochRef.current += 1;
+    musicQueueRef.current = [];
+    musicHistoryRef.current = [];
+    musicCurrentQueryRef.current = undefined;
+    setEmoState(prev => ({
+      ...prev,
+      musicState: { isActive: false },
+      isSpeaking: false
+    }));
+    musicActiveRef.current = false;
+    if (geminiServiceRef.current) {
+      geminiServiceRef.current.sendText("(System: User clicked STOP MUSIC. Immediately stop singing and exit music mode.)");
+    }
+  }, [stopAudioPlayback]);
 
   const startSession = async () => {
     if (isSessionStartingOrActiveRef.current || emoState.isConnected || isConnecting) return;
@@ -1706,6 +1745,14 @@ const App: React.FC = () => {
             }));
           }
         },
+        onVideoControl: (fullscreen) => {
+          setEmoState(prev => ({
+            ...prev,
+            musicState: prev.musicState?.isActive
+              ? { ...prev.musicState, isVideoFullscreen: fullscreen }
+              : prev.musicState
+          }));
+        },
         onEdgeCheck: async (direction: string) => {
           const result = await edgeDetection.checkEdge(direction);
 
@@ -1897,7 +1944,13 @@ const App: React.FC = () => {
       className="w-screen h-screen bg-black overflow-hidden relative cursor-pointer select-none"
       onClick={handleScreenTap}
     >
-      <div className={`w-full h-full transition-all duration-1000 ${emoState.isConnected ? 'opacity-100' : 'opacity-40'} ${emoState.musicState?.isActive ? 'scale-75' : ''} ${emoState.emotion === EmoEmotion.NAP ? 'opacity-40 grayscale-[0.5]' : ''}`}>
+      <div
+        className={`w-full h-full transition-all duration-300 ease-out ${
+          emoState.musicState?.isActive
+            ? 'opacity-100 scale-[0.6] -translate-y-[20%] sm:-translate-y-[14%] min-[1000px]:landscape:scale-75 min-[1000px]:landscape:translate-y-0'
+            : `${emoState.isConnected ? 'opacity-100' : 'opacity-40'} ${emoState.emotion === EmoEmotion.NAP ? 'opacity-40 grayscale-[0.5]' : ''}`
+        }`}
+      >
         <CatTechFace state={emoState} blinkTrigger={blinkTrigger} outputLevelRef={outputLevelRef} />
       </div>
 
@@ -1907,49 +1960,17 @@ const App: React.FC = () => {
         isSpeaking={emoState.isSpeaking}
         onPlaybackError={handlePlaybackError}
         onTrackEnded={handleTrackEnded}
+        onStop={handleStopMusic}
+        onNext={advanceQueue}
+        onToggleVideoFullscreen={(fullscreen) => {
+          setEmoState(prev => ({
+            ...prev,
+            musicState: prev.musicState?.isActive
+              ? { ...prev.musicState, isVideoFullscreen: fullscreen }
+              : prev.musicState
+          }));
+        }}
       />
-
-      
-      {emoState.musicState?.isActive && (
-        <div className="absolute bottom-24 left-1/2 -translate-x-1/2 z-[60] flex items-center gap-3">
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              stopAudioPlayback();
-              musicSearchEpochRef.current += 1;
-              musicQueueRef.current = [];
-              musicHistoryRef.current = [];
-              musicCurrentQueryRef.current = undefined;
-              setEmoState(prev => ({
-                ...prev,
-                musicState: { isActive: false },
-                isSpeaking: false
-              }));
-              musicActiveRef.current = false;
-              if (geminiServiceRef.current) {
-                geminiServiceRef.current.sendText("(System: User clicked STOP MUSIC. Immediately stop singing and exit music mode.)");
-              }
-            }}
-            className="bg-red-500 hover:bg-red-600 text-white px-8 py-3 rounded-full font-bold shadow-[0_0_20px_rgba(239,68,68,0.5)] flex items-center gap-3 transition-all hover:scale-105 active:scale-95 animate-in slide-in-from-bottom-4 fade-in duration-300 border border-red-400/50 backdrop-blur-md"
-          >
-            <Square fill="currentColor" size={16} />
-            STOP MUSIC
-          </button>
-
-          {(emoState.musicState.queue?.length ?? 0) > 0 && (
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                advanceQueue();
-              }}
-              className="bg-cyan-500 hover:bg-cyan-400 text-black px-6 py-3 rounded-full font-bold shadow-[0_0_20px_rgba(34,211,238,0.5)] flex items-center gap-2 transition-all hover:scale-105 active:scale-95 animate-in slide-in-from-bottom-4 fade-in duration-300 border border-cyan-300/60 backdrop-blur-md"
-            >
-              <SkipForward fill="currentColor" size={16} />
-              NEXT
-            </button>
-          )}
-        </div>
-      )}
 
       <canvas ref={canvasRef} className="hidden" />
 
@@ -2022,59 +2043,73 @@ const App: React.FC = () => {
               <span className="ml-2 text-xs font-mono text-yellow-400 animate-pulse">👁️ VISION</span>
             )}
             {emoState.musicState?.isActive && (
-              <span className="ml-2 text-xs font-mono text-pink-400 animate-bounce">♫ MUSIC MODE</span>
+              <span className="ml-2 text-xs font-mono text-pink-400 animate-[pulse_3s_ease-in-out_infinite]">♫ MUSIC MODE</span>
             )}
             {emoState.emotion === EmoEmotion.NAP && (
               <span className="ml-2 text-xs font-mono text-purple-300 animate-pulse">☾ SLEEP MODE</span>
             )}
           </div>
 
-          <div className="absolute bottom-8 left-1/2 -translate-x-1/2 text-cyan-500/30 text-xs font-mono pointer-events-none flex flex-col items-center max-w-[90vw]">
-            {isMicMuted ? (
-              <span className="text-red-500 font-bold tracking-widest animate-pulse">MIC MUTED</span>
-            ) : (
-              <>
-                {emoState.obstacleDetected && (
-                  <div className="mb-2 text-red-500 font-bold animate-pulse">
-                    ⚠️ OBSTACLE: {emoState.obstacleDirection?.toUpperCase()} ⚠️
-                  </div>
-                )}
-                {emoState.edgeDetected && (
-                  <div className="mb-2 text-red-500 font-bold animate-pulse">
-                    🚨 EDGE DETECTED: {emoState.edgeDirection?.toUpperCase()} 🚨
-                  </div>
-                )}
-                {emoState.isSpeaking ? "SPEAKING" : (emoState.isListening ? "LISTENING" : (emoState.emotion === EmoEmotion.THINKING ? "THINKING" : (emoState.isThinking ? "PROCESSING" : (emoState.emotion === EmoEmotion.NAP ? "NAPPING..." : "ACTIVE"))))}
-                {emoState.dynamicConfig?.label && (
-                  <span className="block text-center text-[10px] opacity-70 mt-1 uppercase tracking-widest text-white/50">
-                    {emoState.dynamicConfig.label}
-                  </span>
-                )}
-                {emoState.isMoving && (
-                  <span className="block text-center text-[10px] text-purple-400 mt-1">
-                    MOVING: {emoState.movementDirection?.toUpperCase()}
-                  </span>
-                )}
-                {emoState.avoidanceEnabled !== undefined && (
-                  <span className={`block text-center text-[9px] mt-1 ${emoState.avoidanceEnabled ? 'text-green-400' : 'text-gray-500'}`}>
-                    {emoState.avoidanceEnabled ? '🛡️ PROTECTED' : '⚠️ MANUAL'}
-                  </span>
-                )}
-                {liveAIResponse && (visibleCaption || isTypingCaption) && (
-                  <div className="mt-3 flex items-stretch justify-center max-w-[min(86vw,360px)] border-l-2 border-violet-400 pl-2.5">
-                    <span className="text-left text-[11px] leading-relaxed text-violet-300/95 font-semibold tracking-wide">
-                      {visibleCaption}
-                      {isTypingCaption && (
-                        <span className="inline-block w-[5px] h-[11px] bg-violet-400/80 ml-1 align-middle animate-pulse" />
+          {(!emoState.musicState?.isActive || isMicMuted || emoState.obstacleDetected || emoState.edgeDetected) && (
+            <div
+              className={`absolute left-1/2 -translate-x-1/2 text-cyan-500/30 text-xs font-mono pointer-events-none flex flex-col items-center max-w-[90vw] ${
+                emoState.musicState?.isActive
+                  ? emoState.musicState.isVideoFullscreen
+                    ? 'top-16 z-50'
+                    : 'bottom-[465px] sm:bottom-[245px] z-40'
+                  : 'bottom-8'
+              }`}
+            >
+              {isMicMuted ? (
+                <span className="text-red-500 font-bold tracking-widest animate-pulse">MIC MUTED</span>
+              ) : (
+                <>
+                  {emoState.obstacleDetected && (
+                    <div className="mb-2 text-red-500 font-bold animate-pulse">
+                      ⚠️ OBSTACLE: {emoState.obstacleDirection?.toUpperCase()} ⚠️
+                    </div>
+                  )}
+                  {emoState.edgeDetected && (
+                    <div className="mb-2 text-red-500 font-bold animate-pulse">
+                      🚨 EDGE DETECTED: {emoState.edgeDirection?.toUpperCase()} 🚨
+                    </div>
+                  )}
+                  {!emoState.musicState?.isActive && (
+                    <>
+                      {emoState.isSpeaking ? "SPEAKING" : (emoState.isListening ? "LISTENING" : (emoState.emotion === EmoEmotion.THINKING ? "THINKING" : (emoState.isThinking ? "PROCESSING" : (emoState.emotion === EmoEmotion.NAP ? "NAPPING..." : "ACTIVE"))))}
+                      {emoState.dynamicConfig?.label && (
+                        <span className="block text-center text-[10px] opacity-70 mt-1 uppercase tracking-widest text-white/50">
+                          {emoState.dynamicConfig.label}
+                        </span>
                       )}
-                    </span>
-                  </div>
-                )}
-              </>
-            )}
-          </div>
+                      {emoState.isMoving && (
+                        <span className="block text-center text-[10px] text-purple-400 mt-1">
+                          MOVING: {emoState.movementDirection?.toUpperCase()}
+                        </span>
+                      )}
+                      {emoState.avoidanceEnabled !== undefined && (
+                        <span className={`block text-center text-[9px] mt-1 ${emoState.avoidanceEnabled ? 'text-green-400' : 'text-gray-500'}`}>
+                          {emoState.avoidanceEnabled ? '🛡️ PROTECTED' : '⚠️ MANUAL'}
+                        </span>
+                      )}
+                      {liveAIResponse && (visibleCaption || isTypingCaption) && (
+                        <div className="mt-3 flex items-stretch justify-center max-w-[min(86vw,360px)] border-l-2 border-violet-400 pl-2.5">
+                          <span className="text-left text-[11px] leading-relaxed text-violet-300/95 font-semibold tracking-wide">
+                            {visibleCaption}
+                            {isTypingCaption && (
+                              <span className="inline-block w-[5px] h-[11px] bg-violet-400/80 ml-1 align-middle animate-pulse" />
+                            )}
+                          </span>
+                        </div>
+                      )}
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          )}
 
-          {emoState.isListening && !emoState.isSpeaking && !isMicMuted && (
+          {emoState.isListening && !emoState.isSpeaking && !isMicMuted && !emoState.musicState?.isActive && (
             <div className="absolute bottom-12 left-1/2 -translate-x-1/2 flex gap-2 h-2 items-end pointer-events-none">
               {[...Array(3)].map((_, i) => (
                 <div

@@ -297,6 +297,22 @@ const functionDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: "music_video_control",
+    description:
+      "Controls the music video display while music is playing. Call it silently when the user asks to see the video fullscreen (e.g. 'I want the video', 'show me the video', 'fullscreen') or shrink it back.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        fullscreen: {
+          type: Type.BOOLEAN,
+          description:
+            "True to expand the music video to fullscreen, false to return it beside the song card.",
+        },
+      },
+      required: ["fullscreen"],
+    },
+  },
+  {
     name: "stop_music_performance",
     description:
       "STOPS MUSIC MODE. Call this ONLY when the song is DEFINITIVELY FINISHED. Do NOT call during pauses.",
@@ -435,6 +451,10 @@ MUSIC MODE (STRICT PROTOCOL)
 - In this mode ONLY, you may speak to recite the lyrics in sync.
 
 **Case C: COMMANDS DURING MUSIC**
+- If user says "I want the video", "show the video", "make it fullscreen", or similar:
+  - Call \`music_video_control\` with \`fullscreen=true\` silently (DO NOT SPEAK).
+- If user says "exit fullscreen", "small video", "minimize video", or "bring back your face":
+  - Call \`music_video_control\` with \`fullscreen=false\` silently (DO NOT SPEAK).
 - If user says "stop music":
   - Call \`stop_music_performance\` FIRST.
   - You may ONLY speak *after* the stop tool is called.

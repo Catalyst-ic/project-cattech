@@ -57,6 +57,9 @@ export interface MusicState {
   queue?: QueueItem[];
   history?: QueueItem[];
   currentQuery?: string;
+  album?: string;
+  year?: string;
+  isVideoFullscreen?: boolean;
 }
 
 export interface EmoState {
