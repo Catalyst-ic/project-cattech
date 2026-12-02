@@ -11,15 +11,21 @@ interface CatTechFaceProps {
 
 type CatFaceInstance = ReturnType<typeof createCatFace>;
 
-export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
+export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const faceRef = useRef<CatFaceInstance | null>(null);
   const lastEmotionRef = useRef<{ name: string; level: number } | null>(null);
+  const prevObstacleRef = useRef<boolean>(false);
+  const prevEdgeRef = useRef<boolean>(false);
 
   const mappedEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
   const isSpeaking = Boolean(state.isSpeaking);
   const isMusicActive = Boolean(state.musicState?.isActive);
   const isQuestioning = Boolean(state.isQuestioning);
+  const isListening = Boolean(state.isListening);
+  const isThinking = Boolean(state.isThinking);
+  const obstacleDetected = Boolean(state.obstacleDetected);
+  const edgeDetected = Boolean(state.edgeDetected);
 
   useEffect(() => {
     const svg = svgRef.current;
@@ -35,11 +41,15 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
     face.setSpeaking(Boolean(state.isSpeaking));
     face.setMusicSway(Boolean(state.musicState?.isActive));
     face.setCuriousEyes(Boolean(state.isQuestioning));
+    face.setListening(Boolean(state.isListening));
+    face.setThinking(Boolean(state.isThinking));
 
     return () => {
       face.destroy();
       faceRef.current = null;
       lastEmotionRef.current = null;
+      prevObstacleRef.current = false;
+      prevEdgeRef.current = false;
     };
   }, []);
 
@@ -63,6 +73,34 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
   useEffect(() => {
     const face = faceRef.current;
     if (!face) return;
+
+    if (!isSpeaking) {
+      face.setSpeakLevel(null);
+      return;
+    }
+
+    let rafId = 0;
+    const syncLevel = () => {
+      const raw = outputLevelRef.current ?? 0;
+      const level =
+        !Number.isFinite(raw) || raw <= 0.002
+          ? 0
+          : Math.min(1, Math.max(0, (raw - 0.002) * 5));
+      face.setSpeakLevel(level);
+      rafId = requestAnimationFrame(syncLevel);
+    };
+
+    syncLevel();
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      face.setSpeakLevel(null);
+    };
+  }, [isSpeaking, outputLevelRef]);
+
+  useEffect(() => {
+    const face = faceRef.current;
+    if (!face) return;
     face.setMusicSway(isMusicActive);
   }, [isMusicActive]);
 
@@ -71,6 +109,34 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state }) => {
     if (!face) return;
     face.setCuriousEyes(isQuestioning);
   }, [isQuestioning]);
+
+  useEffect(() => {
+    const face = faceRef.current;
+    if (!face) return;
+    face.setListening(isListening);
+  }, [isListening]);
+
+  useEffect(() => {
+    const face = faceRef.current;
+    if (!face) return;
+    face.setThinking(isThinking);
+  }, [isThinking]);
+
+  useEffect(() => {
+    const face = faceRef.current;
+    if (face && obstacleDetected && !prevObstacleRef.current) {
+      face.flash('surprised', 1200);
+    }
+    prevObstacleRef.current = obstacleDetected;
+  }, [obstacleDetected]);
+
+  useEffect(() => {
+    const face = faceRef.current;
+    if (face && edgeDetected && !prevEdgeRef.current) {
+      face.flash('scared', 1500);
+    }
+    prevEdgeRef.current = edgeDetected;
+  }, [edgeDetected]);
 
   return (
     <div className="w-full h-full relative overflow-hidden bg-black">
