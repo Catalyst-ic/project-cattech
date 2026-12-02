@@ -157,11 +157,11 @@ test('exports exact tuning constants', () => {
   assert.equal(IDLE_NAP_MS, 120000);
   assert.equal(IDLE_STANDBY_MS, 180000);
   assert.equal(THINK_DELAY_MS, 15000);
-  assert.equal(COLOR_LEAD_MS, 350);
-  assert.equal(SHAPE_MS, 550);
-  assert.equal(COLOR_FADE_MS, 900);
-  assert.equal(COLOR_LEAD_FAST_MS, 120);
-  assert.equal(SHAPE_FAST_MS, 220);
+  assert.equal(COLOR_LEAD_MS, 450);
+  assert.equal(SHAPE_MS, 850);
+  assert.equal(COLOR_FADE_MS, 1200);
+  assert.equal(COLOR_LEAD_FAST_MS, 150);
+  assert.equal(SHAPE_FAST_MS, 380);
 });
 
 test('random yawn is removed: neutral stays yawn-free before IDLE_YAWN_MS', (t) => {
@@ -200,9 +200,9 @@ test('idle timeline progresses from non-neutral -> neutral yawn (60s) -> nap (12
   const faceG = svg.querySelector('#face')!;
   const ex = svg.querySelector('#ex')!;
 
-  // Mid-yawn (around 60s + blink + ~0.8s..1.4s): egg-shaped dark fill + bottom tongue visible
+  // Mid-yawn (around 60s + 850ms neutral morph + ~0.8s..1.4s): egg-shaped dark fill + bottom tongue visible
   let sawEggYawn = false;
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < 60; i++) {
     stepMs(50, 50);
     if (mp.getAttribute('fill') === '#0b2d38' && Number(tn.getAttribute('opacity') ?? '0') > 0) {
       sawEggYawn = true;
@@ -337,17 +337,23 @@ function getMouthXRange(d: string | null): [number, number] {
   return [minX, maxX];
 }
 
-test('staged color & shape order: stronger color leads, weaker color lags, both colored crossfade, and no blink cover', (t) => {
+test('staged color & shape order, staggered sub-tweens, eye scale dip (~12% / ~6% fast / 0 level-only), and no blink cover', (t) => {
+  const origRandom = Math.random;
+  Math.random = () => 0.99;
+  t.after(() => {
+    Math.random = origRandom;
+  });
   const { svg, face, stepMs } = setupHarness(t);
   face.setIdle(false);
-  stepMs(350, 50);
+  stepMs(700, 50);
   // #eyes contains 2 <g filter=...> groups, each having mask + et(rect ey, pu, hr)
   const getEy = () => svg.querySelector('#eyes')!.children[0].children[0].children[0].children[0];
   const getLidTop = () => svg.querySelector('defs')!.children[1].children[0].children[1];
+  const mp = svg.querySelector('#mp')!;
 
-  // 1. neutral -> angry (stronger color): color leads over 350ms while shape stays neutral; no blink cover!
+  // 1. neutral -> angry (stronger color): color leads over 450ms while shape stays neutral; no blink cover!
   face.setEmotion('angry', 1);
-  stepMs(160, 20);
+  stepMs(200, 25);
   const midColorRgb = parseRgb(getEy().getAttribute('fill'));
   const midColorEyeH = Number(getEy().getAttribute('height'));
   const midColorLidRot = getLidTop().getAttribute('transform') || '';
@@ -355,155 +361,361 @@ test('staged color & shape order: stronger color leads, weaker color lags, both 
   assert.ok(Math.abs(midColorEyeH - 64.8) < 0.5, `expected eye height to stay near neutral (64.8) during color lead, got ${midColorEyeH}`);
   assert.ok(midColorLidRot.includes('rotate(0 ') || midColorLidRot.includes('rotate(-0 '), `expected lid angle to stay 0 during color lead, got ${midColorLidRot}`);
 
-  // Verify no blink-cover happened (eye height never squashed down to 0.08 * 64.8 during transition)
-  for (let elapsed = 160; elapsed < 900; elapsed += 20) {
-    stepMs(20, 20);
+  // Advance into start of shape phase (shape starts at 0.85 * 450 = 382.5ms): at 450ms (~8% of 850ms shape),
+  // eye size dip has started, while lids (15..100%) and mouth (25..100%) have NOT started yet!
+  stepMs(250, 25); // t = 450ms (~8% into shape)
+  const earlyShapeLidRot = getLidTop().getAttribute('transform') || '';
+  assert.ok(earlyShapeLidRot.includes('rotate(0 ') || earlyShapeLidRot.includes('rotate(-0 '), `lid angle (15..100%) should wait until 15% of shape, got ${earlyShapeLidRot}`);
+  assert.equal(Number(mp.getAttribute('opacity') ?? '0'), 0, 'mouth (25..100%) should still be hidden at 8% of shape');
+
+  // Track min eye height across remainder of shape phase (~40% midpoint dip ~88%)
+  let minDipH = Infinity;
+  for (let elapsed = 450; elapsed < 1300; elapsed += 25) {
+    stepMs(25, 25);
     const h = Number(getEy().getAttribute('height'));
-    assert.ok(h > 30, `expected continuous morph with no blink-cover squash, got h=${h} at ${elapsed}ms`);
+    if (h < minDipH) minDipH = h;
+    assert.ok(h > 45, `expected continuous scale dip (~88%) with no blink-cover squash, got h=${h} at ${elapsed}ms`);
   }
+  assert.ok(minDipH < 58 && minDipH > 53, `expected ~12% eye scale dip (~56px), got minDipH=${minDipH}`);
+
   const angryRgb = parseRgb(getEy().getAttribute('fill'));
   assert.ok(angryRgb[0] >= 250 && angryRgb[1] <= 35, `expected settled red angry color, got ${angryRgb}`);
 
-  // 2. angry -> neutral (weaker color): shape morphs over 550ms while eyes KEEP red, then slowly fades color over 900ms
+  // 2. angry -> neutral (weaker color): shape morphs over 850ms while eyes KEEP red, then slowly fades color over 1200ms
   face.setEmotion('neutral', 1);
-  stepMs(350, 25);
+  stepMs(450, 25);
   const shapeMidRgb = parseRgb(getEy().getAttribute('fill'));
-  assert.ok(shapeMidRgb[0] >= 245, `expected eyes to keep red during shape morph (350ms), got ${shapeMidRgb}`);
-  stepMs(250, 25); // t = 600ms: shape done (~550ms), color fade just started (~132ms into 900ms)
+  assert.ok(shapeMidRgb[0] >= 245, `expected eyes to keep red during shape morph (450ms), got ${shapeMidRgb}`);
+  stepMs(450, 25); // t = 900ms: shape done (850ms), color fade just started (~178ms into 1200ms)
   const earlyFadeRgb = parseRgb(getEy().getAttribute('fill'));
-  assert.ok(earlyFadeRgb[0] > 180 && earlyFadeRgb[0] < 255, `expected color to just begin fading after shape (600ms), got ${earlyFadeRgb}`);
-  stepMs(950, 50); // t = 1550ms: color fade complete
+  assert.ok(earlyFadeRgb[0] > 200 && earlyFadeRgb[0] < 255, `expected color to slowly fade after shape (900ms), got ${earlyFadeRgb}`);
+  stepMs(1150, 50); // t = 2050ms: color fade complete (> 1922.5ms)
   const cyanRgb = parseRgb(getEy().getAttribute('fill'));
-  assert.ok(cyanRgb[0] <= 40 && cyanRgb[2] >= 230, `expected settled cyan after 900ms fade, got ${cyanRgb}`);
+  assert.ok(cyanRgb[0] <= 40 && cyanRgb[2] >= 230, `expected settled cyan after 1200ms fade, got ${cyanRgb}`);
 
-  // 3. angry -> scared (both colored, target is scared -> fast 220ms shape first, color crossfades in second half 110..220ms)
+  // 3. angry -> scared (both colored, target is scared -> fast 380ms shape first, ~6% dip, color crossfades in second half 190..380ms)
   face.setEmotion('angry', 1);
-  stepMs(1100, 50);
+  stepMs(1400, 50);
   face.setEmotion('scared', 1);
-  stepMs(80, 20); // first half of 220ms shape morph: still red, width/height already moving
+  stepMs(140, 20); // ~37% into 380ms shape (midpoint of 0..80% eye dip): still red, ~6% scale dip
   const scaredFirstHalfRgb = parseRgb(getEy().getAttribute('fill'));
+  const scaredDipH = Number(getEy().getAttribute('height'));
   assert.ok(scaredFirstHalfRgb[0] >= 245, `expected red preserved in first half of angry->scared, got ${scaredFirstHalfRgb}`);
-  stepMs(160, 20); // t = 240ms: crossfade + shape finished
+  assert.ok(scaredDipH < 63.5 && scaredDipH > 58, `expected ~6% fast scale dip on scared, got h=${scaredDipH}`);
+  stepMs(280, 20); // t = 420ms: crossfade + shape finished
   const scaredRgb = parseRgb(getEy().getAttribute('fill'));
-  assert.ok(scaredRgb[2] >= 245 && scaredRgb[0] <= 130, `expected blue scared color after 220ms, got ${scaredRgb}`);
+  assert.ok(scaredRgb[2] >= 245 && scaredRgb[0] <= 130, `expected blue scared color after 380ms, got ${scaredRgb}`);
 
-  // 4. happy -> sad (neither colored): shape morphs over 550ms, color remains cyan throughout
+  // 4. happy -> sad (neither colored): shape morphs over 850ms, color remains cyan throughout
   face.setEmotion('happy', 1);
-  stepMs(1450, 50);
+  stepMs(2100, 50);
   face.setEmotion('sad', 1);
-  stepMs(250, 25);
+  stepMs(400, 25);
   const sadMidRgb = parseRgb(getEy().getAttribute('fill'));
   assert.ok(sadMidRgb[0] <= 40 && sadMidRgb[2] >= 230, `expected cyan maintained in happy->sad, got ${sadMidRgb}`);
+  stepMs(600, 50);
 
-  // 5. level-only change: single smooth shape tween
+  // 5. level-only change: single smooth shape tween, NO scale dip
   face.setEmotion('happy', 0);
-  stepMs(700, 50);
+  stepMs(1000, 50);
+  const happySoftH = Number(getEy().getAttribute('height'));
   face.setEmotion('happy', 2);
-  stepMs(275, 25);
-  const midLvlMs = svg.querySelector('#mo')!.getAttribute('transform') || '';
-  assert.ok(midLvlMs.includes('scale('), 'level-only transition should smoothly animate scale');
-  stepMs(400, 50);
+  let minLevelH = Infinity;
+  for (let i = 0; i < 18; i++) {
+    stepMs(50, 50);
+    const h = Number(getEy().getAttribute('height'));
+    if (h < minLevelH) minLevelH = h;
+  }
+  assert.ok(minLevelH >= happySoftH - 0.5, `level-only change must skip scale dip, happySoftH=${happySoftH}, minLevelH=${minLevelH}`);
 
-  // 6. flash('surprised') uses fast 220ms shape without blink-cover, and returns cleanly
+  // 6. flash('surprised') uses fast 380ms shape without blink-cover, and returns cleanly
   face.flash('surprised', 1200);
-  stepMs(250, 25);
+  stepMs(420, 30);
   const surpW = Number(getEy().getAttribute('width'));
   assert.ok(surpW > 60, `expected wide surprised eyes after fast flash morph, got width=${surpW}`);
-  stepMs(1600, 50);
+  stepMs(1800, 50);
 
   face.destroy();
 });
 
-test('continuous 12-segment Bezier mouth morphs, appears from short line, moves tongue, keeps speech opening, and survives interruptions', (t) => {
+test('mouth scales from center without opacity fade, keeps Bezier morphing & speech opening, and survives interruptions', (t) => {
+  const origRandom = Math.random;
+  Math.random = () => 0.99;
+  t.after(() => {
+    Math.random = origRandom;
+  });
   const { svg, face, stepMs } = setupHarness(t);
   face.setIdle(false);
+  stepMs(350, 50);
   const mp = svg.querySelector('#mp')!;
   const tn = svg.querySelector('#tn')!;
 
   // All mouth shapes use 12 cubic Bezier segments
   for (const emoName of ['happy', 'playful', 'sad', 'surprised', 'worried', 'curious', 'confused'] as const) {
     face.setEmotion(emoName, 1);
-    stepMs(1200, 50);
+    stepMs(1600, 50);
     const d = mp.getAttribute('d')!;
     assert.equal((d.match(/C/g) || []).length, 12, `${emoName} mouth must have 12 C segments`);
     assert.ok(d.endsWith('Z'), `${emoName} mouth must be closed with Z`);
   }
 
-  // Morph neutral -> happy: grows from short flat line (-5..5) to smile (-16..16)
+  // Appearing neutral -> happy: stays hidden until 25% of 850ms (~212ms), then grows from point at full opacity=1 (width & stroke-width scale 0->full)
   face.setEmotion('neutral', 1);
-  stepMs(900, 50);
+  stepMs(1000, 50);
   assert.equal(Number(mp.getAttribute('opacity') ?? '0'), 0);
 
   face.setEmotion('happy', 1);
-  stepMs(60, 20);
+  stepMs(175, 25); // ~20.6% of 850ms (< 25%)
+  assert.equal(Number(mp.getAttribute('opacity') ?? '0'), 0, 'mouth should stay hidden before 25% sub-tween starts');
+
+  stepMs(150, 25); // t = 325ms (~18% into mouth 25..100% sub-tween)
+  assert.equal(Number(mp.getAttribute('opacity')), 1, 'appearing mouth must use opacity 1 (scaling, not fading)');
   const [minEarly, maxEarly] = getMouthXRange(mp.getAttribute('d'));
-  assert.ok(maxEarly - minEarly > 9 && maxEarly - minEarly < 20, `expected smile to grow from short line, got width=${maxEarly - minEarly}`);
+  const earlySw = Number(mp.getAttribute('stroke-width'));
+  assert.ok(maxEarly - minEarly > 0.5 && maxEarly - minEarly < 16, `expected smile to scale up from 0, got width=${maxEarly - minEarly}`);
+  assert.ok(earlySw > 0.05 && earlySw < 1.5, `expected stroke-width to scale up from 0, got sw=${earlySw}`);
 
   stepMs(600, 50);
   const [minHappy, maxHappy] = getMouthXRange(mp.getAttribute('d'));
   assert.ok(Math.abs((maxHappy - minHappy) - 32) < 0.2, `expected settled smile width 32, got ${maxHappy - minHappy}`);
+  assert.equal(Number(mp.getAttribute('stroke-width')), 3);
 
-  // Morph happy -> sad: opacity stays 1 the entire time (never drops out)
+  // Disappearing happy -> neutral: shrinks to 0 at opacity 1 until scale reaches 0
+  face.setEmotion('neutral', 1);
+  stepMs(550, 25);
+  const [minShrink, maxShrink] = getMouthXRange(mp.getAttribute('d'));
+  assert.equal(Number(mp.getAttribute('opacity')), 1, 'disappearing mouth keeps opacity 1 while shrinking');
+  assert.ok(maxShrink - minShrink < 24 && maxShrink - minShrink > 1, `expected smile to shrink smoothly, got width=${maxShrink - minShrink}`);
+  stepMs(350, 25);
+  assert.equal(Number(mp.getAttribute('opacity') ?? '0'), 0, 'mouth hides only once scale reaches 0');
+
+  // Morph happy -> sad: opacity stays 1 the entire time (25..100% sub-tween)
+  face.setEmotion('happy', 1);
+  stepMs(950, 50);
   face.setEmotion('sad', 1);
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 18; i++) {
     stepMs(50, 50);
     assert.equal(Number(mp.getAttribute('opacity')), 1, 'happy->sad mouth must stay visible at opacity 1');
   }
 
-  // Morph sad -> playful: tongue #tn fades in only near the end (> 65% of 550ms = ~358ms)
+  // Morph neutral -> playful: tongue #tn scales in WITH the mouth!
+  face.setEmotion('neutral', 1);
+  stepMs(950, 50);
   face.setEmotion('playful', 1);
-  stepMs(250, 50);
-  assert.equal(Number(tn.getAttribute('opacity') ?? '0'), 0, 'tongue should stay hidden until >65% of shape morph');
-  stepMs(350, 50);
-  assert.ok(Number(tn.getAttribute('opacity') ?? '0') > 0.9, 'tongue should be visible when playful settles');
+  stepMs(525, 25); // mid-appear
+  const midTnRx = Number(tn.getAttribute('rx') ?? '0');
+  assert.ok(midTnRx > 0.5 && midTnRx < 4.4, `expected tongue rx to scale with mouth (0 < rx < 4.5), got ${midTnRx}`);
+  stepMs(450, 50);
+  assert.ok(Math.abs(Number(tn.getAttribute('rx')) - 4.5) < 0.05);
 
   // Speech level works continuously during a morph
   face.setSpeaking(true);
   face.setSpeakLevel(0.8);
   face.setEmotion('surprised', 1);
-  stepMs(100, 25);
+  stepMs(300, 25);
   const midSpkD = mp.getAttribute('d');
   face.setSpeakLevel(0);
-  stepMs(150, 25);
+  stepMs(200, 25);
   const quietSpkD = mp.getAttribute('d');
   assert.notEqual(midSpkD, quietSpkD, 'speech level must modulate mouth during morph');
   face.setSpeaking(false);
   face.setSpeakLevel(null);
 
-  // Mid-transition interruption never jumps
+  // Mid-transition interruption continues seamlessly on color, eye scale dip, and mouth size
   face.setEmotion('neutral', 1);
-  stepMs(800, 50);
+  stepMs(1000, 50);
   face.setEmotion('angry', 1);
-  stepMs(200, 25); // mid color lead
+  stepMs(650, 25); // partway through shape + dip + mouth grow + full red
   const ey = svg.querySelector('#eyes')!.children[0].children[0].children[0].children[0];
-  const beforeInterruptRgb = parseRgb(ey.getAttribute('fill'));
-  face.setEmotion('happy', 1); // interrupt mid-transition
-  stepMs(20, 20);
-  const afterInterruptRgb = parseRgb(ey.getAttribute('fill'));
-  assert.ok(Math.abs(afterInterruptRgb[0] - beforeInterruptRgb[0]) < 15, `expected smooth color continuation on interruption, jumped ${beforeInterruptRgb} -> ${afterInterruptRgb}`);
+  const beforeRgb = parseRgb(ey.getAttribute('fill'));
+  const beforeEyeH = Number(getEy().getAttribute('height'));
+  const [beforeMinX, beforeMaxX] = getMouthXRange(mp.getAttribute('d'));
+  face.setEmotion('happy', 1); // interrupt mid-transition!
+  stepMs(16, 16);
+  const afterRgb = parseRgb(ey.getAttribute('fill'));
+  const afterEyeH = Number(getEy().getAttribute('height'));
+  const [afterMinX, afterMaxX] = getMouthXRange(mp.getAttribute('d'));
+  assert.ok(Math.abs(afterRgb[0] - beforeRgb[0]) < 10, `expected smooth color continuation, ${beforeRgb} -> ${afterRgb}`);
+  assert.ok(Math.abs(afterEyeH - beforeEyeH) < 2, `expected smooth eye scale continuation, ${beforeEyeH} -> ${afterEyeH}`);
+  assert.ok(Math.abs((afterMaxX - afterMinX) - (beforeMaxX - beforeMinX)) < 2.5, `expected smooth mouth width continuation, ${beforeMaxX - beforeMinX} -> ${afterMaxX - afterMinX}`);
 
+  function getEy() {
+    return svg.querySelector('#eyes')!.children[0].children[0].children[0].children[0];
+  }
   face.destroy();
 });
 
-test('extras fade out at start of shape phase and fade in near end of shape phase', (t) => {
+test('extras scale out/in from own anchors with overshoot and fade only in last 20% of shrinking', (t) => {
   const { svg, face, stepMs } = setupHarness(t);
   face.setIdle(false);
+  stepMs(350, 50);
   const ex = svg.querySelector('#ex')!;
   const getHeartsOpacity = () => Number(ex.children[0].getAttribute('opacity') ?? '0');
+  const getHeartsScale = () => {
+    const tr = ex.children[0].getAttribute('transform') || '';
+    const m = tr.match(/scale\(([-\d.]+)\)/);
+    return m ? Number(m[1]) : 0;
+  };
   const getQOpacity = () => Number(ex.children[ex.children.length - 1].getAttribute('opacity') ?? '0');
+  const getQScale = () => {
+    const tr = ex.children[ex.children.length - 1].getAttribute('transform') || '';
+    const m = tr.match(/scale\(([-\d.]+)\)/);
+    return m ? Number(m[1]) : 0;
+  };
 
   face.setEmotion('affection', 1);
-  stepMs(1000, 50);
-  assert.ok(getHeartsOpacity() > 0.1, 'affection hearts should be visible');
+  stepMs(1500, 50);
+  assert.ok(getHeartsOpacity() > 0.05 && getHeartsScale() >= 0.59, 'affection hearts should be visible at settled scale');
 
-  // affection -> confused (both colored? affection is pink, confused is cyan -> weaker: shape 550ms first, color 900ms after)
+  // affection -> confused (shape 850ms first, then color fade 1200ms)
   face.setEmotion('confused', 1);
-  stepMs(200, 50); // ~36% of shape phase: old extra gone, new extra not yet faded in
-  assert.equal(getHeartsOpacity(), 0, 'old hearts extra should fade out quickly at start of shape phase');
-  assert.equal(getQOpacity(), 0, 'new ? extra should wait until near end of shape phase');
-  stepMs(400, 50); // ~100% of shape phase
-  assert.ok(getQOpacity() > 0.9, 'new ? extra should fade in near end of shape phase');
+  stepMs(100, 25); // ~11.8% of 850ms shape phase (shrinking hearts, well before last 20% of 0..28%)
+  assert.ok(getHeartsOpacity() > 0.05, 'hearts should keep opacity while shrinking before last 20%');
+  assert.ok(getHeartsScale() < 0.55 && getHeartsScale() > 0.05, `hearts should shrink by scale, got ${getHeartsScale()}`);
+
+  stepMs(250, 25); // t = 350ms (~41%): between shrink (0..28%) and grow (62..100%)
+  assert.equal(getHeartsOpacity(), 0);
+  assert.equal(getQOpacity(), 0);
+
+  // Watch "?" appear from 62%..100% (527ms..850ms) and check overshoot > 1.0
+  let maxQScale = 0;
+  for (let elapsed = 350; elapsed < 850; elapsed += 25) {
+    stepMs(25, 25);
+    const s = getQScale();
+    if (s > maxQScale) maxQScale = s;
+  }
+  assert.ok(maxQScale > 1.02, `expected "?" extra overshoot > 1.0 while scaling in, got ${maxQScale}`);
+  stepMs(100, 25);
+  assert.ok(Math.abs(getQScale() - 1) < 0.01 && getQOpacity() === 1, `expected settled "?" scale=1, got ${getQScale()}`);
 
   face.destroy();
 });
+
+test('dynamic emotion overrides customize eye color, custom mouths, pupils, and wink lids cleanly', (t) => {
+  const { svg, face, stepMs } = setupHarness(t);
+  face.setIdle(false);
+  stepMs(200, 50);
+
+  const mp = svg.querySelector('#mp')!;
+  const getEy = () => svg.querySelector('#eyes')!.children[0].children[0].children[0].children[0];
+  const getDynPupil = () => svg.querySelector('#eyes')!.children[0].children[0].children[0].children[4];
+
+  for (const m of ['line', 'open', 'smirk', 'zigzag', 'teeth', 'wavy'] as const) {
+    face.setEmotion('neutral', 1, { key: `m-${m}`, m });
+    stepMs(1200, 50);
+    const d = mp.getAttribute('d')!;
+    assert.equal((d.match(/C/g) || []).length, 12, `dynamic mouth ${m} must have 12 C segments`);
+    assert.ok(d.endsWith('Z'), `dynamic mouth ${m} must end with Z`);
+  }
+
+  face.setEmotion('neutral', 1, {
+    key: 'custom-starstruck',
+    c: '#a855f7',
+    m: 'smirk',
+    pupil: 'star',
+    f: 'bounce',
+    x: 'hands_up',
+    p: { tcL: 0.48, bcL: 0.48 },
+  });
+  stepMs(1600, 50);
+
+  const rgb = parseRgb(getEy().getAttribute('fill'));
+  assert.ok(rgb[0] >= 160 && rgb[1] <= 95 && rgb[2] >= 235, `expected purple dynamic eye color, got ${rgb}`);
+  assert.ok(Number(getDynPupil().getAttribute('opacity') ?? '0') > 0.5, 'expected custom pupil group to be visible');
+
+  face.destroy();
+});
+
+test('all preset and dynamic emotions use the exact same capsule mouth as neutral while speaking', (t) => {
+  const { svg, face, stepMs } = setupHarness(t);
+  face.setIdle(false);
+
+  const mp = svg.querySelector('#mp')!;
+  const mpo = svg.querySelector('#mpo')!;
+  const mo = svg.querySelector('#mo')!;
+  const tn = svg.querySelector('#tn')!;
+
+  // Capture reference neutral speaking capsule at speakLevel = 0.6
+  face.setEmotion('neutral', 1);
+  stepMs(1000, 50);
+  face.setSpeaking(true);
+  face.setSpeakLevel(0.6);
+  stepMs(400, 50);
+
+  const neutralD = mp.getAttribute('d');
+  const neutralSw = Number(mp.getAttribute('stroke-width'));
+  const neutralStroke = mp.getAttribute('stroke');
+  const neutralFill = mp.getAttribute('fill');
+  const neutralMoTransform = mo.getAttribute('transform');
+
+  assert.ok(Math.abs(neutralSw - 12.4) < 0.05, `expected open speaking capsule stroke-width ~12.4, got ${neutralSw}`);
+  assert.equal(neutralFill, 'none');
+  assert.equal(neutralMoTransform, 'translate(160 126) scale(1)');
+
+  const presets = [
+    'happy',
+    'playful',
+    'sad',
+    'angry',
+    'surprised',
+    'scared',
+    'worried',
+    'curious',
+    'confused',
+    'thinking',
+    'shy',
+    'affection',
+    'sleepy',
+    'nap',
+  ] as const;
+
+  for (const emoName of presets) {
+    face.setSpeaking(false);
+    face.setEmotion(emoName, 2);
+    stepMs(1600, 50);
+
+    face.setSpeaking(true);
+    face.setSpeakLevel(0.6);
+    stepMs(400, 50);
+
+    assert.equal(mp.getAttribute('d'), neutralD, `${emoName} speaking mouth d must match neutral`);
+    assert.ok(
+      Math.abs(Number(mp.getAttribute('stroke-width')) - neutralSw) < 0.05,
+      `${emoName} speaking stroke-width must match neutral`,
+    );
+    assert.equal(mp.getAttribute('stroke'), neutralStroke, `${emoName} speaking stroke must match neutral`);
+    assert.equal(mp.getAttribute('fill'), neutralFill, `${emoName} speaking fill must be none`);
+    assert.equal(mp.getAttribute('opacity'), '1', `${emoName} speaking mouth must be visible`);
+    assert.equal(mo.getAttribute('transform'), neutralMoTransform, `${emoName} speaking #mo scale must be 1`);
+    assert.equal(Number(mpo.getAttribute('opacity') ?? '0'), 0, `${emoName} speaking #mpo must be hidden`);
+    assert.equal(Number(tn.getAttribute('opacity') ?? '0'), 0, `${emoName} speaking tongue must be hidden`);
+  }
+
+  // Dynamic emotion with custom mouth (teeth) and non-1 mouth scale must also speak with neutral capsule, then restore teeth
+  face.setSpeaking(false);
+  face.setEmotion('neutral', 1, {
+    key: 'dyn-teeth',
+    m: 'teeth',
+    p: { ms: 0.7 },
+  });
+  stepMs(1000, 50);
+  assert.ok(Number(mpo.getAttribute('opacity') ?? '0') > 0.5, 'settled teeth mouth should show tooth grid');
+
+  face.setSpeaking(true);
+  face.setSpeakLevel(0.6);
+  stepMs(400, 50);
+  assert.equal(mp.getAttribute('d'), neutralD, 'dynamic teeth speaking mouth must match neutral pill');
+  assert.equal(mo.getAttribute('transform'), neutralMoTransform, 'dynamic speaking #mo scale must be 1');
+  assert.equal(Number(mpo.getAttribute('opacity') ?? '0'), 0, 'dynamic speaking must hide #mpo tooth grid');
+
+  // Stopping speech cleanly morphs back to dynamic teeth mouth
+  face.setSpeaking(false);
+  stepMs(400, 50);
+  assert.ok(Number(mpo.getAttribute('opacity') ?? '0') > 0.5, 'stopping speech must restore teeth mouth');
+  assert.equal(mo.getAttribute('transform'), 'translate(160 126) scale(0.7)');
+
+  face.destroy();
+});
+
+
 

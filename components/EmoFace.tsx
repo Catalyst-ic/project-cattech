@@ -1,7 +1,7 @@
 import React, { useEffect, useRef } from 'react';
 import { EmoState } from '../types';
 import { createCatFace } from '../utils/catFaceEngine';
-import { mapEmoStateToEngineEmotion } from '../utils/emotionMapper';
+import { mapDynamicFaceOverrides, mapEmoStateToEngineEmotion } from '../utils/emotionMapper';
 
 interface EmoFaceProps {
   state: EmoState;
@@ -12,9 +12,11 @@ type CatFaceInstance = ReturnType<typeof createCatFace>;
 export const EmoFace: React.FC<EmoFaceProps> = ({ state }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const faceRef = useRef<CatFaceInstance | null>(null);
-  const lastEmotionRef = useRef<{ name: string; level: number } | null>(null);
+  const lastEmotionRef = useRef<{ name: string; level: number; dynKey: string } | null>(null);
 
   const mappedEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
+  const dynamicOverrides = mapDynamicFaceOverrides(state.emotion, state.dynamicConfig);
+  const dynamicKey = dynamicOverrides?.key ?? '';
   const isSpeaking = Boolean(state.isSpeaking);
   const isMusicActive = Boolean(state.musicState?.isActive);
   const isQuestioning = Boolean(state.isQuestioning);
@@ -28,8 +30,9 @@ export const EmoFace: React.FC<EmoFaceProps> = ({ state }) => {
     face.setIdle(true);
 
     const initialEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
-    lastEmotionRef.current = initialEmotion;
-    face.setEmotion(initialEmotion.name, initialEmotion.level);
+    const initialDynamic = mapDynamicFaceOverrides(state.emotion, state.dynamicConfig);
+    lastEmotionRef.current = { ...initialEmotion, dynKey: initialDynamic?.key ?? '' };
+    face.setEmotion(initialEmotion.name, initialEmotion.level, initialDynamic);
     face.setSpeaking(Boolean(state.isSpeaking));
     face.setMusicSway(Boolean(state.musicState?.isActive));
     face.setCuriousEyes(Boolean(state.isQuestioning));
@@ -46,11 +49,16 @@ export const EmoFace: React.FC<EmoFaceProps> = ({ state }) => {
     if (!face) return;
 
     const prev = lastEmotionRef.current;
-    if (!prev || prev.name !== mappedEmotion.name || prev.level !== mappedEmotion.level) {
-      lastEmotionRef.current = mappedEmotion;
-      face.setEmotion(mappedEmotion.name, mappedEmotion.level);
+    if (
+      !prev ||
+      prev.name !== mappedEmotion.name ||
+      prev.level !== mappedEmotion.level ||
+      prev.dynKey !== dynamicKey
+    ) {
+      lastEmotionRef.current = { ...mappedEmotion, dynKey: dynamicKey };
+      face.setEmotion(mappedEmotion.name, mappedEmotion.level, dynamicOverrides);
     }
-  }, [mappedEmotion.name, mappedEmotion.level]);
+  }, [mappedEmotion.name, mappedEmotion.level, dynamicKey, dynamicOverrides]);
 
   useEffect(() => {
     const face = faceRef.current;

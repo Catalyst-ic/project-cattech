@@ -239,7 +239,7 @@ const App: React.FC = () => {
   const wasUserSpeakingRef = useRef<boolean>(false);
   const SILENCE_TIMEOUT = 3000;
   const TURN_END_SILENCE_MS = 1100;
-  const ECHO_TAIL_GUARD_MS = 650;
+  const ECHO_TAIL_GUARD_MS = 900;
   const SPEECH_START_DEBOUNCE = 150;
   const speechStartTimeRef = useRef<number>(0);
   const noiseFloorRef = useRef<number>(0.01);
@@ -442,10 +442,10 @@ const App: React.FC = () => {
       const now = Date.now();
       const idleTime = now - lastInteractionTimeRef.current;
 
-      if (idleTime > 60000 && geminiServiceRef.current && !emoState.isSpeaking && !isUserSpeakingRef.current) {
+      if (idleTime > 60000 && geminiServiceRef.current && !emoState.isSpeaking && !isUserSpeakingRef.current && !isMicMutedRef.current) {
         console.log("[App] System Idle - Suggesting Nap Mode");
         lastInteractionTimeRef.current = Date.now();
-        geminiServiceRef.current.sendText("(System: You have been idle for a while. Yawn and use the `enter_nap_mode` tool to go to sleep.)");
+        geminiServiceRef.current.sendText("(System: You have been idle for a while. Call `enter_nap_mode` silently without speaking.)");
       }
     };
 
@@ -710,7 +710,7 @@ const App: React.FC = () => {
         speakingWatchdogTimerRef.current = null;
         if (audioSourcesRef.current.length === 0) {
           if (isAISpeakingRef.current) {
-            clearActivePlaybackState('watchdog', { keepCooldownMs: 250 });
+            clearActivePlaybackState('watchdog', { keepCooldownMs: ECHO_TAIL_GUARD_MS });
           }
           return;
         }
@@ -726,7 +726,7 @@ const App: React.FC = () => {
           }
           clearActivePlaybackState('watchdog', {
             stopSources: true,
-            keepCooldownMs: clockStalled ? 0 : 250
+            keepCooldownMs: clockStalled ? 0 : ECHO_TAIL_GUARD_MS
           });
           return;
         }
@@ -1473,8 +1473,8 @@ const App: React.FC = () => {
             noiseFloorRef.current = noiseFloorRef.current * 0.999 + rms * 0.001;
           }
 
-          const MIN_LOUDNESS_THRESHOLD = 0.008;
-          const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * 1.6);
+          const MIN_LOUDNESS_THRESHOLD = 0.014;
+          const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * 1.9);
           const isSignalAboveNoise = rms > dynamicThreshold;
 
           if (isSignalAboveNoise) {
@@ -1492,9 +1492,9 @@ const App: React.FC = () => {
                 const currentEmotion = latestFaceRef.current.emotion;
                 if (
                   currentEmotion !== EmoEmotion.NEUTRAL &&
-                  currentEmotion !== EmoEmotion.NAP &&
                   currentEmotion !== EmoEmotion.SLEEPY &&
-                  !musicActiveRef.current
+                  !musicActiveRef.current &&
+                  (currentEmotion === EmoEmotion.NAP || now - lastFaceUpdateAtRef.current > 2500)
                 ) {
                   if (accentRestoreTimerRef.current) {
                     clearTimeout(accentRestoreTimerRef.current);
@@ -1737,7 +1737,7 @@ const App: React.FC = () => {
         onTurnComplete: () => {
           aiTurnCompletedRef.current = true;
           if (audioSourcesRef.current.length === 0 && isAISpeakingRef.current) {
-            clearActivePlaybackState('onended', { keepCooldownMs: 250 });
+            clearActivePlaybackState('onended', { keepCooldownMs: ECHO_TAIL_GUARD_MS });
           } else if (audioSourcesRef.current.length === 0 && !isAISpeakingRef.current) {
             setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
           } else if (audioSourcesRef.current.length > 0) {
@@ -2456,7 +2456,23 @@ const App: React.FC = () => {
                   {(Object.values(EmoEmotion) as EmoEmotion[]).map((emo) => (
                     <button
                       key={emo}
-                      onClick={() => setEmoState(prev => ({ ...prev, emotion: emo, dynamicConfig: { label: emo.toUpperCase() } }))}
+                      onClick={() =>
+                        setEmoState(prev => ({
+                          ...prev,
+                          emotion: emo,
+                          dynamicConfig:
+                            emo === EmoEmotion.DYNAMIC
+                              ? {
+                                  label: 'STARSTRUCK',
+                                  eyeColor: 'bg-purple-400',
+                                  eyeShape: 'wide',
+                                  pupilType: 'star',
+                                  mouthType: 'smirk',
+                                  animation: 'bounce',
+                                }
+                              : { label: emo.toUpperCase() },
+                        }))
+                      }
                       className={`px-2 py-2 rounded-lg text-[10px] font-mono border transition-all uppercase truncate ${emoState.emotion === emo
                         ? 'bg-cyan-500 text-black border-cyan-400 font-bold shadow-[0_0_15px_rgba(34,211,238,0.4)]'
                         : 'bg-white/5 text-gray-400 border-white/5 hover:bg-white/10 hover:text-white'

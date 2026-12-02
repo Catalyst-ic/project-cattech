@@ -111,10 +111,12 @@ export class GeminiLiveService {
             this.stableConnectionTimerId = null;
         }
 
-        // Fresh session must not replay reconnect events from a previous run.
+        // Fresh session must not replay reconnect events or stale turns from a previous run.
+        this.conversationSummary = [];
         try {
             localStorage.removeItem("cattech_reconnect_trigger");
             localStorage.removeItem("cattech_reconnect_pending_input");
+            localStorage.removeItem("cattech_recent_conversation");
         } catch {
             // Ignore storage errors
         }
@@ -140,11 +142,8 @@ export class GeminiLiveService {
 
             const now = Date.now();
 
-            // Only track the FIRST chunk of a new input session without clobbering an existing transcript
+            // Track timing without fabricating fake user speech on silent/ambient audio chunks
             if (!this.isProcessingInput) {
-                if (!this.lastUserInput) {
-                    this.lastUserInput = "[User spoke - audio input received]";
-                }
                 this.lastInputTime = now;
                 this.isProcessingInput = true;
 
@@ -337,12 +336,12 @@ export class GeminiLiveService {
             return false;
         }
 
-        // Prevent abrupt mid-sentence face switching once audio has already started playing
+        // Prevent rapid jitter within 500ms while still allowing genuine emotion shifts during speech
         if (
             isMidSpeech &&
             targetEmotion !== EmoEmotion.NAP &&
             targetEmotion !== EmoEmotion.SCARED &&
-            elapsed < 1800
+            elapsed < 500
         ) {
             return false;
         }
@@ -455,10 +454,17 @@ Do this NOW.`;
 
     private async connectToServer(isReconnection: boolean) {
         return new Promise<void>((resolve, reject) => {
+            if (this.isIntentionalDisconnect || this.isFatalError) {
+                resolve();
+                return;
+            }
+
             const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
             const url = `${protocol}//${window.location.host}/api/live`;
             let settled = false;
             let hasRejected = false;
+            let hadSocketError = false;
+            let fatalErrorMessage = "";
 
             const settleReject = (err: Error) => {
                 if (!settled) {
@@ -485,14 +491,14 @@ Do this NOW.`;
                     let recentConversation = "";
                     try {
                         storedMemory = localStorage.getItem("cattech_memory") || "";
-                        const rawRecent = localStorage.getItem("cattech_recent_conversation") || "";
-                        if (!isReconnection && rawRecent) {
+                        const rawRecent = isReconnection
+                            ? (localStorage.getItem("cattech_recent_conversation") || "")
+                            : "";
+                        if (rawRecent) {
                             recentConversation = rawRecent
                                 .split("\n")
                                 .filter(line => !/\[(Searching Music:|Changed face to:|Entered Nap Mode|Stopped Music)/.test(line))
                                 .join("\n");
-                        } else {
-                            recentConversation = rawRecent;
                         }
                     } catch {
                         // Ignore storage errors
@@ -555,6 +561,13 @@ Do this NOW.`;
                     try {
                         const parsed = JSON.parse(event.data);
                         if (parsed?.type === "heartbeat") {
+                            if (this.websocket?.readyState === WebSocket.OPEN) {
+                                try {
+                                    this.websocket.send(JSON.stringify({ type: "heartbeatAck" }));
+                                } catch {
+                                    // Ignore heartbeat ack errors while closing
+                                }
+                            }
                             return;
                         }
                         if (parsed?.type === "setupComplete") {
@@ -571,8 +584,13 @@ Do this NOW.`;
                             if (isFatal) {
                                 this.isFatalError = true;
                                 this.isIntentionalDisconnect = true;
+                                fatalErrorMessage = msg;
                             }
                             if (!settled) {
+                                if (isFatal && isReconnection) {
+                                    this.config.onError?.(msg);
+                                    this.config.onDisconnected?.(msg);
+                                }
                                 settleReject(new Error(msg));
                             } else if (isFatal) {
                                 this.config.onError?.(msg);
@@ -591,8 +609,8 @@ Do this NOW.`;
                     this.processQueue();
                 };
 
-                this.websocket.onerror = (err) => {
-                    console.error("[GeminiWebSocket] Error:", err);
+                this.websocket.onerror = () => {
+                    hadSocketError = true;
                 };
 
                 this.websocket.onclose = (ev) => {
@@ -646,7 +664,17 @@ Do this NOW.`;
                     this.websocket = null;
 
                     if (!wasSettled) {
-                        settleReject(new Error(ev.reason || "Connection closed before session started."));
+                        if (this.isIntentionalDisconnect && !this.isFatalError) {
+                            settleResolve();
+                            return;
+                        }
+                        const reason =
+                            fatalErrorMessage ||
+                            ev.reason ||
+                            (hadSocketError
+                                ? "WebSocket connection failed before session started."
+                                : "Connection closed before session started.");
+                        settleReject(new Error(reason));
                         return;
                     }
 
@@ -675,7 +703,7 @@ Do this NOW.`;
         }
 
         if (this.reconnectAttempts >= this.maxReconnectAttempts) {
-            console.error("[GeminiService] Max reconnection attempts reached. Giving up.");
+            console.warn("[GeminiService] Max reconnection attempts reached. Giving up.");
             const message = "Lost connection to Gemini Live session. Tap to reconnect.";
             this.isIntentionalDisconnect = true;
             this.hasEstablishedInitialSession = false;
@@ -697,10 +725,14 @@ Do this NOW.`;
             if (this.isIntentionalDisconnect || this.isFatalError) return;
 
             this.connectToServer(true).catch(e => {
-                console.error("[GeminiService] Reconnection failed", e);
-                if (!this.isIntentionalDisconnect && !this.isFatalError) {
-                    this.attemptReconnect();
+                if (this.isIntentionalDisconnect || this.isFatalError) {
+                    return;
                 }
+                console.warn(
+                    `[GeminiService] Reconnection attempt ${this.reconnectAttempts} failed:`,
+                    e instanceof Error ? e.message : e
+                );
+                this.attemptReconnect();
             });
         }, delay);
     }
@@ -810,15 +842,13 @@ Do this NOW.`;
                                     if (this.pendingFaceUpdate?.timerId === timerId) {
                                         this.flushPendingFaceUpdate();
                                     }
-                                }, 450);
+                                }, 150);
                                 this.pendingFaceUpdate = { emotion: targetEmotion, config: dynamicConfig, timerId };
                             } else {
                                 this.clearPendingFaceUpdate();
                                 this.commitFaceUpdate(targetEmotion, dynamicConfig);
                             }
                         }
-
-                        this.lastAIResponse += ` [Changed face to: ${targetEmotion}]`;
 
                         this.sendToolResponse([{
                             response: { result: { status: "ok" } },
@@ -827,10 +857,14 @@ Do this NOW.`;
                         }]);
                     } else if (fc.name === 'enter_nap_mode') {
                         this.config.onFaceUpdate(EmoEmotion.NAP, { label: "NAPPING", animation: 'breathe' });
-                        this.lastAIResponse += ` [Entered Nap Mode]`;
 
                         this.sendToolResponse([{
-                            response: { result: { status: "entered_nap_mode" } },
+                            response: {
+                                result: {
+                                    status: "entered_nap_mode",
+                                    instruction: "You are now asleep. Do not speak or respond until the user speaks to you."
+                                }
+                            },
                             id: fc.id,
                             name: fc.name
                         }]);
@@ -1086,7 +1120,8 @@ Do this NOW.`;
         }
 
         if (data.type === "inputTranscript" && typeof data.text === "string") {
-            this.currentInputTranscript += data.text;
+            const cleanChunk = data.text.replace(/<\s*(?:no speech|noise|silence)\s*>|\{\s*(?:pause|silence)\s*\}/gi, '');
+            this.currentInputTranscript += cleanChunk;
             const combined = this.currentInputTranscript.trim();
             if (combined) {
                 this.lastUserInput = combined;
@@ -1096,7 +1131,8 @@ Do this NOW.`;
         }
 
         if (data.type === "outputTranscript" && typeof data.text === "string") {
-            this.currentTurnTranscript += data.text;
+            const cleanChunk = data.text.replace(/<\s*(?:no speech|noise|silence)\s*>|\{\s*(?:pause|silence)\s*\}/gi, '');
+            this.currentTurnTranscript += cleanChunk;
             const combined = this.currentTurnTranscript.trim();
             if (combined) {
                 this.hasSpeechOrTextInTurn = true;

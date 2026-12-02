@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { EmoState } from '../types';
 import { createCatFace, THINK_DELAY_MS } from '../utils/catFaceEngine';
-import { mapEmoStateToEngineEmotion } from '../utils/emotionMapper';
+import { mapDynamicFaceOverrides, mapEmoStateToEngineEmotion } from '../utils/emotionMapper';
 
 interface CatTechFaceProps {
   state: EmoState;
@@ -16,19 +16,21 @@ const USER_VOICE_THRESHOLD = 0.1;
 export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const faceRef = useRef<CatFaceInstance | null>(null);
-  const lastEmotionRef = useRef<{ name: string; level: number } | null>(null);
+  const lastEmotionRef = useRef<{ name: string; level: number; dynKey: string } | null>(null);
   const prevObstacleRef = useRef<boolean>(false);
   const prevEdgeRef = useRef<boolean>(false);
   const [isStandby, setIsStandby] = useState(false);
 
   const mappedEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
+  const dynamicOverrides = mapDynamicFaceOverrides(state.emotion, state.dynamicConfig);
+  const dynamicKey = dynamicOverrides?.key ?? '';
   const isSpeaking = Boolean(state.isSpeaking);
   const isMusicActive = Boolean(state.musicState?.isActive);
   const isQuestioning = Boolean(state.isQuestioning);
   const isListening = Boolean(state.isListening);
   const isThinking = Boolean(state.isThinking);
   const isMoving = Boolean(state.isMoving);
-  const isIdlePaused = isThinking || isMusicActive || isMoving;
+  const isIdlePaused = !state.isConnected || isThinking || isMusicActive || isMoving || state.emotion === 'nap';
   const volumeLevel = state.volumeLevel ?? 0;
   const obstacleDetected = Boolean(state.obstacleDetected);
   const edgeDetected = Boolean(state.edgeDetected);
@@ -43,14 +45,15 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
 
     const unsubPower = face.onPowerChange(setIsStandby);
     const initialEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
-    lastEmotionRef.current = initialEmotion;
-    face.setEmotion(initialEmotion.name, initialEmotion.level);
+    const initialDynamic = mapDynamicFaceOverrides(state.emotion, state.dynamicConfig);
+    lastEmotionRef.current = { ...initialEmotion, dynKey: initialDynamic?.key ?? '' };
+    face.setEmotion(initialEmotion.name, initialEmotion.level, initialDynamic);
     face.setSpeaking(Boolean(state.isSpeaking));
     face.setMusicSway(Boolean(state.musicState?.isActive));
     face.setCuriousEyes(Boolean(state.isQuestioning));
     face.setListening(Boolean(state.isListening));
     face.setThinking(false);
-    face.setIdlePause(Boolean(state.isThinking || state.musicState?.isActive || state.isMoving));
+    face.setIdlePause(Boolean(!state.isConnected || state.isThinking || state.musicState?.isActive || state.isMoving || state.emotion === 'nap'));
     if (state.isSpeaking || (state.volumeLevel ?? 0) > USER_VOICE_THRESHOLD) {
       face.markActivity();
     }
@@ -71,11 +74,16 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
     if (!face) return;
 
     const prev = lastEmotionRef.current;
-    if (!prev || prev.name !== mappedEmotion.name || prev.level !== mappedEmotion.level) {
-      lastEmotionRef.current = mappedEmotion;
-      face.setEmotion(mappedEmotion.name, mappedEmotion.level);
+    if (
+      !prev ||
+      prev.name !== mappedEmotion.name ||
+      prev.level !== mappedEmotion.level ||
+      prev.dynKey !== dynamicKey
+    ) {
+      lastEmotionRef.current = { ...mappedEmotion, dynKey: dynamicKey };
+      face.setEmotion(mappedEmotion.name, mappedEmotion.level, dynamicOverrides);
     }
-  }, [mappedEmotion.name, mappedEmotion.level]);
+  }, [mappedEmotion.name, mappedEmotion.level, dynamicKey, dynamicOverrides]);
 
   useEffect(() => {
     const face = faceRef.current;
@@ -123,7 +131,10 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
 
   useEffect(() => {
     faceRef.current?.setIdlePause(isIdlePaused);
-  }, [isIdlePaused]);
+    if (!state.isConnected && isStandby) {
+      faceRef.current?.wake();
+    }
+  }, [isIdlePaused, state.isConnected, isStandby]);
 
   useEffect(() => {
     const face = faceRef.current;
@@ -203,7 +214,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
 
       {isStandby && (
         <div
-          className="absolute inset-0 z-20 pointer-events-auto cursor-pointer flex items-end justify-center pb-8"
+          className="absolute inset-0 z-20 pointer-events-auto cursor-pointer flex items-end justify-center pb-16"
           onClick={(e) => {
             if (state.isConnected) e.stopPropagation();
             faceRef.current?.wake();

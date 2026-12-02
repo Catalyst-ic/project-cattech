@@ -1,7 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EmoEmotion } from "../types";
-import { mapDynamicLabelToEngineEmotion, mapEmoStateToEngineEmotion } from "./emotionMapper";
+import {
+  mapDynamicFaceOverrides,
+  mapDynamicLabelToEngineEmotion,
+  mapEmoStateToEngineEmotion,
+  resolveEyeColorHex,
+} from "./emotionMapper";
 
 test("maps direct engine emotions to themselves at normal level (1)", () => {
   const direct: EmoEmotion[] = [
@@ -89,4 +94,31 @@ test("maps dynamic labels to closest engine emotion and falls back to neutral", 
     name: "neutral",
     level: 1,
   });
+});
+
+test("resolves dynamic eye colors and full DynamicFaceConfig overrides", () => {
+  assert.equal(resolveEyeColorHex("bg-purple-500"), "#a855f7");
+  assert.equal(resolveEyeColorHex("bg-gradient-to-r from-amber-400 to-orange-500"), "#fbbf24");
+  assert.equal(resolveEyeColorHex("#39f"), "#3399ff");
+
+  assert.equal(mapDynamicFaceOverrides(EmoEmotion.HAPPY, { label: "HAPPY" }), null);
+  assert.equal(mapDynamicFaceOverrides(EmoEmotion.DYNAMIC, { label: "UNKNOWN" }), null);
+
+  const dyn = mapDynamicFaceOverrides(EmoEmotion.DYNAMIC, {
+    label: "STARSTRUCK",
+    eyeColor: "bg-pink-400",
+    eyeShape: "wink_left",
+    pupilType: "star",
+    mouthType: "smirk",
+    showHands: "up",
+    animation: "bounce",
+  });
+  assert.ok(dyn);
+  assert.equal(dyn.c, "#f472b6");
+  assert.equal(dyn.m, "smirk");
+  assert.equal(dyn.f, "bounce");
+  assert.equal(dyn.x, "hands_up");
+  assert.equal(dyn.pupil, "star");
+  assert.equal(dyn.p?.tcL, 0.82);
+  assert.equal(dyn.p?.bcL, 0);
 });

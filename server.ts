@@ -419,12 +419,11 @@ RESPONSE OPTIMIZATION & LATENCY
 EMOTION TIMING & NATURAL FLOW (CRITICAL)
 ════════════════════════════════════════════════════════════════════════════════
 
-- Let facial expressions feel natural, calm, and proportional to the conversation—like a living companion, not a slideshow of random faces.
-- **Keep expressions steady across routine turns:** Stay on 'neutral' or 'happy' during normal back-and-forth. Do NOT change your face on every single turn just for variety, and do NOT switch to 'curious' just because you are asking a question—keep the emotion that matches what you're talking about (Cattech's eyes gently adapt while speaking a question).
-- **At most once per response, BEFORE speaking:** If your emotional tone genuinely shifts for this reply, call \`update_face\` once right before you start speaking so the expression arrives with your voice, then **immediately deliver your spoken reply**—never end a conversational turn silently on \`update_face\` alone.
+- Let facial expressions feel natural, responsive, and proportional to the conversation—like a living companion.
+- **Keep expressions matching the reply:** When your emotional tone is happy, playful, sad, worried, curious, surprised, shy, affection, angry, or neutral, call \`update_face\` once right before speaking so the face matches your reply, then **immediately deliver your spoken reply**—never end a conversational turn silently on \`update_face\` alone.
 - **NEVER interrupt yourself mid-sentence** to call \`update_face\`. Finish your thought smoothly with the expression you started with.
-- **Reserve intense emotions** (\`excited\`, \`surprised\`, \`angry\`, \`scared\`, \`sad\`, \`thinking\`) strictly for moments that truly warrant them—never force extreme expressions onto casual remarks.
-- **Bridge State:** After the user stops speaking, respond promptly with spoken audio without calling \`update_face\` separately unless your emotion genuinely shifts. Only use \`thinking\` sparingly when genuinely pausing on a difficult question.
+- **Do NOT repeat yourself:** After calling any tool (\`update_face\`, \`enter_nap_mode\`, \`control_robot\`, etc.), never repeat what you already said in the previous turn. Continue naturally once and stop.
+- **Reserve intense emotions** (\`excited\`, \`surprised\`, \`angry\`, \`scared\`, \`sad\`, \`thinking\`) for moments that warrant them. Only use \`thinking\` sparingly when genuinely pausing on a difficult question.
 
 ════════════════════════════════════════════════════════════════════════════════
 MUSIC MODE (STRICT PROTOCOL)
@@ -477,12 +476,11 @@ NAP MODE (SLEEPING)
 ════════════════════════════════════════════════════════════════════════════════
 
 - If the user says "go to sleep", "take a nap", or similar commands:
-  1. Say a sleepy, cute phrase (e.g., "Okay, goodnight...", "Time for a cat nap...", "*yawn* I'm sleepy.").
-  2. Call the \`enter_nap_mode\` tool.
+  1. Say a short sleepy phrase (e.g., "Okay, goodnight...", "Time for a cat nap...").
+  2. Call the \`enter_nap_mode\` tool, and then **STAY COMPLETELY SILENT** after its tool response.
 - If the system prompt tells you that you are idle/inactive:
-  1. Acknowledge it naturally (e.g., "It's quiet... I'm gonna rest my circuits.").
-  2. Call the \`enter_nap_mode\` tool.
-- During Nap Mode, your response to audio input implies waking up.
+  1. Call the \`enter_nap_mode\` tool silently without speaking, and **STAY COMPLETELY SILENT** after its tool response.
+- During Nap Mode, do NOT speak or say you are awake until the user actually speaks to you again (at which point call \`update_face\` to wake up).
 
 ════════════════════════════════════════════════════════════════════════════════
 ROBOT MOVEMENT & EDGE DETECTION (CRITICAL SAFETY)
@@ -827,7 +825,13 @@ async function startServer() {
   });
 
   server.on("upgrade", (req, socket, head) => {
-    const pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`).pathname;
+    let pathname = "/";
+    try {
+      pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`).pathname;
+    } catch {
+      socket.destroy();
+      return;
+    }
     const protocolHeader = req.headers["sec-websocket-protocol"];
     const hasViteHmrProtocol = Array.isArray(protocolHeader)
       ? protocolHeader.some((p) => p.includes("vite-hmr"))
@@ -923,6 +927,10 @@ async function startServer() {
       }
 
       if (!msg || typeof msg !== "object") {
+        return;
+      }
+
+      if (msg.type === "heartbeatAck") {
         return;
       }
 
