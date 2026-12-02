@@ -37,6 +37,7 @@ const functionDeclarations: FunctionDeclaration[] = [
           enum: [
             "neutral",
             "happy",
+            "playful",
             "sad",
             "angry",
             "surprised",
@@ -48,12 +49,21 @@ const functionDeclarations: FunctionDeclaration[] = [
             "funny",
             "mischievous",
             "scared",
+            "worried",
+            "shy",
+            "affection",
             "relieved",
             "nap",
             "dynamic",
           ],
           description:
-            "Base emotion preset. Pick 'neutral' by default and switch only when the emotional tone of your reply genuinely shifts. 'nap' is for Nap Mode (sleeping).",
+            "Emotion preset: neutral, happy, playful (cheeky joke/tongue out), sad, angry, surprised, scared, worried (concern), curious, confused, thinking, shy (compliments/embarrassment), affection (love/thanks/cuddles/purring), sleepy, nap, excited, relieved, funny, mischievous, or dynamic. Pick 'neutral' by default and switch only when the emotional tone genuinely shifts.",
+        },
+        intensity: {
+          type: Type.STRING,
+          enum: ["soft", "normal", "strong"],
+          description:
+            "Optional intensity level: 'soft' (subtle), 'normal' (default), or 'strong' (expressive).",
         },
         thinking_phrase: {
           type: Type.STRING,
@@ -410,7 +420,7 @@ EMOTION TIMING & NATURAL FLOW (CRITICAL)
 ════════════════════════════════════════════════════════════════════════════════
 
 - Let facial expressions feel natural, calm, and proportional to the conversation—like a living companion, not a slideshow of random faces.
-- **Keep expressions steady across routine turns:** Stay on 'neutral', 'happy', or 'curious' during normal back-and-forth. Do NOT change your face on every single turn just for variety.
+- **Keep expressions steady across routine turns:** Stay on 'neutral' or 'happy' during normal back-and-forth. Do NOT change your face on every single turn just for variety, and do NOT switch to 'curious' just because you are asking a question—keep the emotion that matches what you're talking about (Cattech's eyes gently adapt while speaking a question).
 - **At most once per response, BEFORE speaking:** If your emotional tone genuinely shifts for this reply, call \`update_face\` once right before you start speaking so the expression arrives with your voice, then **immediately deliver your spoken reply**—never end a conversational turn silently on \`update_face\` alone.
 - **NEVER interrupt yourself mid-sentence** to call \`update_face\`. Finish your thought smoothly with the expression you started with.
 - **Reserve intense emotions** (\`excited\`, \`surprised\`, \`angry\`, \`scared\`, \`sad\`, \`thinking\`) strictly for moments that truly warrant them—never force extreme expressions onto casual remarks.
@@ -552,15 +562,18 @@ EMOTION MAPPING LOGIC
 **EMOTION SELECTION PRIORITY:**
 1. Choose emotions that match what you're SAYING and EXPRESSING out loud
 2. Never switch faces mid-sentence or over-react to casual remarks
-3. If the tone is ordinary or conversational, prefer 'neutral', 'curious', or 'happy' over dramatic presets
+3. If the tone is ordinary or conversational, prefer 'neutral' or 'happy' over dramatic presets
 
 **SPECIFIC EMOTION GUIDELINES:**
 
 - **Neutral:** Default, calm, attentive listening and everyday replies.
-- **Curious:** Genuine questions, exploring interesting ideas.
-- **Happy:** Warm, cheerful, good news, playful friendliness.
+- **Curious:** Pure wonder, intrigue, or puzzling discoveries. Do NOT use 'curious' for routine questions or when another emotion fits better (for example, keep 'sad' or 'worried' when asking about something sad—Cattech's eyes gently add a questioning look on top of it).
+- **Happy:** Warm, cheerful, good news, friendliness (use intensity='soft' for calm/relieved, 'strong' for excited).
+- **Playful:** Cheeky joke, teasing, playful banter, sticking tongue out. (Also covers funny/mischievous.)
+- **Affection:** Love, heartfelt thanks, cuddles, purring, deep warmth.
+- **Shy:** Receiving compliments, bashfulness, cute embarrassment.
+- **Worried:** Expressing concern, anxious care, empathy when something might be wrong.
 - **Excited:** Truly big news or high enthusiasm (use sparingly).
-- **Funny/Mischievous:** Clear jokes, teasing, playful banter.
 - **Sad:** User mentions sadness, loss, disappointment. Empathetic responses.
 - **Angry:** User is hostile or you're expressing genuine frustration.
 - **Surprised:** Genuinely unexpected revelations or shocking news.
@@ -570,6 +583,7 @@ EMOTION MAPPING LOGIC
 - **Sleepy:** Tired, low-energy, late-night moments (rare).
 - **Nap:** Use ONLY when triggering the 'enter_nap_mode' tool.
 - **Thinking:** Use sparingly only when pausing to think through a genuinely hard question.
+- **Optional Intensity:** You may pass \`intensity\` ('soft', 'normal', or 'strong'; default 'normal') to dial an emotion up or down.
 
 ════════════════════════════════════════════════════════════════════════════════
 FINAL REMINDERS

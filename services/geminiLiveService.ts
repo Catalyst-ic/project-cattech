@@ -784,9 +784,16 @@ Do this NOW.`;
                             }
                         }
 
+                        const rawIntensity = typeof args.intensity === 'string' ? args.intensity.toLowerCase() : undefined;
+                        const intensity: DynamicFaceConfig['intensity'] =
+                            rawIntensity === 'soft' || rawIntensity === 'normal' || rawIntensity === 'strong'
+                                ? rawIntensity
+                                : undefined;
+
                         const isStandard = targetEmotion !== EmoEmotion.DYNAMIC;
                         const dynamicConfig: DynamicFaceConfig = {
                             label: args.label || (isStandard ? targetEmotion.toUpperCase() : "DYNAMIC"),
+                            intensity,
                             eyeColor: isStandard ? undefined : args.eyeColor,
                             eyeShape: isStandard ? undefined : args.eyeShape,
                             pupilType: isStandard ? undefined : args.pupilType,

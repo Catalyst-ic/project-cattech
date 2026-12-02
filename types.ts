@@ -14,12 +14,17 @@ export enum EmoEmotion {
   MISCHIEVOUS = 'mischievous',
   SCARED = 'scared',
   RELIEVED = 'relieved',
+  PLAYFUL = 'playful',
+  WORRIED = 'worried',
+  SHY = 'shy',
+  AFFECTION = 'affection',
   DYNAMIC = 'dynamic',
   NAP = 'nap',
 }
 
 export interface DynamicFaceConfig {
   label?: string; // e.g. "scared", "relieved"
+  intensity?: 'soft' | 'normal' | 'strong';
   eyeColor?: string; // tailwind class
   eyeShape?: 'normal' | 'squint' | 'wide' | 'sad' | 'angry' | 'flat_top' | 'flat_bottom' | 'wink_left' | 'wink_right' | 'circle' | 'line';
   pupilType?: 'normal' | 'slit' | 'star' | 'heart' | 'tear' | 'none' | 'square' | 'hypno' | 'cat';
@@ -68,6 +73,7 @@ export interface EmoState {
   isListening: boolean;
   isSpeaking: boolean;
   isThinking: boolean;
+  isQuestioning?: boolean;
   isConnected: boolean;
   volumeLevel: number; // 0-1 for mic visualization
   isMoving?: boolean;

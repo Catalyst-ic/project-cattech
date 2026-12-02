@@ -113,6 +113,7 @@ const App: React.FC = () => {
     isListening: false,
     isSpeaking: false,
     isThinking: false,
+    isQuestioning: false,
     isConnected: false,
     volumeLevel: 0,
     dynamicConfig: { label: 'SLEEPY' },
@@ -198,6 +199,7 @@ const App: React.FC = () => {
   const voiceConfigRef = useRef<VoiceConfig>(voiceConfig);
   const isAISpeakingRef = useRef<boolean>(false);
   const prevSpeakingLoggedRef = useRef<boolean>(false);
+  const outputStateChangeHandlerRef = useRef<(() => void) | null>(null);
   const echoCooldownUntilRef = useRef<number>(0);
   const isSessionStartingOrActiveRef = useRef<boolean>(false);
   const lastFaceUpdateAtRef = useRef<number>(0);
@@ -355,7 +357,6 @@ const App: React.FC = () => {
         const ctxElapsed = Math.max(0, ctx.currentTime - startTime);
         const wallElapsed =
           turnAudioWallStartMsRef.current !== null &&
-          ctxElapsed <= 0.01 &&
           nowMs - turnAudioWallStartMsRef.current > 180
             ? (nowMs - turnAudioWallStartMsRef.current) / 1000
             : 0;
@@ -614,6 +615,9 @@ const App: React.FC = () => {
     analyser.connect(outCtx.destination);
     outputAnalyserRef.current = analyser;
     outputAudioContextRef.current = outCtx;
+    outCtx.addEventListener('statechange', () => {
+      outputStateChangeHandlerRef.current?.();
+    });
     return outCtx;
   }, []);
 
@@ -650,6 +654,90 @@ const App: React.FC = () => {
     return false;
   }, [ensureOutputAudioContext]);
 
+  const clearActivePlaybackState = useCallback(
+    (
+      reason: 'onended' | 'watchdog' | 'interrupt' | 'stop',
+      options?: { stopSources?: boolean; keepCooldownMs?: number; resumeListening?: boolean }
+    ) => {
+      if (speakingWatchdogTimerRef.current) {
+        clearTimeout(speakingWatchdogTimerRef.current);
+        speakingWatchdogTimerRef.current = null;
+      }
+      if (options?.stopSources) {
+        audioSourcesRef.current.forEach(source => {
+          source.onended = null;
+          try { source.stop(); } catch {}
+          try { source.disconnect(); } catch {}
+        });
+      }
+      audioSourcesRef.current = [];
+      nextStartTimeRef.current = 0;
+      isAISpeakingRef.current = false;
+      turnAudioStartCtxTimeRef.current = null;
+      turnAudioScheduledEndCtxTimeRef.current = 0;
+      turnAudioWallStartMsRef.current = null;
+      turnHasAudioRef.current = false;
+      turnAudioCompletedRef.current = true;
+      logSpeakingChange(false, reason);
+      const cooldownMs = options?.keepCooldownMs ?? ECHO_TAIL_GUARD_MS;
+      echoCooldownUntilRef.current = cooldownMs > 0 ? Date.now() + cooldownMs : 0;
+      isUserSpeakingRef.current = false;
+      lastVoiceActivityTimeRef.current = 0;
+      setEmoState(prev => {
+        if (reason !== 'stop' && reason !== 'interrupt') {
+          scheduleEmotionSettle(prev.emotion);
+        }
+        return {
+          ...prev,
+          isSpeaking: false,
+          isThinking: false,
+          isQuestioning: false,
+          isListening: options?.resumeListening ?? reason !== 'stop'
+        };
+      });
+    },
+    [logSpeakingChange, scheduleEmotionSettle]
+  );
+
+  const armSpeakingWatchdog = useCallback(
+    (ctx: AudioContext, prevCtxTime: number, delayMs: number) => {
+      if (speakingWatchdogTimerRef.current) {
+        clearTimeout(speakingWatchdogTimerRef.current);
+        speakingWatchdogTimerRef.current = null;
+      }
+      const clampedDelayMs = Math.max(250, Math.min(20000, delayMs));
+      speakingWatchdogTimerRef.current = setTimeout(() => {
+        speakingWatchdogTimerRef.current = null;
+        if (audioSourcesRef.current.length === 0) {
+          if (isAISpeakingRef.current) {
+            clearActivePlaybackState('watchdog', { keepCooldownMs: 250 });
+          }
+          return;
+        }
+
+        const nowCtxTime = ctx.currentTime;
+        const clockStalled = ctx.state !== 'running' || nowCtxTime <= prevCtxTime + 0.02;
+        const playbackFinished = nowCtxTime >= nextStartTimeRef.current - 0.05;
+
+        if (clockStalled || playbackFinished) {
+          if (ctx.state !== 'running' && ctx.state !== 'closed') {
+            setIsAudioBlocked(true);
+            void ctx.resume().catch(() => {});
+          }
+          clearActivePlaybackState('watchdog', {
+            stopSources: true,
+            keepCooldownMs: clockStalled ? 0 : 250
+          });
+          return;
+        }
+
+        const remainingMs = (nextStartTimeRef.current - nowCtxTime) * 1000 + 400;
+        armSpeakingWatchdog(ctx, nowCtxTime, remainingMs);
+      }, clampedDelayMs);
+    },
+    [clearActivePlaybackState]
+  );
+
   const scheduleBufferOnOutputCtx = useCallback((ctx: AudioContext, buffer: AudioBuffer) => {
     if (!buffer || buffer.length === 0 || ctx.state !== 'running') return;
 
@@ -673,7 +761,9 @@ const App: React.FC = () => {
     const MAX_GAP_TOLERANCE = 0.1; // 100ms tolerance to consider chunks consecutive
 
     if (isStartOfResponse) {
-      if (nextStartTimeRef.current > now - MAX_GAP_TOLERANCE) {
+      if (nextStartTimeRef.current > now + 0.5) {
+        nextStartTimeRef.current = now + BRIDGE_DURATION;
+      } else if (nextStartTimeRef.current > now - MAX_GAP_TOLERANCE) {
         if (nextStartTimeRef.current < now) nextStartTimeRef.current = now;
       } else {
         nextStartTimeRef.current = now + BRIDGE_DURATION;
@@ -756,6 +846,7 @@ const App: React.FC = () => {
       source.start(nextStartTimeRef.current);
     } catch (err) {
       console.error('[App] Failed to start audio source:', err);
+      try { source.disconnect(); } catch {}
       if (audioSourcesRef.current.length === 0) {
         isAISpeakingRef.current = false;
         logSpeakingChange(false, 'stop');
@@ -785,55 +876,16 @@ const App: React.FC = () => {
     );
 
     audioSourcesRef.current.push(source);
-
-    if (speakingWatchdogTimerRef.current) {
-      clearTimeout(speakingWatchdogTimerRef.current);
-    }
-    speakingWatchdogTimerRef.current = setTimeout(() => {
-      speakingWatchdogTimerRef.current = null;
-      if (audioSourcesRef.current.length > 0 && ctx.currentTime >= nextStartTimeRef.current - 0.05) {
-        audioSourcesRef.current = [];
-        isAISpeakingRef.current = false;
-        turnAudioStartCtxTimeRef.current = null;
-        turnAudioScheduledEndCtxTimeRef.current = 0;
-        turnAudioWallStartMsRef.current = null;
-        turnHasAudioRef.current = false;
-        turnAudioCompletedRef.current = true;
-        logSpeakingChange(false, 'watchdog');
-        setEmoState(prev => {
-          scheduleEmotionSettle(prev.emotion);
-          return { ...prev, isSpeaking: false, isThinking: false, isListening: true };
-        });
-      }
-    }, remainingPlaybackMs + 700);
+    armSpeakingWatchdog(ctx, ctx.currentTime, remainingPlaybackMs + 700);
 
     source.onended = () => {
+      try { source.disconnect(); } catch {}
       audioSourcesRef.current = audioSourcesRef.current.filter(s => s !== source);
       if (audioSourcesRef.current.length === 0) {
-        if (speakingWatchdogTimerRef.current) {
-          clearTimeout(speakingWatchdogTimerRef.current);
-          speakingWatchdogTimerRef.current = null;
-        }
-        isAISpeakingRef.current = false;
-        turnAudioStartCtxTimeRef.current = null;
-        turnAudioScheduledEndCtxTimeRef.current = 0;
-        turnAudioWallStartMsRef.current = null;
-        turnHasAudioRef.current = false;
-        turnAudioCompletedRef.current = true;
-        logSpeakingChange(false, 'onended');
-        echoCooldownUntilRef.current = Math.max(
-          echoCooldownUntilRef.current,
-          Date.now() + ECHO_TAIL_GUARD_MS
-        );
-        setEmoState(prev => {
-          scheduleEmotionSettle(prev.emotion);
-          return { ...prev, isSpeaking: false, isThinking: false, isListening: true };
-        });
-        isUserSpeakingRef.current = false;
-        lastVoiceActivityTimeRef.current = 0;
+        clearActivePlaybackState('onended', { keepCooldownMs: ECHO_TAIL_GUARD_MS });
       }
     };
-  }, [clearEmotionSettleTimer, logSpeakingChange, scheduleEmotionSettle]);
+  }, [armSpeakingWatchdog, clearActivePlaybackState, clearEmotionSettleTimer, logSpeakingChange]);
 
   const flushPendingOutputBuffers = useCallback(() => {
     const ctx = outputAudioContextRef.current;
@@ -904,6 +956,27 @@ const App: React.FC = () => {
     };
   }, [isAudioBlocked, unlockOutputAudio, flushPendingOutputBuffers]);
 
+  useEffect(() => {
+    outputStateChangeHandlerRef.current = () => {
+      const ctx = outputAudioContextRef.current;
+      if (!ctx || ctx.state === 'closed') return;
+      if (ctx.state === 'running') {
+        flushPendingOutputBuffers();
+        return;
+      }
+      if (isAISpeakingRef.current || audioSourcesRef.current.length > 0) {
+        void ctx.resume().catch(() => {});
+        setTimeout(() => {
+          const cur = outputAudioContextRef.current;
+          if (cur && cur.state !== 'running' && cur.state !== 'closed' && (isAISpeakingRef.current || audioSourcesRef.current.length > 0)) {
+            setIsAudioBlocked(true);
+            clearActivePlaybackState('watchdog', { stopSources: true, keepCooldownMs: 0 });
+          }
+        }, 300);
+      }
+    };
+  }, [clearActivePlaybackState, flushPendingOutputBuffers]);
+
   // Synthetic Voice Tester for Settings
   const handleVoiceTest = useCallback((type: 'greeting' | 'chirp') => {
     const ctx = ensureOutputAudioContext();
@@ -931,26 +1004,13 @@ const App: React.FC = () => {
 
   const stopAudioPlayback = useCallback((reason: 'stop' | 'interrupt' = 'stop') => {
     clearEmotionSettleTimer();
-    if (speakingWatchdogTimerRef.current) {
-      clearTimeout(speakingWatchdogTimerRef.current);
-      speakingWatchdogTimerRef.current = null;
-    }
     pendingOutputBuffersRef.current = [];
-    audioSourcesRef.current.forEach(source => {
-      try { source.stop(); } catch (e) { }
+    clearActivePlaybackState(reason, {
+      stopSources: true,
+      keepCooldownMs: 250,
+      resumeListening: reason === 'interrupt'
     });
-    audioSourcesRef.current = [];
-    nextStartTimeRef.current = 0;
-    isAISpeakingRef.current = false;
-    turnAudioStartCtxTimeRef.current = null;
-    turnAudioScheduledEndCtxTimeRef.current = 0;
-    turnAudioWallStartMsRef.current = null;
-    turnHasAudioRef.current = false;
-    turnAudioCompletedRef.current = true;
-    logSpeakingChange(false, reason);
-    echoCooldownUntilRef.current = Date.now() + 250;
-    setEmoState(prev => ({ ...prev, isSpeaking: false, isThinking: false }));
-  }, [clearEmotionSettleTimer, logSpeakingChange]);
+  }, [clearActivePlaybackState, clearEmotionSettleTimer]);
 
   const handleToggleCamera = useCallback(async (active: boolean) => {
     if (active && !enableCameraRef.current) {
@@ -961,6 +1021,10 @@ const App: React.FC = () => {
     if (active) {
       if (videoStreamRef.current) return;
       try {
+        if (!navigator.mediaDevices?.getUserMedia) {
+          console.warn("[App] Camera access is unavailable in this browser context");
+          return;
+        }
         const vidStream = await navigator.mediaDevices.getUserMedia({
           video: { width: { ideal: 320 }, height: { ideal: 240 }, frameRate: { ideal: 5 } }
         });
@@ -988,7 +1052,9 @@ const App: React.FC = () => {
             }
           }, 1000);
         }
-      } catch (e) { console.error("[App] Camera start failed", e); }
+      } catch (e: any) {
+        console.warn("[App] Camera start failed", e?.name || e?.message || e);
+      }
     } else {
       if (videoIntervalRef.current) {
         clearInterval(videoIntervalRef.current);
@@ -1242,6 +1308,25 @@ const App: React.FC = () => {
     try {
       setIsConnecting(true);
       setError(null);
+      nextStartTimeRef.current = 0;
+      echoCooldownUntilRef.current = 0;
+      isAISpeakingRef.current = false;
+      audioSourcesRef.current = [];
+      pendingOutputBuffersRef.current = [];
+
+      // Start microphone request synchronously inside user click before any await preserves user gesture activation
+      const micAvailable = Boolean(navigator.mediaDevices?.getUserMedia);
+      const initialMicPromise: Promise<MediaStream> | null = micAvailable
+        ? navigator.mediaDevices.getUserMedia({
+            audio: {
+              echoCancellation: true,
+              noiseSuppression: true,
+              autoGainControl: true,
+              channelCount: 1,
+              sampleRate: 48000
+            }
+          })
+        : null;
 
       // Initialize & unlock dedicated 24kHz playback AudioContext synchronously inside user click
       const outCtx = ensureOutputAudioContext();
@@ -1250,24 +1335,26 @@ const App: React.FC = () => {
       const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
       const ctx = new AudioContextClass();
       audioContextRef.current = ctx;
+      const ctxResumePromise = ctx.state === 'suspended' ? ctx.resume() : Promise.resolve();
 
-      if (ctx.state === 'suspended') {
-        await ctx.resume();
-      }
-      await outUnlockPromise;
-
-      let stream: MediaStream;
+      let stream: MediaStream | null = null;
       try {
+        if (!initialMicPromise) {
+          console.warn("[App] Microphone API unavailable in this browser context.");
+          isSessionStartingOrActiveRef.current = false;
+          if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+            void audioContextRef.current.close().catch(() => {});
+          }
+          audioContextRef.current = null;
+          if (outputAudioContextRef.current && outputAudioContextRef.current.state !== 'closed') {
+            void outputAudioContextRef.current.close().catch(() => {});
+          }
+          outputAudioContextRef.current = null;
+          setError("Microphone access is required in a secure browser context.");
+          return;
+        }
         try {
-          stream = await navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-              channelCount: 1,
-              sampleRate: 48000
-            }
-          });
+          stream = await initialMicPromise;
         } catch (constraintErr: any) {
           if (constraintErr?.name === 'NotAllowedError' || constraintErr?.name === 'PermissionDeniedError') {
             throw constraintErr;
@@ -1288,15 +1375,34 @@ const App: React.FC = () => {
           }
         }
         streamRef.current = stream;
+        await Promise.all([ctxResumePromise, outUnlockPromise]);
       } catch (err: any) {
-        console.warn("Media access failed.", err);
+        console.warn("Media access failed.", err?.name || err?.message || err);
+        isSessionStartingOrActiveRef.current = false;
+        if (audioContextRef.current && audioContextRef.current.state !== 'closed') {
+          void audioContextRef.current.close().catch(() => {});
+        }
+        audioContextRef.current = null;
+        if (outputAudioContextRef.current && outputAudioContextRef.current.state !== 'closed') {
+          void outputAudioContextRef.current.close().catch(() => {});
+        }
+        outputAudioContextRef.current = null;
         if (err?.name === 'NotAllowedError' || err?.name === 'PermissionDeniedError') {
-          throw new Error("Microphone permission denied. Please allow microphone access.");
+          const msgLower = String(err?.message || '').toLowerCase();
+          const inIframe = window.self !== window.top;
+          if (msgLower.includes('system')) {
+            setError("Microphone is blocked in your device/OS Privacy Settings for this browser.");
+          } else if (inIframe) {
+            setError("Microphone blocked in preview frame. Open the app in a new tab or check browser OS permissions.");
+          } else {
+            setError("Microphone permission denied. Please allow microphone access.");
+          }
+        } else if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
+          setError("No microphone found on this device.");
+        } else {
+          setError("Microphone access is required.");
         }
-        if (err?.name === 'NotFoundError' || err?.name === 'DevicesNotFoundError') {
-          throw new Error("No microphone found on this device.");
-        }
-        throw new Error("Microphone access is required.");
+        return;
       }
 
       // Re-verify output audio context wasn't suspended by mic permission / route change
@@ -1345,6 +1451,10 @@ const App: React.FC = () => {
           for (let i = 0; i < inputData.length; i += 10) sum += inputData[i] * inputData[i];
           const rms = Math.sqrt(sum / (inputData.length / 10));
 
+          if (isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
+            clearActivePlaybackState('watchdog', { keepCooldownMs: 0 });
+          }
+
           // Half-duplex + echo-tail guard: prevent AI playback & speaker tail from feeding back into mic ASR.
           if (
             isAISpeakingRef.current ||
@@ -1378,6 +1488,7 @@ const App: React.FC = () => {
               lastInteractionTimeRef.current = now;
 
               if (!wasUserSpeaking) {
+                setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
                 const currentEmotion = latestFaceRef.current.emotion;
                 if (
                   currentEmotion !== EmoEmotion.NEUTRAL &&
@@ -1567,52 +1678,23 @@ const App: React.FC = () => {
 
           if (
             latestFaceRef.current.emotion === EmoEmotion.NAP ||
+            latestFaceRef.current.emotion === EmoEmotion.SLEEPY ||
+            latestFaceRef.current.emotion === EmoEmotion.CURIOUS ||
             musicActiveRef.current ||
             obstacleActiveRef.current
           ) {
+            setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
             return;
           }
 
-          const now = Date.now();
-          if (now - lastAccentAtRef.current < 2500) {
-            return;
+          const trimmed = cleanText.trimEnd();
+          const lastQ = trimmed.lastIndexOf('?');
+          const hasActiveQuestionAtTail = lastQ >= 0 && trimmed.slice(lastQ + 1).trim().length === 0;
+          if (hasActiveQuestionAtTail) {
+            setEmoState(prev => (prev.isQuestioning ? prev : { ...prev, isQuestioning: true }));
+          } else {
+            setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
           }
-
-          let accentEmotion: EmoEmotion | null = null;
-          if (cleanText.endsWith('!')) {
-            accentEmotion = EmoEmotion.HAPPY;
-          } else if (cleanText.endsWith('?')) {
-            accentEmotion = EmoEmotion.CURIOUS;
-          }
-
-          if (!accentEmotion) {
-            return;
-          }
-
-          lastAccentAtRef.current = now;
-          const epochAtAccent = geminiFaceEpochRef.current;
-          swapEmotion(accentEmotion, { label: accentEmotion });
-
-          if (accentRestoreTimerRef.current) {
-            clearTimeout(accentRestoreTimerRef.current);
-          }
-          accentRestoreTimerRef.current = setTimeout(() => {
-            accentRestoreTimerRef.current = null;
-            if (!isSessionStartingOrActiveRef.current) return;
-            if (geminiFaceEpochRef.current !== epochAtAccent) return;
-            if (
-              latestFaceRef.current.emotion === EmoEmotion.NAP ||
-              musicActiveRef.current ||
-              obstacleActiveRef.current
-            ) {
-              return;
-            }
-            const restoreTarget = lastGeminiFaceRef.current;
-            swapEmotion(
-              restoreTarget.emotion,
-              restoreTarget.dynamicConfig || { label: restoreTarget.emotion.toUpperCase() }
-            );
-          }, 1200);
         },
         onFaceUpdate: (emotion, config) => {
           lastGeminiFaceRef.current = { emotion, dynamicConfig: config };
@@ -1620,6 +1702,9 @@ const App: React.FC = () => {
           if (accentRestoreTimerRef.current) {
             clearTimeout(accentRestoreTimerRef.current);
             accentRestoreTimerRef.current = null;
+          }
+          if (emotion === EmoEmotion.NAP || emotion === EmoEmotion.SLEEPY || emotion === EmoEmotion.CURIOUS) {
+            setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
           }
           applyFaceUpdateSmoothly(emotion, config);
         },
@@ -1642,6 +1727,7 @@ const App: React.FC = () => {
               ...prev,
               isSpeaking: false,
               isThinking: false,
+              isQuestioning: false,
               isListening: true,
               emotion: prev.emotion === EmoEmotion.NAP ? EmoEmotion.NAP : EmoEmotion.NEUTRAL,
               dynamicConfig: prev.emotion === EmoEmotion.NAP ? prev.dynamicConfig : { label: 'NEUTRAL' }
@@ -1650,6 +1736,20 @@ const App: React.FC = () => {
         },
         onTurnComplete: () => {
           aiTurnCompletedRef.current = true;
+          if (audioSourcesRef.current.length === 0 && isAISpeakingRef.current) {
+            clearActivePlaybackState('onended', { keepCooldownMs: 250 });
+          } else if (audioSourcesRef.current.length === 0 && !isAISpeakingRef.current) {
+            setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
+          } else if (audioSourcesRef.current.length > 0) {
+            const curOutCtx = outputAudioContextRef.current;
+            if (!curOutCtx || curOutCtx.state !== 'running') {
+              if (curOutCtx && curOutCtx.state === 'suspended') {
+                setIsAudioBlocked(true);
+                void curOutCtx.resume().catch(() => {});
+              }
+              clearActivePlaybackState('watchdog', { stopSources: true, keepCooldownMs: 0 });
+            }
+          }
         },
         onConnected: () => {
           setError(null);
@@ -1786,7 +1886,7 @@ const App: React.FC = () => {
       }, 2000);
 
     } catch (e: any) {
-      console.error(e);
+      console.warn("[App] Session initialization failed:", e?.message || e);
       isSessionStartingOrActiveRef.current = false;
       if (inputProcessorRef.current) {
         inputProcessorRef.current.onaudioprocess = null;
@@ -1881,7 +1981,13 @@ const App: React.FC = () => {
       inputProcessorRef.current = null;
     }
 
+    audioSourcesRef.current.forEach(source => {
+      source.onended = null;
+      try { source.stop(); } catch {}
+      try { source.disconnect(); } catch {}
+    });
     audioSourcesRef.current = [];
+    nextStartTimeRef.current = 0;
     geminiServiceRef.current = null;
     isUserSpeakingRef.current = false;
     wasUserSpeakingRef.current = false;
@@ -1900,6 +2006,7 @@ const App: React.FC = () => {
       isListening: false,
       isSpeaking: false,
       isThinking: false,
+      isQuestioning: false,
       isConnected: false,
       volumeLevel: 0,
       dynamicConfig: { label: 'SLEEPY' },
