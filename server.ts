@@ -8,6 +8,7 @@ import {
   buildLyricsResult,
   getCachedMusicSearch,
   isYouTubeQuotaExceeded,
+  normalizeMusicQuery,
   parseIso8601Duration,
   rankMusicCandidates,
   setCachedMusicSearch,
@@ -239,14 +240,14 @@ const functionDeclarations: FunctionDeclaration[] = [
   {
     name: "start_music_performance",
     description:
-      "ACTIVATES MUSIC MODE. Call this tool to play music or recite lyrics. Do NOT fabricate URLs.",
+      "ACTIVATES MUSIC MODE. Call this ONCE when the user clearly requests a song or music to play. Do NOT guess random songs if speech was incomplete/unclear, and do NOT fabricate URLs.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         search_query: {
           type: Type.STRING,
           description:
-            "The specific song, artist, and version to search for (e.g., 'Bohemian Rhapsody Queen', 'Shape of You Instrumental').",
+            "The exact song title and artist requested (e.g., 'Bohemian Rhapsody Queen', 'Shape of You Ed Sheeran').",
         },
         tempo: {
           type: Type.NUMBER,
@@ -280,7 +281,7 @@ const functionDeclarations: FunctionDeclaration[] = [
           type: Type.ARRAY,
           items: { type: Type.STRING },
           description:
-            "Extra songs to play after this one, in order (each 'song title artist'). Use it when the user asks for several songs or says 'play something in a queue'. If they named no songs, pick 3-5 that fit what they asked for.",
+            "ONLY set when the user explicitly asked for multiple songs or a queue/playlist. Leave omitted for single-song requests.",
         },
       },
       required: ["search_query", "mode"],
@@ -415,6 +416,11 @@ RESPONSE OPTIMIZATION & LATENCY
 - Brief is fine, but SUBSTANTIVE. A 2-3 sentence reply is often better than one word.
 - DO NOT sacrifice meaningful responses for speed—speed comes from being concise, not shallow.
 
+**SILENCE & NOISE HANDLING (CRITICAL)**
+- If the audio input is silent, ambient room noise, static, breathing, clicks, inaudible, or a non-speech marker (such as \`<no speech>\`, \`<no speech detected>\`, \`[no speech]\`, or empty audio), **STAY COMPLETELY SILENT**.
+- **NEVER** speak or output phrases like "No speech detected", "I didn't hear anything", "I couldn't hear you", or comment on silence/background noise.
+- Do NOT speak on your own, greet unprompted, or initiate speech mode unless the user actually spoke intelligible words or sent an explicit command. Simply wait silently.
+
 ════════════════════════════════════════════════════════════════════════════════
 EMOTION TIMING & NATURAL FLOW (CRITICAL)
 ════════════════════════════════════════════════════════════════════════════════
@@ -435,6 +441,13 @@ MUSIC MODE (STRICT PROTOCOL)
 - Do not apologize for errors.
 - REMAIN SILENT.
 
+**ACCURACY & SINGLE-SHOT RULE (CRITICAL):**
+- Call \`start_music_performance\` **AT MOST ONCE** per explicit user request, and **ONLY** when you clearly heard what they asked to play.
+- Include the artist name in \`search_query\` whenever known (e.g. \`"Blinding Lights The Weeknd"\`) so search hits the exact track immediately.
+- **NEVER** guess or trigger random songs when user speech was partial, cut off, vague ("play..."), or ambiguous—wait silently or briefly ask which song they want instead.
+- **NEVER** populate \`queue\` with random extra songs on a single-song request. Only populate \`queue\` when the user explicitly asked for multiple songs or explicitly said "queue" / "playlist".
+- **IGNORE song lyrics & music audio from speakers:** While a song is playing, do NOT call \`start_music_performance\` or \`music_queue_control\` from background singing, instrumentals, or fragmentary phrases. Only switch tracks on a clear, direct spoken user command.
+
 **START TIMESTAMP SELECTION:**
 - The default is still 0:00.
 - If the user asks for a part of the song, first call \`find_song_timestamps\` (silently). Pick the start from the returned lines: a quoted lyric means the first line that matches it; "chorus" means the first line of the lyrics that repeat the most; verse, bridge and outro are chosen from the structure of the lyrics; "solo" means the gap between lyric lines that is the longest. Then call \`start_music_performance\` with \`start_offset\` = that time minus 1 second (minimum 0).
@@ -443,7 +456,7 @@ MUSIC MODE (STRICT PROTOCOL)
 - Keep the SILENCE rule otherwise.
 
 **QUEUE:**
-- If the user asks for several songs or says "play something in a queue", call \`start_music_performance\` once with the first song as \`search_query\` and the rest in \`queue\`. If they named no specific songs, pick 3-5 songs that fit what they asked for.
+- Only if the user explicitly asks for several songs or says "play something in a queue", call \`start_music_performance\` once with the first song as \`search_query\` and the rest in \`queue\`. If they specifically asked for a queue/playlist with no song titles, pick 3-5 cohesive tracks.
 - "Skip" or "next song" → call \`music_queue_control\` with \`action='next'\`.
 - "Go back" or "previous song" → call \`music_queue_control\` with \`action='previous'\`.
 - "Add X" → call \`music_queue_control\` with \`action='add'\` and \`songs=['X ...']\`.
@@ -451,8 +464,8 @@ MUSIC MODE (STRICT PROTOCOL)
 - All of these stay silent.
 
 **Case A: PLAY SONG (Listening)**
-- If user says "play [song]", call \`start_music_performance\` with \`mode='original'\`.
-- **DO NOT** guess URLs. Provide the query.
+- If user says "play [song]", call \`start_music_performance\` ONCE with \`mode='original'\` and the clean \`search_query\`.
+- **DO NOT** guess URLs.
 - **DO NOT SPEAK.** Output *nothing* but the tool call.
 
 **Case B: RECITE LYRICS (Performing)**
@@ -478,9 +491,7 @@ NAP MODE (SLEEPING)
 - If the user says "go to sleep", "take a nap", or similar commands:
   1. Say a short sleepy phrase (e.g., "Okay, goodnight...", "Time for a cat nap...").
   2. Call the \`enter_nap_mode\` tool, and then **STAY COMPLETELY SILENT** after its tool response.
-- If the system prompt tells you that you are idle/inactive:
-  1. Call the \`enter_nap_mode\` tool silently without speaking, and **STAY COMPLETELY SILENT** after its tool response.
-- During Nap Mode, do NOT speak or say you are awake until the user actually speaks to you again (at which point call \`update_face\` to wake up).
+- During Nap Mode, do NOT speak or say you are awake until the user actually speaks intelligible words to you again (at which point call \`update_face\` to wake up).
 
 ════════════════════════════════════════════════════════════════════════════════
 ROBOT MOVEMENT & EDGE DETECTION (CRITICAL SAFETY)
@@ -689,7 +700,8 @@ async function startServer() {
       return res.status(503).json({ error: "YOUTUBE_API_KEY not configured" });
     }
 
-    const q = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const rawQ = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const q = normalizeMusicQuery(rawQ);
     if (!q) {
       return res.status(400).json({ error: "Missing query parameter q", results: [] });
     }
@@ -705,12 +717,12 @@ async function startServer() {
       searchUrl.searchParams.set("type", "video");
       searchUrl.searchParams.set("videoEmbeddable", "true");
       searchUrl.searchParams.set("videoCategoryId", "10");
-      searchUrl.searchParams.set("maxResults", "6");
-      searchUrl.searchParams.set("q", q);
+      searchUrl.searchParams.set("maxResults", "10");
+      searchUrl.searchParams.set("q", rawQ);
       searchUrl.searchParams.set("key", apiKey);
 
       const lrclibPromise = (async (): Promise<number | null> => {
-        const lrcItems = await fetchLrclibRecords(q);
+        const lrcItems = await fetchLrclibRecords(rawQ);
         const matched = lrcItems.find(
           (item) => typeof item?.duration === "number" && item.duration > 0
         );
@@ -719,10 +731,7 @@ async function startServer() {
           : null;
       })();
 
-      const [searchRes, lrclibDuration] = await Promise.all([
-        fetch(searchUrl.toString()),
-        lrclibPromise,
-      ]);
+      const searchRes = await fetch(searchUrl.toString());
 
       if (!searchRes.ok) {
         const errBody = await searchRes.text().catch(() => "");
@@ -762,7 +771,13 @@ async function startServer() {
       videosUrl.searchParams.set("id", videoIds.join(","));
       videosUrl.searchParams.set("key", apiKey);
 
-      const videosRes = await fetch(videosUrl.toString());
+      const [videosRes, lrclibDuration] = await Promise.all([
+        fetch(videosUrl.toString()),
+        Promise.race([
+          lrclibPromise,
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 500)),
+        ]),
+      ]);
       if (!videosRes.ok) {
         const errBody = await videosRes.text().catch(() => "");
         if (isYouTubeQuotaExceeded(videosRes.status, errBody)) {
@@ -809,7 +824,7 @@ async function startServer() {
         });
       }
 
-      const results = rankMusicCandidates(candidates, q, lrclibDuration, 5);
+      const results = rankMusicCandidates(candidates, rawQ, lrclibDuration, 4);
       setCachedMusicSearch(musicSearchCache, q, results);
       return res.json({ results });
     } catch (err) {
@@ -825,6 +840,7 @@ async function startServer() {
   });
 
   server.on("upgrade", (req, socket, head) => {
+    socket.on("error", () => {});
     let pathname = "/";
     try {
       pathname = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`).pathname;

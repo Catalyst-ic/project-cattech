@@ -13,6 +13,8 @@ interface YTPlayerOptions {
     playsinline?: 0 | 1;
     rel?: 0 | 1;
     modestbranding?: 0 | 1;
+    enablejsapi?: 0 | 1;
+    origin?: string;
     start?: number;
   };
   events?: {
@@ -152,10 +154,14 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   const playerRef = useRef<YTPlayerInstance | null>(null);
   const playerReadyRef = useRef(false);
   const hasLoadedVideoRef = useRef(false);
+  const hasPlayedAnyRef = useRef(false);
+  const loadedVideoIdRef = useRef<string | undefined>(undefined);
+  const loadedStartOffsetRef = useRef<number>(0);
   const tapToPlayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const candidateIndexRef = useRef(0);
 
   const [playbackStatus, setPlaybackStatus] = useState<'idle' | 'loading' | 'playing' | 'paused' | 'error'>('idle');
+  const [showLoadingBadge, setShowLoadingBadge] = useState(false);
   const [showTapToPlay, setShowTapToPlay] = useState(false);
   const [currentTimeSec, setCurrentTimeSec] = useState(0);
   const [playerDurationSec, setPlayerDurationSec] = useState(0);
@@ -204,14 +210,39 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     setBackdropError(false);
   }, [coverArtUrl]);
 
+  // Preload YouTube IFrame API ahead of time so first playback starts immediately
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      loadYouTubeIframeApi().catch(() => {});
+    }, 800);
+    return () => clearTimeout(timer);
+  }, []);
+
+  // Only show loading pill when loading genuinely takes noticeable time
+  useEffect(() => {
+    if (!isActive || playbackStatus !== 'loading') {
+      setShowLoadingBadge(false);
+      return;
+    }
+    const delayMs = hasPlayedAnyRef.current ? 550 : 350;
+    const timer = setTimeout(() => {
+      setShowLoadingBadge(true);
+    }, delayMs);
+    return () => clearTimeout(timer);
+  }, [isActive, playbackStatus, videoId]);
+
   // Create and destroy the single YT.Player instance with isActive lifecycle
   useEffect(() => {
     if (!isActive) {
       clearTapToPlayTimer();
       setShowTapToPlay(false);
+      setShowLoadingBadge(false);
       setPlaybackStatus('idle');
       setCurrentTimeSec(0);
       setPlayerDurationSec(0);
+      hasPlayedAnyRef.current = false;
+      loadedVideoIdRef.current = undefined;
+      loadedStartOffsetRef.current = 0;
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -242,32 +273,62 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 
         playerReadyRef.current = false;
 
+        const initialVideoId = latestVideoIdRef.current;
+        const initialStartOffset = latestStartOffsetRef.current || 0;
+        const origin = typeof window !== 'undefined' ? window.location.origin : undefined;
+
         const player = new YT.Player(hostEl, {
           width: '100%',
           height: '100%',
+          videoId: initialVideoId || undefined,
           playerVars: {
             autoplay: 1,
             controls: 0,
             playsinline: 1,
             rel: 0,
             modestbranding: 1,
+            enablejsapi: 1,
+            ...(origin ? { origin } : {}),
+            ...(initialVideoId && initialStartOffset > 0 ? { start: Math.floor(initialStartOffset) } : {}),
           },
           events: {
             onReady: () => {
               if (isCancelled) return;
               playerReadyRef.current = true;
               const currentVideoId = latestVideoIdRef.current;
+              const targetOffset = latestStartOffsetRef.current || 0;
               if (currentVideoId) {
                 hasLoadedVideoRef.current = true;
-                setPlaybackStatus('loading');
+                loadedVideoIdRef.current = currentVideoId;
+                loadedStartOffsetRef.current = targetOffset;
                 setShowTapToPlay(false);
                 scheduleTapToPlayCheck();
-                player.loadVideoById({
-                  videoId: currentVideoId,
-                  startSeconds: latestStartOffsetRef.current || 0,
-                });
+                if (currentVideoId !== initialVideoId) {
+                  setPlaybackStatus('loading');
+                  player.loadVideoById({
+                    videoId: currentVideoId,
+                    startSeconds: targetOffset,
+                  });
+                } else {
+                  try {
+                    const state = player.getPlayerState?.();
+                    const playingState = window.YT?.PlayerState?.PLAYING ?? YT_PLAYER_STATE.PLAYING;
+                    if (state === playingState) {
+                      clearTapToPlayTimer();
+                      hasPlayedAnyRef.current = true;
+                      setPlaybackStatus('playing');
+                    } else {
+                      setPlaybackStatus('loading');
+                      player.playVideo();
+                    }
+                  } catch {
+                    setPlaybackStatus('loading');
+                  }
+                }
               } else {
                 hasLoadedVideoRef.current = false;
+                loadedVideoIdRef.current = undefined;
+                loadedStartOffsetRef.current = 0;
                 setPlaybackStatus('loading');
               }
             },
@@ -280,11 +341,14 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 
               if (event.data === playingState) {
                 clearTapToPlayTimer();
+                hasPlayedAnyRef.current = true;
                 setShowTapToPlay(false);
+                setShowLoadingBadge(false);
                 setPlaybackStatus('playing');
               } else if (event.data === pausedState) {
                 clearTapToPlayTimer();
                 setShowTapToPlay(false);
+                setShowLoadingBadge(false);
                 setPlaybackStatus('paused');
               } else if (event.data === bufferingState) {
                 clearTapToPlayTimer();
@@ -292,6 +356,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
               } else if (event.data === endedState) {
                 clearTapToPlayTimer();
                 setShowTapToPlay(false);
+                setShowLoadingBadge(false);
                 setPlaybackStatus('idle');
                 onTrackEndedRef.current();
               }
@@ -299,11 +364,13 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             onError: (event) => {
               if (isCancelled) return;
               if (RETRYABLE_YT_ERROR_CODES.has(event.data)) {
-                const candidateList = latestCandidatesRef.current || [];
+                const candidateList = (latestCandidatesRef.current || []).slice(0, 2);
                 const nextId = candidateList[candidateIndexRef.current];
                 if (nextId) {
                   candidateIndexRef.current += 1;
                   hasLoadedVideoRef.current = true;
+                  loadedVideoIdRef.current = nextId;
+                  loadedStartOffsetRef.current = latestStartOffsetRef.current || 0;
                   setPlaybackStatus('loading');
                   setShowTapToPlay(false);
                   scheduleTapToPlayCheck();
@@ -316,6 +383,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
               }
               clearTapToPlayTimer();
               setShowTapToPlay(false);
+              setShowLoadingBadge(false);
               setPlaybackStatus('error');
               onPlaybackErrorRef.current();
             },
@@ -326,6 +394,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
       } catch {
         if (!isCancelled) {
           clearTapToPlayTimer();
+          setShowLoadingBadge(false);
           setPlaybackStatus('error');
           onPlaybackErrorRef.current();
         }
@@ -339,6 +408,8 @@ export const MusicStage: React.FC<MusicStageProps> = ({
       clearTapToPlayTimer();
       playerReadyRef.current = false;
       hasLoadedVideoRef.current = false;
+      loadedVideoIdRef.current = undefined;
+      loadedStartOffsetRef.current = 0;
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -353,18 +424,19 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     };
   }, [isActive]);
 
-  // Load new videoId / startOffset without recreating the YT.Player
+  // Load new videoId / startOffset without recreating or redundantly resetting the YT.Player
   useEffect(() => {
     if (!isActive) return;
 
-    candidateIndexRef.current = 0;
     setShowTapToPlay(false);
-    setPlaybackStatus('loading');
-    setCurrentTimeSec(startOffset || 0);
-    setPlayerDurationSec(durationSec || 0);
 
     if (!videoId) {
       clearTapToPlayTimer();
+      setPlaybackStatus('loading');
+      setCurrentTimeSec(startOffset || 0);
+      setPlayerDurationSec(durationSec || 0);
+      loadedVideoIdRef.current = undefined;
+      loadedStartOffsetRef.current = 0;
       if (playerRef.current && playerReadyRef.current && hasLoadedVideoRef.current) {
         try {
           playerRef.current.pauseVideo();
@@ -377,12 +449,37 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     }
 
     if (playerRef.current && playerReadyRef.current) {
+      if (loadedVideoIdRef.current === videoId) {
+        const nextOffset = startOffset || 0;
+        if (Math.abs((loadedStartOffsetRef.current || 0) - nextOffset) >= 1) {
+          loadedStartOffsetRef.current = nextOffset;
+          setCurrentTimeSec(nextOffset);
+          try {
+            playerRef.current.seekTo(nextOffset, true);
+          } catch {
+            // Ignore seek errors
+          }
+        }
+        return;
+      }
+
+      candidateIndexRef.current = 0;
+      loadedVideoIdRef.current = videoId;
+      loadedStartOffsetRef.current = startOffset || 0;
       hasLoadedVideoRef.current = true;
+      setPlaybackStatus('loading');
+      setCurrentTimeSec(startOffset || 0);
+      setPlayerDurationSec(durationSec || 0);
       scheduleTapToPlayCheck();
       playerRef.current.loadVideoById({
         videoId,
         startSeconds: startOffset || 0,
       });
+    } else {
+      candidateIndexRef.current = 0;
+      setPlaybackStatus('loading');
+      setCurrentTimeSec(startOffset || 0);
+      setPlayerDurationSec(durationSec || 0);
     }
   }, [isActive, videoId, startOffset]);
 
@@ -488,7 +585,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 
       {/* Viewport Dock: Loading Pill + (Now Playing Card + Video Tile beside it on >=640px, stacked on portrait) */}
       <div className="absolute inset-0 p-4 sm:p-6 z-30 flex flex-col items-center justify-end gap-3 pointer-events-none">
-        {!isVideoFullscreen && playbackStatus === 'loading' && (
+        {!isVideoFullscreen && showLoadingBadge && (
           <div className="flex items-center gap-2 text-cyan-300 font-mono text-[10px] tracking-widest bg-black/50 px-3.5 py-1.5 rounded-full backdrop-blur-md border border-cyan-400/25 transition-opacity duration-200 ease-out">
             <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
             <span>LOADING STREAM...</span>

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cleanTrackTitle, fetchTrackMeta } from "./musicSearchService";
+import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, searchTrack } from "./musicSearchService";
 
 test("cleanTrackTitle strips bracketed junk and splits Artist - Song", () => {
   assert.deepEqual(
@@ -59,6 +59,50 @@ test("fetchTrackMeta returns normalized metadata when artist matches and null ot
 
     const mismatch = await fetchTrackMeta("Bohemian Rhapsody", "Nonexistent Artist");
     assert.equal(mismatch, null);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("searchTrack deduplicates in-flight fetches and caches resolved track for instant replay", async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchCalls = 0;
+  try {
+    globalThis.fetch = (async () => {
+      fetchCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          results: [
+            {
+              videoId: "vid_123",
+              title: "Daft Punk - Instant Crush",
+              channel: "Daft Punk - Topic",
+              durationSec: 337,
+              thumbnail: "https://example.com/thumb.jpg",
+            },
+          ],
+        }),
+      } as Response;
+    }) as typeof fetch;
+
+    const [a, b] = await Promise.all([
+      searchTrack("Instant Crush Daft Punk", "original"),
+      searchTrack("  instant   crush  daft punk ", "original"),
+    ]);
+
+    assert.equal(fetchCalls, 1);
+    assert.equal(a?.videoId, "vid_123");
+    assert.equal(b?.videoId, "vid_123");
+
+    const cached = getCachedClientTrack("Instant Crush Daft Punk", "original");
+    assert.equal(cached?.videoId, "vid_123");
+
+    const c = await searchTrack("Instant Crush Daft Punk", "original");
+    assert.equal(c?.videoId, "vid_123");
+    assert.equal(fetchCalls, 1);
   } finally {
     globalThis.fetch = originalFetch;
   }

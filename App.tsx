@@ -1,13 +1,13 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { CatTechFace } from './components/CatTechFace';
-import { GeminiLiveService } from './services/geminiLiveService';
+import { GeminiLiveService, type MusicControlResult } from './services/geminiLiveService';
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem } from './types';
 import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle } from 'lucide-react';
 import { downsampleBuffer } from './utils/audioUtils';
 import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
-import { cleanTrackTitle, fetchTrackMeta, searchTrack } from './services/musicSearchService';
-import { clampStartOffset } from './utils/musicSearchUtils';
+import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack } from './services/musicSearchService';
+import { clampStartOffset, normalizeMusicQuery } from './utils/musicSearchUtils';
 import { EdgeDetectionService } from './services/edgeDetection';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -196,6 +196,7 @@ const App: React.FC = () => {
   const musicHistoryRef = useRef<QueueItem[]>([]);
   const musicCurrentQueryRef = useRef<string | undefined>(undefined);
   const musicSearchEpochRef = useRef<number>(0);
+  const activeTrackMetaRef = useRef<{ queryKey: string; mode: 'original' | 'karaoke'; videoId?: string; title?: string; artist?: string } | null>(null);
   const voiceConfigRef = useRef<VoiceConfig>(voiceConfig);
   const isAISpeakingRef = useRef<boolean>(false);
   const prevSpeakingLoggedRef = useRef<boolean>(false);
@@ -243,10 +244,11 @@ const App: React.FC = () => {
   const SPEECH_START_DEBOUNCE = 150;
   const speechStartTimeRef = useRef<number>(0);
   const noiseFloorRef = useRef<number>(0.01);
+  const preRollAudioRef = useRef<Float32Array[]>([]);
+  const isStreamingAudioTurnRef = useRef<boolean>(false);
 
-  // Autonomous Motion & Nap Refs
+  // Autonomous Motion Ref
   const autoMoveTimeoutRef = useRef<any>(null);
-  const napCheckIntervalRef = useRef<any>(null);
 
   useEffect(() => {
     voiceConfigRef.current = voiceConfig;
@@ -431,31 +433,6 @@ const App: React.FC = () => {
   const isTypingCaption = Boolean(liveAIResponse && activeCaptionChunk && typedCount < activeCaptionChunk.end);
 
   useEffect(() => {
-    if (!emoState.isConnected) {
-      if (napCheckIntervalRef.current) clearInterval(napCheckIntervalRef.current);
-      return;
-    }
-
-    const checkInactivity = () => {
-      if (emoState.emotion === EmoEmotion.NAP || emoState.musicState?.isActive) return;
-
-      const now = Date.now();
-      const idleTime = now - lastInteractionTimeRef.current;
-
-      if (idleTime > 60000 && geminiServiceRef.current && !emoState.isSpeaking && !isUserSpeakingRef.current && !isMicMutedRef.current) {
-        console.log("[App] System Idle - Suggesting Nap Mode");
-        lastInteractionTimeRef.current = Date.now();
-        geminiServiceRef.current.sendText("(System: You have been idle for a while. Call `enter_nap_mode` silently without speaking.)");
-      }
-    };
-
-    napCheckIntervalRef.current = setInterval(checkInactivity, 10000);
-    return () => {
-      if (napCheckIntervalRef.current) clearInterval(napCheckIntervalRef.current);
-    };
-  }, [emoState.isConnected, emoState.emotion, emoState.musicState?.isActive, emoState.isSpeaking]);
-
-  useEffect(() => {
     const clearTimer = () => {
       if (autoMoveTimeoutRef.current) {
         clearTimeout(autoMoveTimeoutRef.current);
@@ -476,9 +453,14 @@ const App: React.FC = () => {
     const scheduleMove = () => {
       const delay = 15000 + Math.random() * 25000;
       autoMoveTimeoutRef.current = setTimeout(() => {
-        if (geminiServiceRef.current) {
-          console.log("[App] Triggering autonomous body language check");
-          geminiServiceRef.current.sendText("(System: Context: You are currently idle. If appropriate for your personality, spontaneously perform a very subtle, brief 'control_robot' action (short duration <500ms, e.g., action='left' or 'right') to simulate 'breathing' or aliveness. Do NOT speak. Do NOT output audio. ONLY call the tool.)");
+        const robot = bluetoothRobotRef.current;
+        if (robot?.getConnectionStatus()) {
+          const action = Math.random() < 0.5 ? 'left' : 'right';
+          void robot.sendCommand(action).then(() => {
+            setTimeout(() => {
+              void robot.sendCommand('stop');
+            }, 300);
+          });
         }
         scheduleMove();
       }, delay);
@@ -1120,6 +1102,15 @@ const App: React.FC = () => {
     }
   }, []);
 
+  const prefetchUpcomingQueue = useCallback((mode: 'original' | 'karaoke') => {
+    const upcoming = musicQueueRef.current.slice(0, 2);
+    for (const item of upcoming) {
+      if (item?.query) {
+        prefetchTrack(item.query, mode);
+      }
+    }
+  }, []);
+
   const playTrackFromQuery = useCallback(async (
     query: string,
     startOffset = 0,
@@ -1130,47 +1121,99 @@ const App: React.FC = () => {
       key?: string;
       mode?: 'original' | 'karaoke';
     }
-  ) => {
+  ): Promise<MusicControlResult> => {
     const cleanQuery = query.trim();
-    if (!cleanQuery) return;
+    if (!cleanQuery) {
+      return { status: 'not_found' };
+    }
+
+    const queryKey = normalizeMusicQuery(cleanQuery);
+    const effectiveMode = meta?.mode || musicModeRef.current || 'original';
+
+    if (
+      musicActiveRef.current &&
+      activeTrackMetaRef.current &&
+      activeTrackMetaRef.current.queryKey === queryKey &&
+      activeTrackMetaRef.current.mode === effectiveMode &&
+      activeTrackMetaRef.current.videoId
+    ) {
+      musicCurrentQueryRef.current = cleanQuery;
+      setEmoState(prev => ({
+        ...prev,
+        musicState: prev.musicState?.isActive
+          ? {
+              ...prev.musicState,
+              startOffset: clampStartOffset(startOffset, prev.musicState.durationSec),
+              queue: [...musicQueueRef.current],
+              history: [...musicHistoryRef.current],
+              currentQuery: cleanQuery,
+            }
+          : prev.musicState
+      }));
+      prefetchUpcomingQueue(effectiveMode);
+      return {
+        status: 'playing',
+        title: activeTrackMetaRef.current.title || cleanQuery,
+        artist: activeTrackMetaRef.current.artist || '',
+        queueLength: musicQueueRef.current.length,
+      };
+    }
 
     const epoch = ++musicSearchEpochRef.current;
+    const wasAlreadyActive = musicActiveRef.current;
     musicActiveRef.current = true;
     musicCurrentQueryRef.current = cleanQuery;
     if (meta?.mode) musicModeRef.current = meta.mode;
 
-    setEmoState(prev => ({
-      ...prev,
-      musicState: {
-        isActive: true,
-        songName: "Searching...",
-        artist: cleanQuery,
-        album: undefined,
-        year: undefined,
-        genre: undefined,
-        coverArtUrl: undefined,
-        videoId: undefined,
-        candidates: undefined,
-        durationSec: undefined,
-        mode: meta?.mode ?? prev.musicState?.mode ?? musicModeRef.current,
-        startOffset,
-        queue: [...musicQueueRef.current],
-        history: [...musicHistoryRef.current],
-        currentQuery: cleanQuery,
-        isVideoFullscreen: prev.musicState?.isVideoFullscreen
-      }
-    }));
+    prefetchUpcomingQueue(effectiveMode);
 
-    const track = await searchTrack(cleanQuery, meta?.mode || musicModeRef.current || 'original');
-    if (epoch !== musicSearchEpochRef.current) return;
+    const cachedTrack = getCachedClientTrack(cleanQuery, effectiveMode);
+    if (!cachedTrack && !wasAlreadyActive) {
+      activeTrackMetaRef.current = null;
+      setEmoState(prev => ({
+        ...prev,
+        musicState: {
+          isActive: true,
+          songName: "Searching...",
+          artist: cleanQuery,
+          album: undefined,
+          year: undefined,
+          genre: undefined,
+          coverArtUrl: undefined,
+          videoId: undefined,
+          candidates: undefined,
+          durationSec: undefined,
+          mode: meta?.mode ?? prev.musicState?.mode ?? musicModeRef.current,
+          startOffset,
+          queue: [...musicQueueRef.current],
+          history: [...musicHistoryRef.current],
+          currentQuery: cleanQuery,
+          isVideoFullscreen: prev.musicState?.isVideoFullscreen
+        }
+      }));
+    }
+
+    const track = cachedTrack ?? (await searchTrack(cleanQuery, effectiveMode));
+    if (epoch !== musicSearchEpochRef.current) {
+      return { status: 'superseded' };
+    }
 
     if (track) {
       const cleaned = cleanTrackTitle(track.title, track.artist);
       const clampedStartOffset = clampStartOffset(startOffset, track.durationSec);
+      activeTrackMetaRef.current = {
+        queryKey,
+        mode: effectiveMode,
+        videoId: track.videoId,
+        title: cleaned.title,
+        artist: cleaned.artist,
+      };
+
       setEmoState(prev => ({
         ...prev,
         musicState: {
           ...(prev.musicState ?? { isActive: false }),
+          isActive: true,
           songName: cleaned.title,
           artist: cleaned.artist,
           album: undefined,
@@ -1180,15 +1223,21 @@ const App: React.FC = () => {
           videoId: track.videoId,
           candidates: track.candidates,
           durationSec: track.durationSec,
+          mode: meta?.mode ?? prev.musicState?.mode ?? effectiveMode,
           startOffset: clampedStartOffset,
           queue: [...musicQueueRef.current],
           history: [...musicHistoryRef.current],
-          currentQuery: musicCurrentQueryRef.current
+          currentQuery: musicCurrentQueryRef.current,
+          isVideoFullscreen: prev.musicState?.isVideoFullscreen
         }
       }));
 
       void fetchTrackMeta(cleaned.title, cleaned.artist).then((trackMeta) => {
         if (!trackMeta || epoch !== musicSearchEpochRef.current || !musicActiveRef.current) return;
+        if (activeTrackMetaRef.current?.videoId === track.videoId) {
+          activeTrackMetaRef.current.title = trackMeta.title || activeTrackMetaRef.current.title;
+          activeTrackMetaRef.current.artist = trackMeta.artist || activeTrackMetaRef.current.artist;
+        }
         setEmoState(prev => ({
           ...prev,
           musicState: prev.musicState?.isActive
@@ -1204,7 +1253,15 @@ const App: React.FC = () => {
             : prev.musicState
         }));
       });
+
+      return {
+        status: 'playing',
+        title: cleaned.title,
+        artist: cleaned.artist,
+        queueLength: musicQueueRef.current.length,
+      };
     } else {
+      activeTrackMetaRef.current = null;
       musicActiveRef.current = false;
       setEmoState(prev => ({
         ...prev,
@@ -1220,11 +1277,9 @@ const App: React.FC = () => {
           currentQuery: musicCurrentQueryRef.current
         }
       }));
-      if (geminiServiceRef.current) {
-        geminiServiceRef.current.sendText("(System: Music search returned no results. Inform the user and ask for an alternative.)");
-      }
+      return { status: 'not_found' };
     }
-  }, []);
+  }, [prefetchUpcomingQueue]);
 
   const advanceQueue = useCallback(() => {
     if (musicQueueRef.current.length > 0) {
@@ -1239,6 +1294,7 @@ const App: React.FC = () => {
     }
 
     musicSearchEpochRef.current += 1;
+    activeTrackMetaRef.current = null;
     musicActiveRef.current = false;
     musicCurrentQueryRef.current = undefined;
     setEmoState(prev => ({
@@ -1261,6 +1317,7 @@ const App: React.FC = () => {
 
     stopAudioPlayback();
     musicSearchEpochRef.current += 1;
+    activeTrackMetaRef.current = null;
     musicCurrentQueryRef.current = undefined;
     setEmoState(prev => ({
       ...prev,
@@ -1287,6 +1344,7 @@ const App: React.FC = () => {
   const handleStopMusic = useCallback(() => {
     stopAudioPlayback();
     musicSearchEpochRef.current += 1;
+    activeTrackMetaRef.current = null;
     musicQueueRef.current = [];
     musicHistoryRef.current = [];
     musicCurrentQueryRef.current = undefined;
@@ -1440,7 +1498,17 @@ const App: React.FC = () => {
             }
           }
 
-          if (isMicMutedRef.current) return;
+          if (isMicMutedRef.current) {
+            preRollAudioRef.current = [];
+            if (isStreamingAudioTurnRef.current) {
+              isStreamingAudioTurnRef.current = false;
+              geminiServiceRef.current?.completeAudioTurn();
+            }
+            speechStartTimeRef.current = 0;
+            isUserSpeakingRef.current = false;
+            wasUserSpeakingRef.current = false;
+            return;
+          }
 
           const inputData = e.inputBuffer.getChannelData(0);
           const inputSampleRate = ctx.sampleRate;
@@ -1461,6 +1529,8 @@ const App: React.FC = () => {
             audioSourcesRef.current.length > 0 ||
             now < echoCooldownUntilRef.current
           ) {
+            preRollAudioRef.current = [];
+            isStreamingAudioTurnRef.current = false;
             speechStartTimeRef.current = 0;
             isUserSpeakingRef.current = false;
             wasUserSpeakingRef.current = false;
@@ -1469,12 +1539,15 @@ const App: React.FC = () => {
 
           if (rms < noiseFloorRef.current) {
             noiseFloorRef.current = noiseFloorRef.current * 0.95 + rms * 0.05;
+          } else if (musicActiveRef.current && !isUserSpeakingRef.current && rms < 0.07) {
+            noiseFloorRef.current = noiseFloorRef.current * 0.98 + rms * 0.02;
           } else {
             noiseFloorRef.current = noiseFloorRef.current * 0.999 + rms * 0.001;
           }
 
-          const MIN_LOUDNESS_THRESHOLD = 0.014;
-          const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * 1.9);
+          const MIN_LOUDNESS_THRESHOLD = musicActiveRef.current && !isUserSpeakingRef.current ? 0.026 : 0.014;
+          const thresholdMultiplier = musicActiveRef.current && !isUserSpeakingRef.current ? 2.1 : 1.9;
+          const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * thresholdMultiplier);
           const isSignalAboveNoise = rms > dynamicThreshold;
 
           if (isSignalAboveNoise) {
@@ -1510,8 +1583,33 @@ const App: React.FC = () => {
             speechStartTimeRef.current = 0;
           }
 
+          const withinTurnHangover =
+            isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
+
           if (geminiServiceRef.current && ctx.state === 'running' && now >= micWarmupUntilRef.current) {
-            geminiServiceRef.current.sendAudioChunk(downsampledData);
+            if (withinTurnHangover) {
+              if (!isStreamingAudioTurnRef.current) {
+                isStreamingAudioTurnRef.current = true;
+                const preRoll = preRollAudioRef.current;
+                preRollAudioRef.current = [];
+                for (const chunk of preRoll) {
+                  geminiServiceRef.current.sendAudioChunk(chunk);
+                }
+              }
+              geminiServiceRef.current.sendAudioChunk(downsampledData);
+            } else {
+              if (isStreamingAudioTurnRef.current) {
+                isStreamingAudioTurnRef.current = false;
+                geminiServiceRef.current.completeAudioTurn();
+              }
+              preRollAudioRef.current.push(downsampledData);
+              if (preRollAudioRef.current.length > 4) {
+                preRollAudioRef.current.shift();
+              }
+            }
+          } else {
+            preRollAudioRef.current = [];
+            isStreamingAudioTurnRef.current = false;
           }
 
           if (now - lastVolumeUpdateRef.current >= 100) {
@@ -1790,15 +1888,18 @@ const App: React.FC = () => {
               musicQueueRef.current = nextQueue;
               musicHistoryRef.current = [];
               musicCurrentQueryRef.current = metadata.search_query;
-              await playTrackFromQuery(metadata.search_query, metadata.start_offset || 0, metadata);
+              return await playTrackFromQuery(metadata.search_query, metadata.start_offset || 0, metadata);
             }
+            return { status: 'not_found' };
           } else {
             musicSearchEpochRef.current += 1;
+            activeTrackMetaRef.current = null;
             musicActiveRef.current = false;
             musicQueueRef.current = [];
             musicHistoryRef.current = [];
             musicCurrentQueryRef.current = undefined;
             setEmoState(prev => ({ ...prev, musicState: { isActive: false } }));
+            return { status: 'stopped' };
           }
         },
         onQueueControl: (action, songs) => {
@@ -1830,6 +1931,7 @@ const App: React.FC = () => {
               void playTrackFromQuery(first.query, 0);
             } else {
               musicQueueRef.current = [...musicQueueRef.current, ...added];
+              prefetchUpcomingQueue(musicModeRef.current || 'original');
               setEmoState(prev => ({
                 ...prev,
                 musicState: prev.musicState
@@ -1868,7 +1970,10 @@ const App: React.FC = () => {
       });
 
       await gemini.connect();
-      micWarmupUntilRef.current = Date.now() + 250;
+      micWarmupUntilRef.current = Date.now() + 600;
+      lastInteractionTimeRef.current = Date.now();
+      preRollAudioRef.current = [];
+      isStreamingAudioTurnRef.current = false;
       geminiServiceRef.current = gemini;
       await unlockOutputAudio(outCtx);
       flushPendingOutputBuffers();
@@ -1929,7 +2034,6 @@ const App: React.FC = () => {
     }
 
     if (videoIntervalRef.current) clearInterval(videoIntervalRef.current);
-    if (napCheckIntervalRef.current) clearInterval(napCheckIntervalRef.current);
     if (autoMoveTimeoutRef.current) clearTimeout(autoMoveTimeoutRef.current);
     if (pendingFaceUpdateTimerRef.current) {
       clearTimeout(pendingFaceUpdateTimerRef.current);
@@ -1999,6 +2103,8 @@ const App: React.FC = () => {
     turnAudioWallStartMsRef.current = null;
     turnHasAudioRef.current = false;
     micWarmupUntilRef.current = 0;
+    preRollAudioRef.current = [];
+    isStreamingAudioTurnRef.current = false;
     setLiveAIResponse('');
     setTypedCount(0);
     setEmoState({

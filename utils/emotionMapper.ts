@@ -34,7 +34,11 @@ export function mapDynamicLabelToEngineEmotion(
   label?: string,
   intensity?: DynamicFaceConfig["intensity"]
 ): MappedCatEmotion {
-  const normalized = (label || "").trim().toLowerCase();
+  const normalized = (label || "")
+    .toLowerCase()
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   const explicitLevel = intensity ? resolveLevel(intensity, 1) : undefined;
 
   if (normalized) {
@@ -56,7 +60,10 @@ export function mapDynamicLabelToEngineEmotion(
     if (/\b(shy|embarrassed|bashful|blush|flustered)\b/.test(normalized)) {
       return { name: "shy", level: explicitLevel ?? 1 };
     }
-    if (/\b(affection|love|loving|adore|cuddle|purr|heart|sweet|grateful)\b/.test(normalized)) {
+    if (/\b(heart racing|racing heart|pounding heart|heart pounding)\b/.test(normalized)) {
+      return { name: "worried", level: explicitLevel ?? 2 };
+    }
+    if (/\b(affection|love|loving|adore|cuddle|purr|heart eyes|heartfelt|hearts|sweet|grateful)\b/.test(normalized)) {
       return { name: "affection", level: explicitLevel ?? 1 };
     }
     if (/\b(happy|joy|cheerful|glad|smile)\b/.test(normalized)) {
@@ -88,6 +95,56 @@ export function mapDynamicLabelToEngineEmotion(
     }
     if (/\b(nap|napping|sleeping|sleep|asleep)\b/.test(normalized)) {
       return { name: "nap", level: explicitLevel ?? 1 };
+    }
+
+    // Expanded dynamic label mappings
+    if (/\b(overwhelmed|stressed)\b/.test(normalized)) {
+      return { name: "worried", level: explicitLevel ?? 2 };
+    }
+    if (/\b(nervous|jittery|apprehensive|tense)\b/.test(normalized)) {
+      return { name: "worried", level: explicitLevel ?? 1 };
+    }
+    if (/\b(jealous|envious|sulking|sulky|grumpy|irritated|disgusted|determined|stubborn)\b/.test(normalized)) {
+      return { name: "angry", level: explicitLevel ?? 0 };
+    }
+    if (/\b(exhausted|worn out|drained)\b/.test(normalized)) {
+      return { name: "sleepy", level: explicitLevel ?? 2 };
+    }
+    if (/\b(bored|unamused|indifferent|meh|lazy)\b/.test(normalized)) {
+      return { name: "sleepy", level: explicitLevel ?? 0 };
+    }
+    if (/\b(proud|hopeful|delighted|grinning|pleased|satisfied)\b/.test(normalized)) {
+      return { name: "happy", level: explicitLevel ?? 1 };
+    }
+    if (/\b(relaxed|peaceful|serene|mellow|at ease)\b/.test(normalized)) {
+      return { name: "happy", level: explicitLevel ?? 0 };
+    }
+    if (/\b(smug|sly|smirking|sarcastic|flirty|witty)\b/.test(normalized)) {
+      return { name: "playful", level: explicitLevel ?? 1 };
+    }
+    if (/\b(adoring|lovestruck|tender|caring|devoted|fond)\b/.test(normalized)) {
+      return { name: "affection", level: explicitLevel ?? 1 };
+    }
+    if (/\b(lonely|disappointed|heartbroken|gloomy|melancholy|grieving|homesick|regret)\b/.test(normalized)) {
+      return { name: "sad", level: explicitLevel ?? 1 };
+    }
+    if (/\b(stunned|astonished|gasp|speechless)\b/.test(normalized)) {
+      return { name: "surprised", level: explicitLevel ?? 1 };
+    }
+    if (/\bhorrified\b/.test(normalized)) {
+      return { name: "scared", level: explicitLevel ?? 2 };
+    }
+    if (/\b(alarmed|spooked|frightened)\b/.test(normalized)) {
+      return { name: "scared", level: explicitLevel ?? 1 };
+    }
+    if (/\b(intrigued|fascinated|inquisitive|attentive)\b/.test(normalized)) {
+      return { name: "curious", level: explicitLevel ?? 1 };
+    }
+    if (/\b(baffled|perplexed|lost|bewildered)\b/.test(normalized)) {
+      return { name: "confused", level: explicitLevel ?? 1 };
+    }
+    if (/\b(contemplating|reflecting|deciding|calculating|analyzing)\b/.test(normalized)) {
+      return { name: "thinking", level: explicitLevel ?? 1 };
     }
   }
 
@@ -262,7 +319,7 @@ export function mapDynamicFaceOverrides(
     } else if (pupil === "none") {
       Object.assign(p, { pa: 0, ps: 0, po: 0, hs: 0 });
     } else if (pupil === "normal") {
-      Object.assign(p, { pa: 0.25, ps: 0, po: 0, hs: 0 });
+      Object.assign(p, { pa: 0, ps: 1, po: 1, hs: 0 });
     } else {
       Object.assign(p, { pa: 0, ps: 0, po: 0, hs: 0 });
     }

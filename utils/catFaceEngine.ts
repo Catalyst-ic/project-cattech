@@ -209,7 +209,7 @@ mk('path',{d:'M264 126c0-10 14-10 14 0v8M268 119v-3M271 118v-3M274 119v-3'},X.ha
 mk('path',{d:'M44 146c0 10 14 10 14 0v-6M48 153v3M51 154v3M54 153v3'},X.handsDown);
 mk('path',{d:'M262 146c0 10 14 10 14 0v-6M266 153v3M269 154v3M272 153v3'},X.handsDown);
 const face=q('#face'),gb=q('#ctgb'+id),mo=q('#mo'),mp=q('#mp'),mpo=q('#mpo'),tn=q('#tn');
-let emo='neutral',lv=1,bEmo='neutral',bLv=1,curDyn=null,bDyn=null,curDKey='',P=vec('neutral',1),sTw=null,cTw=null,curDip=1,bl=null,nb=2000,gz={x:0,y:0,tx:0,ty:0,n:0,q:null},pgz={x:0,y:0},mW={none:1},mCur='none',mTw=null,mCurScale=0,lvl=0,spk=0,spkL=null,idle=1,sway=0,curT=0,curMod=0,lisT=0,lisMod=0,thkT=0,thkMod=0,fl=null,ent=null,eo={gx:0,gy:0,fy:0,tl:0,fs:0,sz:0,tc:0,ta:0},idleMs=0,idlePause=0,idleStage='none',stbyPhase='none',stbyT0=0,pwrCb=null,wakeRet=0,napWake=null,yw=null,ywCanc=null,yS={m:0,sz:0,gy:0,fy:0,tl:0,tc:0,bc:0,sq:0,gl:1,trb:0},swS=0,lsg=0,xT='',xSc=0,xOp=0,xTw=null,last=0,raf=0;
+let emo='neutral',lv=1,bEmo='neutral',bLv=1,curDyn=null,bDyn=null,curDKey='',P=vec('neutral',1),sTw=null,cTw=null,curDip=1,bl=null,nb=2000,gz={x:0,y:0,tx:0,ty:0,n:0,q:null},pgz={x:0,y:0},mW={none:1},mCur='none',mTw=null,mCurScale=0,lvl=0,spk=0,spkL=null,idle=1,sway=0,curT=0,curMod=0,lisT=0,lisMod=0,thkT=0,thkMod=0,tmpThk=0,thkMem=null,fl=null,ent=null,eo={gx:0,gy:0,fy:0,tl:0,fs:0,sz:0,tc:0,ta:0},idleSince=performance.now(),idlePause=0,idleStage='none',stbyPhase='none',stbyT0=0,pwrCb=null,wakeRet=0,napWake=null,yw=null,ywCanc=null,ywNext=0,yS={m:0,sz:0,gy:0,fy:0,tl:0,tc:0,bc:0,sq:0,gl:1,trb:0},swS=0,lsg=0,xT='',xSc=0,xOp=0,xTw=null,last=0,raf=0;
 function trigBlink(now){const s=emo=='affection'||emo=='sleepy';bl={t0:now,c:s?380:90,h:s?150:40,o:s?450:150,slow:s?1:0};nb=now+(s?3500:2400)+Math.random()*3500;if(!s&&Math.random()<.15)nb=now+300}
 function startEnt(e,l){const s=ENT[e];if(!s)return;const rm=rmq&&rmq.matches?.5:1;if(e=='neutral'){gz.tx=0;gz.ty=0;gz.q=null;gz.n=performance.now()+900}ent={e,t0:performance.now(),dur:s[0],fn:s[1],a:K[l]*rm,base:{...eo}}}
 function foldMouth(to,w){if(to=='none')return;const n={};for(const k in mW){if(k=='none')continue;const v=mW[k]*(1-w);if(v>1e-4)n[k]=v}if(w>1e-4)n[to]=(n[to]||0)+w;if(!Object.keys(n).length)n[to]=1;mW=n}
@@ -257,12 +257,12 @@ function go(e,l,dyn=null){
   if(wantM=='none'){if(!hasShape){mW={none:1};mCur='none';mTo='none';mSc0=0;mSc1=0}else{mTo='none'}}
   else{if(!hasShape){mW={[wantM]:1};mCur=wantM;mTo=wantM;mSc0=0;mSc1=1}else if(mKeys.length===1&&mKeys[0]===wantM){mCur=wantM}}
   const A={};for(const n in N)A[n]=P[n];
-  const dipAmp=(rmF||!ch)?0:(fast?.06:.12),xEnd=(dyn&&dyn.x!==undefined?dyn.x:E[e].x)||(thkT?'bubble':'');
+  const dipAmp=(rmF||!ch)?0:(fast?.06:.12),xEnd=(dyn&&dyn.x!==undefined?dyn.x:E[e].x)||((!fl&&!spk&&e==='neutral'&&idleStage==='none'&&thkT)?'bubble':'');
   sTw={A,B,t0:now+sDelay,dur:sDur,dipFrom:curDip,dipAmp,ent:ch?{e,l}:null,mTo,mSc0,mSc1,xStart:xT,xStartSc:xSc,xStartOp:xOp,xEnd};
   if(cDur>0)cTw={A:[P.r,P.g,P.b],B:[B.r,B.g,B.b],t0:now+cDelay,dur:cDur};
   else{P.r=B.r;P.g=B.g;P.b=B.b;cTw=null}
 }
-function effSpkNow(){return fl?0:spk}
+function effSpkNow(){return spk}
 function evalYawn(now,t){
   let s={m:0,sz:0,gy:0,fy:0,tl:0,tc:0,bc:0,sq:0,gl:1,trb:0};
   if(yw){
@@ -313,7 +313,7 @@ if(stbyPhase=='entering'){
 if(stbyPhase=='waking'){
   const u=(now-stbyT0)/1000;
   if(u>=.7){
-    stbyPhase='none';face.removeAttribute('opacity');idleMs=0;startEnt('neutral',1);
+    stbyPhase='none';face.removeAttribute('opacity');idleSince=now;ywNext=0;startEnt('neutral',1);
     if(bEmo!='neutral'||bLv!=1||(bDyn&&bDyn.key))wakeRet=now+260;
   }else{
     const p1=sm(u/.16),p2=sm((u-.16)/.22),p3=sm((u-.38)/.32);
@@ -330,25 +330,33 @@ if(stbyPhase=='waking'){
 if(wakeRet&&now>=wakeRet){wakeRet=0;const bDKey=bDyn&&bDyn.key?bDyn.key:'';if(idleStage=='none'&&stbyPhase=='none'&&!fl&&(emo!==bEmo||lv!==bLv||curDKey!==bDKey))go(bEmo,bLv,bDyn)}
 if(fl&&now>=fl.until){fl=null;go(bEmo,bLv,bDyn)}
 if(stbyPhase=='none'&&!fl){
-  if(idlePause||!idle||spk){idleMs=0}
+  if(idlePause||!idle||spk){idleSince=now;ywNext=0}
   else{
-    idleMs+=rawDt;
-    if(idleMs>=IDLE_STANDBY_MS&&idleStage!='standby'){
-      idleStage='standby';stbyPhase='entering';stbyT0=now;yw=null;ywCanc=null;
-    }else if(idleMs>=IDLE_NAP_MS&&idleStage!='nap'&&idleStage!='standby'){
-      cancelYawn(now);idleStage='nap';go('nap',1);
-    }else if(idleMs>=IDLE_YAWN_MS&&idleStage=='none'){
-      if(emo!='neutral'){idleStage='yawnWait';go('neutral',1)}
-      else{idleStage='yawned';if(!spk&&!lisT&&!thkT&&!yw)yw={t0:now}}
+    const idleElapsed=Math.max(0,now-idleSince);
+    if(idleElapsed>=IDLE_STANDBY_MS&&idleStage!='standby'){
+      idleStage='standby';stbyPhase='entering';stbyT0=now;yw=null;ywCanc=null;ywNext=0;tmpThk=0;thkMem=null;
+    }else if(idleElapsed>=IDLE_NAP_MS&&idleStage!='nap'&&idleStage!='standby'){
+      cancelYawn(now);idleStage='nap';ywNext=0;go('nap',1);
+    }else if(idleElapsed>=IDLE_YAWN_MS&&idleStage=='none'){
+      idleStage='yawnWait';
+      if(emo!='neutral')go('neutral',1);
     }
-    if(idleStage=='yawnWait'&&emo=='neutral'&&!sTw&&!cTw){
-      idleStage='yawned';if(!spk&&!lisT&&!thkT&&!yw)yw={t0:now};
+    if(idleStage=='yawnWait'&&idleElapsed<IDLE_NAP_MS){
+      if(emo!='neutral'&&!sTw){go('neutral',1)}
+      else if(!spk&&!thkT&&!fl&&emo=='neutral'&&!sTw&&!cTw&&!yw){
+        idleStage='yawned';yw={t0:now};ywNext=idleElapsed+10000+Math.random()*14000;
+      }
+    }else if(idleStage=='yawned'&&ywNext>0&&idleElapsed>=ywNext&&idleElapsed<IDLE_NAP_MS-1500){
+      if(!yw&&!ywCanc&&!spk&&!thkT&&emo=='neutral'){
+        yw={t0:now};
+        ywNext=idleElapsed+10000+Math.random()*14000;
+      }
     }
   }
 }
 const e=E[emo],k=K[lv],ef=(curDyn&&curDyn.f)?(curDyn.f==='none'?undefined:curDyn.f):e.f;
 const wantCur=(curT&&emo!='nap'&&emo!='sleepy'&&emo!='curious')?1:0;curMod+=(wantCur-curMod)*Math.min(1,dt*10);
-const effSpk=fl?0:spk,canReact=!fl&&!effSpk&&emo=='neutral'&&idleStage=='none',wantThk=canReact&&thkT?1:0,wantLis=canReact&&!wantThk&&lisT?1:0;
+const effSpk=spk,canReact=!fl&&!effSpk&&emo=='neutral'&&idleStage=='none',wantThk=canReact&&thkT?1:0,wantLis=canReact&&!wantThk&&lisT?1:0;
 lisMod=wantLis?Math.min(1,lisMod+dt/.2):Math.max(0,lisMod-dt/.3);thkMod+=(wantThk-thkMod)*Math.min(1,dt*9);
 const lisE=lisMod*lisMod*(3-2*lisMod);
 if(yw&&(effSpk||wantLis||wantThk||fl||emo!='neutral'))cancelYawn(now);
@@ -381,7 +389,7 @@ const gx=P.gx+gz.x*(1-lisE)+dX+sw+eo.gx,gy=P.gy+gz.y*(1-lisE)+dY-8*lisE-20*thkMo
 const pgTx=gx*.45*PUPIL_CFG.gazeGain*(1-lisE),pgTy=(gy+8*lisE)*.45*PUPIL_CFG.gazeGain*(1-lisE),pLag=1-Math.exp(-dt/PUPIL_CFG.lagSec);
 pgz.x+=(pgTx-pgz.x)*pLag;pgz.y+=(pgTy-pgz.y)*pLag;
 const pDrX=mm*(1-lisE)*PUPIL_CFG.drift*Math.sin(t*.93+2.1),pDrY=mm*(1-lisE)*PUPIL_CFG.drift*.7*Math.cos(t*.71+.8);
-const tg=effSpk?(spkL!=null?spkL:(Math.sin(t*11)+Math.sin(t*6.7+1)+2)/4*(.55+.45*Math.random())):0;lvl+=(tg-lvl)*(1-Math.exp(-dt/(tg>lvl?.02:.044)));if(tg===0&&lvl<.01)lvl=0;const op=lvl,vBob=idle&&!fl?lvl:0;
+const tg=effSpk?(spkL!=null?spkL:(Math.sin(t*11)+Math.sin(t*6.7+1)+2)/4*(.55+.45*Math.random())):0;lvl+=(tg-lvl)*(1-Math.exp(-dt/(tg>lvl?.02:.044)));if(tg===0&&lvl<.01)lvl=0;const op=lvl,vBob=idle?lvl:0;
 const baLid=bl&&bl.slow?ba:0,bsq=bl&&!bl.slow?ba:0;
 const col=`rgb(${P.r|0},${P.g|0},${P.b|0})`,
 pDMix=1-PUPIL_CFG.darkMix,pCol=`rgb(${Math.round(P.r*pDMix)},${Math.round(P.g*pDMix)},${Math.round(P.b*pDMix)})`,
@@ -525,20 +533,20 @@ A(face,{opacity:1,transform:`translate(${sx} ${fy}) rotate(${tl} 160 90) transla
 A(gb,{stdDeviation:4*(.8+.3*k)*(emo=='affection'||ef=='pulse'?1+.35*Math.sin(t*10):emo=='angry'?1.5:1)*(1+mm*MICRO_MOTION.glow*Math.sin(t*1.9)+VOICE_BOB.glow*vBob)*ywS.gl})}
 raf=requestAnimationFrame(frame);
 return{
-  setEmotion:(name:string,level=1,dynOpts:Record<string,any>|null=null)=>{if(!E[name])return;const lvl=Math.max(0,Math.min(2,level|0)),nextDKey=dynOpts&&dynOpts.key?dynOpts.key:'',changed=name!==bEmo||lvl!==bLv||nextDKey!==(bDyn&&bDyn.key?bDyn.key:'');bEmo=name;bLv=lvl;bDyn=dynOpts||null;if(fl||wakeRet)return;const now=performance.now();if(stbyPhase!=='none'){if(!changed||name==='nap'||name==='sleepy')return;const wasA=stbyPhase==='asleep';stbyPhase='waking';stbyT0=now;idleStage='none';idleMs=0;yw=null;ywCanc=null;emo='neutral';lv=1;curDyn=null;curDKey='';P=vec('neutral',1);sTw=null;cTw=null;curDip=1;bl=null;pgz={x:0,y:0};mW={none:1};mCur='none';mTw=null;mCurScale=0;xSc=0;xOp=0;xT='';xTw=null;wakeRet=0;if(wasA&&pwrCb)pwrCb(false);return}if(idleStage!=='none'){if(!changed||name==='nap')return;idleStage='none';idleMs=0;cancelYawn(now)}go(bEmo,bLv,bDyn)}, // level 0 soft, 1 normal, 2 strong
-  setSpeaking:v=>{spk=v?1:0},      // mouth moves while Cattech talks
+  setEmotion:(name:string,level=1,dynOpts:Record<string,any>|null=null)=>{if(!E[name])return;const lvl=Math.max(0,Math.min(2,level|0)),nextDKey=dynOpts&&dynOpts.key?dynOpts.key:'',changed=name!==bEmo||lvl!==bLv||nextDKey!==(bDyn&&bDyn.key?bDyn.key:'');bEmo=name;bLv=lvl;bDyn=dynOpts||null;if(stbyPhase!=='none'||fl||wakeRet){tmpThk=0;thkMem=null;return}const now=performance.now();const wasTmp=tmpThk;tmpThk=0;thkMem=null;if(idleStage!=='none'){if(!changed||name==='nap')return;idleStage='none';idleSince=now;ywNext=0;cancelYawn(now)}else if(!changed&&!wasTmp){return}go(bEmo,bLv,bDyn)}, // level 0 soft, 1 normal, 2 strong
+  setSpeaking:v=>{spk=v?1:0;if(spk&&tmpThk){const mem=thkMem;tmpThk=0;thkMem=null;if(stbyPhase==='none'&&!fl){const target=mem||{e:bEmo,l:bLv,d:bDyn};go(target.e,target.l,target.d)}}},      // mouth moves while Cattech talks
   setSpeakLevel:v=>{spkL=v==null?null:Math.max(0,Math.min(1,+v||0))}, // normalized 0..1 audio level or null for random fallback
   setIdle:v=>{idle=v?1:0},         // idle glances / micro-motion / timeline
-  setIdlePause:v=>{idlePause=v?1:0;if(idlePause)idleMs=0}, // pause & hold idle clock at 0
-  markActivity:()=>{if(stbyPhase!='none')return;const now=performance.now();idleMs=0;cancelYawn(now);const bDKey=bDyn&&bDyn.key?bDyn.key:'';if(idleStage=='nap'){idleStage='none';bl={t0:now,c:160,h:90,o:360,slow:1};napWake={t0:now,dur:.75};go(bEmo,bLv,bDyn)}else if(idleStage=='yawnWait'||idleStage=='yawned'){idleStage='none';if(!fl&&(emo!=bEmo||lv!=bLv||curDKey!==bDKey))go(bEmo,bLv,bDyn)}}, // speech wakes yawn/nap and resets idle clock (never wakes standby)
+  setIdlePause:v=>{idlePause=v?1:0;const now=performance.now();idleSince=now;ywNext=0;if(!idlePause||stbyPhase!=='none'||bEmo==='nap')return;cancelYawn(now);const bDKey=bDyn&&bDyn.key?bDyn.key:'';if(idleStage=='nap'){idleStage='none';bl={t0:now,c:160,h:90,o:360,slow:1};napWake={t0:now,dur:.75};go(bEmo,bLv,bDyn)}else if(idleStage=='yawnWait'||idleStage=='yawned'){idleStage='none';if(!fl&&(emo!=bEmo||lv!=bLv||curDKey!==bDKey))go(bEmo,bLv,bDyn)}}, // pause & hold idle clock at 0
+  markActivity:()=>{if(stbyPhase!='none')return;const now=performance.now();idleSince=now;ywNext=0;cancelYawn(now);const bDKey=bDyn&&bDyn.key?bDyn.key:'';if(idleStage=='nap'){idleStage='none';bl={t0:now,c:160,h:90,o:360,slow:1};napWake={t0:now,dur:.75};go(bEmo,bLv,bDyn)}else if(idleStage=='yawnWait'||idleStage=='yawned'){idleStage='none';if(!fl&&(emo!=bEmo||lv!=bLv||curDKey!==bDKey))go(bEmo,bLv,bDyn)}}, // speech wakes yawn/nap and resets idle clock (never wakes standby)
   setMusicSway:v=>{sway=v?1:0},    // head sways while music plays
   setCuriousEyes:v=>{curT=v?1:0},   // gentle curious eye proportion + tilt while speaking a question
   setListening:v=>{lisT=v?1:0},     // reaction: attentive widened centered eyes while listening
-  setThinking:v=>{thkT=v?1:0},      // reaction: thinking glance + thought bubble
-  flash:(name,ms=1200)=>{if(!E[name]||stbyPhase=='asleep'||stbyPhase=='entering')return;const d=Math.max(0,+ms||0);if(!d)return;const now=performance.now();cancelYawn(now);if(idleStage=='nap'||idleStage=='yawnWait'||idleStage=='yawned'){idleStage='none';idleMs=0}fl={name,until:now+d};if(emo!==name||lv!==1||curDKey!=='')go(name,1,null)}, // temporary override reaction (wakes nap, not standby)
-  yawn:()=>{if(stbyPhase=='none'&&idleStage!='nap'&&!fl&&!spk&&!lisT&&!thkT&&emo=='neutral'&&!yw)yw={t0:performance.now()}},
-  wake:()=>{if(stbyPhase!='asleep'&&stbyPhase!='entering')return;const wasA=stbyPhase=='asleep';stbyPhase='waking';stbyT0=performance.now();idleStage='none';idleMs=0;fl=null;yw=null;ywCanc=null;wakeRet=0;emo='neutral';lv=1;curDyn=null;curDKey='';P=vec('neutral',1);sTw=null;cTw=null;curDip=1;bl=null;pgz={x:0,y:0};mW={none:1};mCur='none';mTw=null;mCurScale=0;xSc=0;xOp=0;xT='';xTw=null;if(wasA&&pwrCb)pwrCb(false)},
+  setThinking:v=>{const next=v?1:0;thkT=next;if(next){if(!tmpThk&&stbyPhase==='none'&&!wakeRet&&!spk&&!fl&&emo!=='neutral'&&emo!=='thinking'){thkMem={e:bEmo,l:bLv,d:bDyn};tmpThk=1;go('thinking',1)}}else if(tmpThk){const mem=thkMem;tmpThk=0;thkMem=null;if(stbyPhase==='none'&&!fl){const target=mem||{e:bEmo,l:bLv,d:bDyn};go(target.e,target.l,target.d)}}},      // reaction: thinking glance + thought bubble
+  flash:(name,ms=1200)=>{if(!E[name]||stbyPhase!=='none')return;const d=Math.max(0,+ms||0);if(!d)return;const now=performance.now();tmpThk=0;thkMem=null;cancelYawn(now);if(idleStage=='nap'||idleStage=='yawnWait'||idleStage=='yawned'){idleStage='none';idleSince=now;ywNext=0}fl={name,until:now+d};if(emo!==name||lv!==1||curDKey!=='')go(name,1,null)}, // temporary override reaction (wakes nap, not standby)
+  yawn:()=>{if(stbyPhase=='none'&&idleStage!='nap'&&!fl&&!spk&&!thkT&&emo=='neutral'&&!yw)yw={t0:performance.now()}},
+  wake:()=>{if(stbyPhase!='asleep'&&stbyPhase!='entering')return;const wasA=stbyPhase=='asleep',now=performance.now();stbyPhase='waking';stbyT0=now;idleStage='none';idleSince=now;fl=null;yw=null;ywCanc=null;ywNext=0;tmpThk=0;thkMem=null;wakeRet=0;emo='neutral';lv=1;curDyn=null;curDKey='';P=vec('neutral',1);sTw=null;cTw=null;curDip=1;bl=null;pgz={x:0,y:0};mW={none:1};mCur='none';mTw=null;mCurScale=0;xSc=0;xOp=0;xT='';xTw=null;if(wasA&&pwrCb)pwrCb(false)},
   onPowerChange:cb=>{pwrCb=cb;if(cb)cb(stbyPhase=='asleep');return()=>{if(pwrCb===cb)pwrCb=null}},
-  destroy:()=>{cancelAnimationFrame(raf);raf=0;fl=null;ent=null;sTw=null;cTw=null;mTw=null;xTw=null;yw=null;ywCanc=null;napWake=null;pwrCb=null;while(svg.firstChild)svg.removeChild(svg.firstChild)}
+  destroy:()=>{cancelAnimationFrame(raf);raf=0;fl=null;ent=null;sTw=null;cTw=null;mTw=null;xTw=null;yw=null;ywCanc=null;ywNext=0;tmpThk=0;thkMem=null;napWake=null;pwrCb=null;while(svg.firstChild)svg.removeChild(svg.firstChild)}
 };
 }

@@ -1,6 +1,26 @@
 import { EmoEmotion, DynamicFaceConfig } from "../types";
 import { arrayBufferToBase64 } from "../utils/audioUtils";
 
+const NON_SPEECH_MARKER_REGEX =
+    /<[^>]*(?:no speech|noise|silence|inaudible|pause)[^>]*>|\[[^\]]*(?:no speech|noise|silence|inaudible|pause)[^\]]*\]|\{[^}]*(?:no speech|noise|silence|inaudible|pause)[^}]*\}|\(\s*(?:no speech(?:\s+detected)?|noise|silence|inaudible|pause)\s*\)/gi;
+
+export function sanitizeTranscriptChunk(text: string): string {
+    return text.replace(NON_SPEECH_MARKER_REGEX, "");
+}
+
+export function isStandaloneNoSpeechOutput(text: string): boolean {
+    const trimmed = text.trim();
+    if (!trimmed) return true;
+    return /^(?:no\s+speech(?:\s+detected)?|silence(?:\s+detected)?|inaudible)[.!?\s]*$/i.test(trimmed);
+}
+
+export interface MusicControlResult {
+    status: 'playing' | 'stopped' | 'not_found' | 'superseded' | 'error';
+    title?: string;
+    artist?: string;
+    queueLength?: number;
+}
+
 interface ServiceConfig {
     onAudioData: (buffer: AudioBuffer) => void;
     onInputTranscript?: (text: string) => void;
@@ -23,7 +43,7 @@ interface ServiceConfig {
         mode?: 'original' | 'karaoke';
         start_offset?: number;
         queue?: string[];
-    }) => void;
+    }) => Promise<MusicControlResult | void> | MusicControlResult | void;
     onQueueControl?: (action: 'next' | 'previous' | 'add' | 'clear', songs?: string[]) => void;
     onVideoControl?: (fullscreen: boolean) => void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
@@ -46,10 +66,6 @@ export class GeminiLiveService {
     private currentInputTranscript: string = "";
     private currentTurnTranscript: string = "";
     private conversationSummary: string[] = [];
-
-    // Reconnect phrase tracking
-    private lastReconnectPhrase: string = "";
-    private lastReconnectTime: number = 0;
 
     // Reconnection State
     private isIntentionalDisconnect: boolean = false;
@@ -80,6 +96,12 @@ export class GeminiLiveService {
         emotion: EmoEmotion;
         config: DynamicFaceConfig;
         timerId: ReturnType<typeof setTimeout>;
+    } | null = null;
+    private lastMusicToolStart: {
+        queryKey: string;
+        mode: string;
+        startOffset: number;
+        at: number;
     } | null = null;
 
     constructor(audioContext: AudioContext, config: ServiceConfig) {
@@ -121,8 +143,78 @@ export class GeminiLiveService {
             // Ignore storage errors
         }
 
-        await this.connectToServer(false);
-        this.hasEstablishedInitialSession = true;
+        await this.ensureBridgeReady();
+
+        let lastErr: unknown = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (this.isIntentionalDisconnect || this.isFatalError) {
+                return;
+            }
+            if (attempt > 0) {
+                await this.waitMs(attempt * 500);
+                if (this.isIntentionalDisconnect || this.isFatalError) {
+                    return;
+                }
+            }
+            try {
+                await this.connectToServer(false);
+                if (!this.isIntentionalDisconnect && !this.isFatalError) {
+                    this.hasEstablishedInitialSession = true;
+                }
+                return;
+            } catch (err) {
+                lastErr = err;
+                if (this.isIntentionalDisconnect || this.isFatalError) {
+                    throw err;
+                }
+                console.warn(
+                    `[GeminiService] Initial connection attempt ${attempt + 1} failed:`,
+                    err instanceof Error ? err.message : err
+                );
+            }
+        }
+
+        throw (lastErr instanceof Error ? lastErr : new Error("WebSocket connection failed before session started."));
+    }
+
+    private waitMs(ms: number) {
+        return new Promise<void>(resolve => setTimeout(resolve, ms));
+    }
+
+    private async ensureBridgeReady() {
+        if (typeof fetch !== "function") {
+            return;
+        }
+        for (let attempt = 0; attempt < 4; attempt++) {
+            if (this.isIntentionalDisconnect || this.isFatalError) {
+                return;
+            }
+            try {
+                const res = await fetch("/api/health", {
+                    cache: "no-store",
+                    credentials: "same-origin",
+                    redirect: "manual",
+                });
+                if (res.type === "opaqueredirect" || (res.status >= 300 && res.status < 400)) {
+                    this.isFatalError = true;
+                    throw new Error("Session authorization expired. Please reload the page and tap again.");
+                }
+                const ct = res.headers.get("content-type") || "";
+                if (res.ok && ct.includes("application/json")) {
+                    const data = await res.json().catch(() => null);
+                    if (data && data.ok) {
+                        return;
+                    }
+                }
+            } catch (err) {
+                if (this.isFatalError) {
+                    throw err;
+                }
+            }
+            if (attempt < 3) {
+                await this.waitMs(700);
+            }
+        }
     }
 
     sendAudioChunk(float32Data: Float32Array) {
@@ -254,6 +346,7 @@ export class GeminiLiveService {
         }
 
         this.clearPendingFaceUpdate();
+        this.lastMusicToolStart = null;
         this.hasAudioStartedInTurn = false;
         this.hasSpeechOrTextInTurn = false;
         this.hasToolCallInTurn = false;
@@ -409,15 +502,9 @@ export class GeminiLiveService {
     }
 
     private buildReconnectInstruction(isReconnection: boolean): string {
-        let reconnectPhrase = "";
         let hadPendingInput = false;
         try {
-            reconnectPhrase = isReconnection
-                ? (localStorage.getItem("cattech_reconnect_trigger") || "")
-                : "";
-            if (reconnectPhrase) {
-                localStorage.removeItem("cattech_reconnect_trigger");
-            }
+            localStorage.removeItem("cattech_reconnect_trigger");
             hadPendingInput =
                 isReconnection && (localStorage.getItem("cattech_reconnect_pending_input") === "true");
             localStorage.removeItem("cattech_reconnect_pending_input");
@@ -433,22 +520,7 @@ export class GeminiLiveService {
 Do this NOW before doing anything else.`;
         }
 
-        if (reconnectPhrase) {
-            return `\n\n**URGENT SYSTEM EVENT:** The connection was just restored. You MUST immediately:
-1. Update face to 'sleepy' emotion
-2. Say EXACTLY this phrase: "${reconnectPhrase}"
-3. Then wait for the user to speak. Do NOT repeat your last response—the user already heard it.
-Do this NOW before processing any user input.`;
-        }
-
-        if (isReconnection) {
-            return `\n\n**URGENT SYSTEM EVENT:** The connection was just restored after a brief dropout. You MUST immediately:
-1. Update face to 'happy' emotion
-2. Say something brief like: "I'm back! The wifi gremlins almost got me." or "Connection restored!"
-3. Then wait for the user.
-Do this NOW.`;
-        }
-
+        // Silent background reconnects must stay quiet and wait passively for the user.
         return "";
     }
 
@@ -464,9 +536,19 @@ Do this NOW.`;
             let settled = false;
             let hasRejected = false;
             let hadSocketError = false;
+            let hadOpen = false;
             let fatalErrorMessage = "";
+            let openTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+            const clearOpenTimeout = () => {
+                if (openTimeoutId) {
+                    clearTimeout(openTimeoutId);
+                    openTimeoutId = null;
+                }
+            };
 
             const settleReject = (err: Error) => {
+                clearOpenTimeout();
                 if (!settled) {
                     settled = true;
                     hasRejected = true;
@@ -475,6 +557,7 @@ Do this NOW.`;
             };
 
             const settleResolve = () => {
+                clearOpenTimeout();
                 if (!settled) {
                     settled = true;
                     resolve();
@@ -482,9 +565,24 @@ Do this NOW.`;
             };
 
             try {
-                this.websocket = new WebSocket(url);
+                const ws = new WebSocket(url);
+                this.websocket = ws;
 
-                this.websocket.onopen = () => {
+                openTimeoutId = setTimeout(() => {
+                    if (!hadOpen && !settled) {
+                        hadSocketError = true;
+                        try {
+                            ws.close();
+                        } catch {
+                            // Ignore close errors
+                        }
+                        settleReject(new Error("WebSocket connection timed out before session started."));
+                    }
+                }, 12000);
+
+                ws.onopen = () => {
+                    hadOpen = true;
+                    clearOpenTimeout();
                     console.log("[GeminiWebSocket] Connected to server bridge");
 
                     let storedMemory = "";
@@ -502,37 +600,6 @@ Do this NOW.`;
                         }
                     } catch {
                         // Ignore storage errors
-                    }
-
-                    if (isReconnection) {
-                        const now = Date.now();
-                        if (now - this.lastReconnectTime > 10000) {
-                            this.lastReconnectTime = now;
-
-                            const reconnectPhrases = [
-                                "Oops… I think I dozed off for a second.",
-                                "Yawn… my circuits took a tiny nap.",
-                                "I blinked… sorry, I missed that.",
-                                "Huh… I missed that, I was stretching my wires.",
-                                "Hehe… I spaced out for a moment.",
-                                "Whoa… I think I drifted for a second.",
-                                "Zzz… just woke up from a micro-nap.",
-                                "My bad… I got a little sleepy there.",
-                                "Ah, I blinked too long!",
-                                "Oopsie… my circuits were daydreaming."
-                            ];
-
-                            let availablePhrases = reconnectPhrases.filter(p => p !== this.lastReconnectPhrase);
-                            if (availablePhrases.length === 0) availablePhrases = reconnectPhrases;
-
-                            const phrase = availablePhrases[Math.floor(Math.random() * availablePhrases.length)];
-                            this.lastReconnectPhrase = phrase;
-                            try {
-                                localStorage.setItem("cattech_reconnect_trigger", phrase);
-                            } catch {
-                                // Ignore storage errors
-                            }
-                        }
                     }
 
                     const reconnectInstruction = this.buildReconnectInstruction(isReconnection);
@@ -613,7 +680,8 @@ Do this NOW.`;
                     hadSocketError = true;
                 };
 
-                this.websocket.onclose = (ev) => {
+                ws.onclose = (ev) => {
+                    clearOpenTimeout();
                     console.log(`[GeminiWebSocket] Closed: Code=${ev.code}, Reason=${ev.reason}`);
                     const wasSettled = settled;
                     this.isConnected = false;
@@ -671,7 +739,7 @@ Do this NOW.`;
                         const reason =
                             fatalErrorMessage ||
                             ev.reason ||
-                            (hadSocketError
+                            (hadSocketError || !hadOpen
                                 ? "WebSocket connection failed before session started."
                                 : "Connection closed before session started.");
                         settleReject(new Error(reason));
@@ -791,7 +859,14 @@ Do this NOW.`;
 
         if (data.type === "toolCall" && Array.isArray(data.functionCalls)) {
             this.hasToolCallInTurn = true;
-            for (const fc of data.functionCalls) {
+            let lastStartMusicIdx = -1;
+            for (let i = 0; i < data.functionCalls.length; i++) {
+                if (data.functionCalls[i]?.name === 'start_music_performance') {
+                    lastStartMusicIdx = i;
+                }
+            }
+            for (let fcIdx = 0; fcIdx < data.functionCalls.length; fcIdx++) {
+                const fc = data.functionCalls[fcIdx];
                 try {
                     if (fc.name === 'update_face') {
                         const args = (fc.args || {}) as any;
@@ -957,22 +1032,59 @@ Do this NOW.`;
                         }]);
                     } else if (fc.name === 'start_music_performance') {
                         const args = (fc.args || {}) as any;
+                        if (fcIdx !== lastStartMusicIdx) {
+                            this.sendToolResponse([{
+                                response: { result: { status: "superseded" } },
+                                id: fc.id,
+                                name: fc.name
+                            }]);
+                            continue;
+                        }
+
+                        const rawQuery = typeof args.search_query === 'string' ? args.search_query.trim() : '';
+                        const queryKey = rawQuery.toLowerCase().replace(/\s+/g, ' ');
+                        const mode = args.mode === 'karaoke' ? 'karaoke' : 'original';
+                        const startOffset = typeof args.start_offset === 'number' ? args.start_offset : 0;
+                        const now = Date.now();
+
+                        if (
+                            this.lastMusicToolStart &&
+                            queryKey &&
+                            this.lastMusicToolStart.queryKey === queryKey &&
+                            this.lastMusicToolStart.mode === mode &&
+                            this.lastMusicToolStart.startOffset === startOffset &&
+                            now - this.lastMusicToolStart.at < 2500
+                        ) {
+                            this.sendToolResponse([{
+                                response: { result: { status: "playing" } },
+                                id: fc.id,
+                                name: fc.name
+                            }]);
+                            continue;
+                        }
+
+                        this.lastMusicToolStart = { queryKey, mode, startOffset, at: now };
+
+                        let musicResult: MusicControlResult = { status: "playing" };
                         if (this.config.onMusicControl) {
-                            this.config.onMusicControl('start', {
-                                search_query: args.search_query,
+                            const resolved = await this.config.onMusicControl('start', {
+                                search_query: rawQuery,
                                 tempo: args.tempo || 100,
                                 genre: args.genre || "Pop",
                                 chords: args.chords || ["C", "G", "Am", "F"],
                                 key: args.key || "C Major",
-                                mode: args.mode,
-                                start_offset: args.start_offset || 0,
+                                mode,
+                                start_offset: startOffset,
                                 queue: Array.isArray(args.queue) ? args.queue : undefined
                             });
+                            if (resolved) {
+                                musicResult = resolved;
+                            }
                         }
-                        this.lastAIResponse += ` [Searching Music: ${args.search_query}]`;
+                        this.lastAIResponse += ` [Searching Music: ${rawQuery}]`;
 
                         this.sendToolResponse([{
-                            response: { result: { status: "searching" } },
+                            response: { result: musicResult },
                             id: fc.id,
                             name: fc.name
                         }]);
@@ -1001,8 +1113,9 @@ Do this NOW.`;
                             name: fc.name
                         }]);
                     } else if (fc.name === 'stop_music_performance') {
+                        this.lastMusicToolStart = null;
                         if (this.config.onMusicControl) {
-                            this.config.onMusicControl('stop');
+                            await this.config.onMusicControl('stop');
                         }
                         this.lastAIResponse += ` [Stopped Music]`;
 
@@ -1120,10 +1233,10 @@ Do this NOW.`;
         }
 
         if (data.type === "inputTranscript" && typeof data.text === "string") {
-            const cleanChunk = data.text.replace(/<\s*(?:no speech|noise|silence)\s*>|\{\s*(?:pause|silence)\s*\}/gi, '');
+            const cleanChunk = sanitizeTranscriptChunk(data.text);
             this.currentInputTranscript += cleanChunk;
             const combined = this.currentInputTranscript.trim();
-            if (combined) {
+            if (combined && !isStandaloneNoSpeechOutput(combined)) {
                 this.lastUserInput = combined;
                 this.config.onInputTranscript?.(combined);
             }
@@ -1131,10 +1244,10 @@ Do this NOW.`;
         }
 
         if (data.type === "outputTranscript" && typeof data.text === "string") {
-            const cleanChunk = data.text.replace(/<\s*(?:no speech|noise|silence)\s*>|\{\s*(?:pause|silence)\s*\}/gi, '');
+            const cleanChunk = sanitizeTranscriptChunk(data.text);
             this.currentTurnTranscript += cleanChunk;
             const combined = this.currentTurnTranscript.trim();
-            if (combined) {
+            if (combined && !isStandaloneNoSpeechOutput(combined)) {
                 this.hasSpeechOrTextInTurn = true;
                 this.config.onModelText?.(combined);
             }

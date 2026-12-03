@@ -10,6 +10,7 @@ import {
   parseSyncedLyrics,
   buildLyricsResult,
   clampStartOffset,
+  normalizeMusicQuery,
   MUSIC_SEARCH_CACHE_TTL_MS,
   type MusicSearchCandidate,
   type CachedMusicSearchEntry,
@@ -43,6 +44,8 @@ test("shouldDropMusicTitle drops unwanted variants unless present in query", () 
   assert.equal(shouldDropMusicTitle("Song Reaction", "Song"), true);
   assert.equal(shouldDropMusicTitle("Song Instrumental", "Song"), true);
   assert.equal(shouldDropMusicTitle("Song Cover", "Song"), true);
+  assert.equal(shouldDropMusicTitle("Song 1 Hour Loop", "Song"), true);
+  assert.equal(shouldDropMusicTitle("Best Hits Playlist", "Song"), true);
 
   // Word boundaries prevent false positives on partial matches
   assert.equal(shouldDropMusicTitle("Pearl Jam - Alive (Official Audio)", "Pearl Jam Alive"), false);
@@ -68,6 +71,26 @@ test("rankMusicCandidates filters non-embeddable and dropped titles, ranks +/-10
     ["v4", "v5", "v6", "v1", "v7"]
   );
   assert.equal(ranked.length, 5);
+});
+
+test("rankMusicCandidates rejects unrelated tracks and prefers Topic/Official Audio over long music videos", () => {
+  const candidates: MusicSearchCandidate[] = [
+    { videoId: "short1", title: "Blinding Lights Clip", channel: "Clips", durationSec: 20, thumbnail: "t0", embeddable: true },
+    { videoId: "other1", title: "Save Your Tears", channel: "TheWeekndVEVO", durationSec: 200, thumbnail: "t1", embeddable: true },
+    { videoId: "mv1", title: "The Weeknd - Blinding Lights (Official Video)", channel: "TheWeekndVEVO", durationSec: 263, thumbnail: "t2", embeddable: true },
+    { videoId: "lyric1", title: "The Weeknd - Blinding Lights (Lyrics)", channel: "7clouds", durationSec: 200, thumbnail: "t3", embeddable: true },
+    { videoId: "topic1", title: "Blinding Lights", channel: "The Weeknd - Topic", durationSec: 201, thumbnail: "t4", embeddable: true },
+  ];
+
+  const ranked = rankMusicCandidates(candidates, "Blinding Lights The Weeknd", 200, 4);
+  assert.deepEqual(
+    ranked.map((r) => r.videoId),
+    ["topic1", "lyric1", "mv1"]
+  );
+});
+
+test("normalizeMusicQuery collapses whitespace and casing", () => {
+  assert.equal(normalizeMusicQuery("  Blinding   Lights  The Weeknd "), "blinding lights the weeknd");
 });
 
 test("music search cache keys by lowercase query and expires after 24 hours", () => {

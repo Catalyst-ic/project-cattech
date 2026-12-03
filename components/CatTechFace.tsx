@@ -12,6 +12,7 @@ interface CatTechFaceProps {
 type CatFaceInstance = ReturnType<typeof createCatFace>;
 
 const USER_VOICE_THRESHOLD = 0.1;
+const THINK_GRACE_MS = 1500;
 
 export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
@@ -19,6 +20,9 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
   const lastEmotionRef = useRef<{ name: string; level: number; dynKey: string } | null>(null);
   const prevObstacleRef = useRef<boolean>(false);
   const prevEdgeRef = useRef<boolean>(false);
+  const thinkDelayTimerRef = useRef<number | null>(null);
+  const thinkGraceTimerRef = useRef<number | null>(null);
+  const thinkingActiveRef = useRef<boolean>(false);
   const [isStandby, setIsStandby] = useState(false);
 
   const mappedEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
@@ -59,6 +63,15 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
     }
 
     return () => {
+      if (thinkDelayTimerRef.current !== null) {
+        window.clearTimeout(thinkDelayTimerRef.current);
+        thinkDelayTimerRef.current = null;
+      }
+      if (thinkGraceTimerRef.current !== null) {
+        window.clearTimeout(thinkGraceTimerRef.current);
+        thinkGraceTimerRef.current = null;
+      }
+      thinkingActiveRef.current = false;
       unsubPower();
       face.destroy();
       faceRef.current = null;
@@ -158,20 +171,50 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
     const face = faceRef.current;
     if (!face) return;
 
-    if (!isThinking) {
+    if (isSpeaking) {
+      if (thinkDelayTimerRef.current !== null) {
+        window.clearTimeout(thinkDelayTimerRef.current);
+        thinkDelayTimerRef.current = null;
+      }
+      if (thinkGraceTimerRef.current !== null) {
+        window.clearTimeout(thinkGraceTimerRef.current);
+        thinkGraceTimerRef.current = null;
+      }
+      thinkingActiveRef.current = false;
       face.setThinking(false);
       return;
     }
 
-    const timer = window.setTimeout(() => {
-      faceRef.current?.setThinking(true);
-    }, THINK_DELAY_MS);
+    if (isThinking) {
+      if (thinkGraceTimerRef.current !== null) {
+        window.clearTimeout(thinkGraceTimerRef.current);
+        thinkGraceTimerRef.current = null;
+      }
+      if (thinkDelayTimerRef.current === null && !thinkingActiveRef.current) {
+        thinkDelayTimerRef.current = window.setTimeout(() => {
+          thinkDelayTimerRef.current = null;
+          thinkingActiveRef.current = true;
+          faceRef.current?.setThinking(true);
+        }, THINK_DELAY_MS);
+      }
+      return;
+    }
 
-    return () => {
-      window.clearTimeout(timer);
-      faceRef.current?.setThinking(false);
-    };
-  }, [isThinking]);
+    if (
+      (thinkDelayTimerRef.current !== null || thinkingActiveRef.current) &&
+      thinkGraceTimerRef.current === null
+    ) {
+      thinkGraceTimerRef.current = window.setTimeout(() => {
+        thinkGraceTimerRef.current = null;
+        if (thinkDelayTimerRef.current !== null) {
+          window.clearTimeout(thinkDelayTimerRef.current);
+          thinkDelayTimerRef.current = null;
+        }
+        thinkingActiveRef.current = false;
+        faceRef.current?.setThinking(false);
+      }, THINK_GRACE_MS);
+    }
+  }, [isThinking, isSpeaking]);
 
   useEffect(() => {
     const face = faceRef.current;

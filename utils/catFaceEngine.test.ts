@@ -182,7 +182,19 @@ test('random yawn is removed: neutral stays yawn-free before IDLE_YAWN_MS', (t) 
   face.destroy();
 });
 
-test('idle timeline progresses from non-neutral -> neutral yawn (60s) -> nap (120s) -> standby (180s) and wakes cleanly', (t) => {
+test('idle timeline progresses from non-neutral -> neutral yawn (60s) + random yawns -> nap (120s) -> standby (180s) and wakes cleanly', (t) => {
+  const origRandom = Math.random;
+  const randomSeq = [0.25, 0.75, 0.4, 0.85, 0.99];
+  let rIdx = 0;
+  Math.random = () => {
+    const val = randomSeq[rIdx % randomSeq.length];
+    rIdx += 1;
+    return val;
+  };
+  t.after(() => {
+    Math.random = origRandom;
+  });
+
   const { svg, face, stepMs } = setupHarness(t);
   const powerEvents: boolean[] = [];
   face.onPowerChange((asleep: boolean) => powerEvents.push(asleep));
@@ -211,16 +223,26 @@ test('idle timeline progresses from non-neutral -> neutral yawn (60s) -> nap (12
   }
   assert.equal(sawEggYawn, true, 'should play egg-shaped yawn with tongue after 60s idle');
 
-  // Let yawn finish and confirm it hides and does NOT repeat between 65s and 115s
+  // Let first yawn finish, then track random additional yawns between 65s and 118s
   stepMs(3000, 100);
   assert.equal(Number(mp.getAttribute('opacity') ?? '0'), 0, 'yawn mouth should close to opacity 0');
-  for (let i = 0; i < 20; i++) {
-    stepMs(2000, 200);
-    assert.equal(Number(mp.getAttribute('opacity') ?? '0') > 0 && mp.getAttribute('fill') === '#0b2d38', false, 'yawn must play only once before nap');
+
+  let extraYawnCount = 0;
+  let inYawn = false;
+  for (let elapsed = 0; elapsed < 52000; elapsed += 100) {
+    stepMs(100, 50);
+    const activeYawn = mp.getAttribute('fill') === '#0b2d38' && Number(mp.getAttribute('opacity') ?? '0') > 0;
+    if (activeYawn && !inYawn) {
+      extraYawnCount += 1;
+      inYawn = true;
+    } else if (!activeYawn && inYawn) {
+      inYawn = false;
+    }
   }
+  assert.equal(extraYawnCount >= 2, true, `expected multiple random yawns between 60s and 120s, saw ${extraYawnCount}`);
 
   // Advance past 120s -> enters nap (floating zzz visible)
-  stepMs(20000, 250);
+  stepMs(8000, 250);
   const zzzVisible = ex.children.some((c) => c.tagName === 'text' && c.textContent === 'z' && Number(c.getAttribute('opacity') ?? '0') > 0);
   assert.equal(zzzVisible, true, 'should be in nap with Zzz visible past 120s');
   assert.deepEqual(powerEvents, [false]);
@@ -289,36 +311,112 @@ test('setIdlePause holds idle clock at 0; markActivity and flash wake nap but no
   face.destroy();
 });
 
-test('thinking reaction waits THINK_DELAY_MS (15s) before activating and cancels cleanly if cleared early', (t) => {
+test('thinking reaction waits THINK_DELAY_MS (15s), uses 1500ms grace on flips, and cancels immediately on speaking', (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   t.after(() => t.mock.timers.reset());
 
-  const calls: boolean[] = [];
-  const startThinkingTimer = (setThinking: (v: boolean) => void) => {
-    const id = setTimeout(() => setThinking(true), THINK_DELAY_MS);
-    return () => {
-      clearTimeout(id);
-      setThinking(false);
+  const THINK_GRACE_MS = 1500;
+  const createThinkingController = (setThinking: (v: boolean) => void) => {
+    let delayTimer: ReturnType<typeof setTimeout> | null = null;
+    let graceTimer: ReturnType<typeof setTimeout> | null = null;
+    let active = false;
+
+    const clearAll = () => {
+      if (delayTimer !== null) {
+        clearTimeout(delayTimer);
+        delayTimer = null;
+      }
+      if (graceTimer !== null) {
+        clearTimeout(graceTimer);
+        graceTimer = null;
+      }
+      active = false;
     };
+
+    const update = (isThinking: boolean, isSpeaking: boolean) => {
+      if (isSpeaking) {
+        clearAll();
+        setThinking(false);
+        return;
+      }
+      if (isThinking) {
+        if (graceTimer !== null) {
+          clearTimeout(graceTimer);
+          graceTimer = null;
+        }
+        if (delayTimer === null && !active) {
+          delayTimer = setTimeout(() => {
+            delayTimer = null;
+            active = true;
+            setThinking(true);
+          }, THINK_DELAY_MS);
+        }
+        return;
+      }
+      if ((delayTimer !== null || active) && graceTimer === null) {
+        graceTimer = setTimeout(() => {
+          graceTimer = null;
+          clearAll();
+          setThinking(false);
+        }, THINK_GRACE_MS);
+      }
+    };
+
+    return { update, unmount: clearAll };
   };
 
-  // Case 1: thinking finishes in 14.9s -> setThinking(true) never called
-  const stopEarly = startThinkingTimer((v) => calls.push(v));
-  t.mock.timers.tick(THINK_DELAY_MS - 1);
-  assert.deepEqual(calls, []);
-  stopEarly();
-  t.mock.timers.tick(5000);
-  assert.deepEqual(calls, [false]);
+  // Case 1: Brief off/on flip (< 1500ms) keeps original 15s timer running without restarting
+  const calls1: boolean[] = [];
+  const c1 = createThinkingController((v) => calls1.push(v));
+  c1.update(true, false);
+  t.mock.timers.tick(10000);
+  c1.update(false, false);
+  t.mock.timers.tick(1000); // < 1500ms grace
+  c1.update(true, false);
+  assert.deepEqual(calls1, []);
+  t.mock.timers.tick(3999); // 14999ms from start
+  assert.deepEqual(calls1, []);
+  t.mock.timers.tick(1); // 15000ms from original start!
+  assert.deepEqual(calls1, [true]);
 
-  // Case 2: thinking lasts >= 15s -> setThinking(true) fires right at THINK_DELAY_MS
-  const lateCalls: boolean[] = [];
-  const stopLate = startThinkingTimer((v) => lateCalls.push(v));
-  t.mock.timers.tick(THINK_DELAY_MS - 1);
-  assert.deepEqual(lateCalls, []);
+  // Once active, off -> true within 1500ms keeps thinking active; >= 1500ms turns it off
+  c1.update(false, false);
+  t.mock.timers.tick(1000);
+  c1.update(true, false);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(calls1, [true]);
+  c1.update(false, false);
+  t.mock.timers.tick(1499);
+  assert.deepEqual(calls1, [true]);
   t.mock.timers.tick(1);
-  assert.deepEqual(lateCalls, [true]);
-  stopLate();
-  assert.deepEqual(lateCalls, [true, false]);
+  assert.deepEqual(calls1, [true, false]);
+  c1.unmount();
+
+  // Case 2: Off >= 1500ms before 15s expires clears the 15s timer and calls setThinking(false)
+  const calls2: boolean[] = [];
+  const c2 = createThinkingController((v) => calls2.push(v));
+  c2.update(true, false);
+  t.mock.timers.tick(5000);
+  c2.update(false, false);
+  t.mock.timers.tick(1500);
+  assert.deepEqual(calls2, [false]);
+  t.mock.timers.tick(15000);
+  assert.deepEqual(calls2, [false]);
+  c2.unmount();
+
+  // Case 3: Speaking cancels both timers and calls setThinking(false) immediately
+  const calls3: boolean[] = [];
+  const c3 = createThinkingController((v) => calls3.push(v));
+  c3.update(true, false);
+  t.mock.timers.tick(THINK_DELAY_MS);
+  assert.deepEqual(calls3, [true]);
+  c3.update(false, false); // starts 1500ms grace
+  t.mock.timers.tick(200);
+  c3.update(false, true); // speaking starts -> immediate cancel
+  assert.deepEqual(calls3, [true, false]);
+  t.mock.timers.tick(2000);
+  assert.deepEqual(calls3, [true, false]);
+  c3.unmount();
 });
 
 function parseRgb(str: string | null): [number, number, number] {
@@ -716,6 +814,100 @@ test('all preset and dynamic emotions use the exact same capsule mouth as neutra
 
   face.destroy();
 });
+
+test('non-neutral setThinking(true) temporarily switches to thinking and restores remembered emotion cleanly', (t) => {
+  const { svg, face, stepMs } = setupHarness(t);
+  face.setEmotion('happy', 1);
+  stepMs(1100, 50);
+
+  const ex = svg.querySelector('#ex')!;
+  const mp = svg.querySelector('#mp')!;
+  const bubble = ex.children[6]!;
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0'), 0, 'happy has no thought bubble');
+
+  // Non-neutral thinking switches to 'thinking' emotion (thought bubble visible, smile hidden)
+  face.setThinking(true);
+  stepMs(1000, 50);
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0') > 0.5, true, 'non-neutral setThinking(true) shows thinking emotion bubble');
+  assert.equal(Number(mp.getAttribute('opacity') ?? '0'), 0, 'thinking emotion hides smile mouth');
+
+  // Stopping thinking restores remembered 'happy' emotion
+  face.setThinking(false);
+  stepMs(1000, 50);
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0'), 0, 'stopping thinking removes thought bubble');
+  assert.equal(mp.getAttribute('opacity'), '1', 'stopping thinking restores remembered happy smile');
+
+  // Speaking also ends temporary thinking and switches to remembered emotion + speaking pill
+  face.setThinking(true);
+  stepMs(1000, 50);
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0') > 0.5, true);
+  face.setSpeaking(true);
+  face.setSpeakLevel(0.5);
+  stepMs(1000, 50);
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0'), 0, 'speaking ends temporary thinking bubble');
+  assert.equal(mp.getAttribute('opacity'), '1', 'speaking shows pill mouth');
+  face.setSpeaking(false);
+  face.setThinking(false);
+  stepMs(600, 50);
+
+  // Calling setEmotion('sad') during temporary thinking cancels return to old emotion
+  face.setThinking(true);
+  stepMs(1000, 50);
+  face.setEmotion('sad', 1);
+  stepMs(1000, 50);
+  const sadPath = mp.getAttribute('d');
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0'), 0);
+  face.setThinking(false);
+  stepMs(1000, 50);
+  assert.equal(mp.getAttribute('d'), sadPath, 'must stay on new sad emotion instead of jumping back to happy');
+
+  face.destroy();
+});
+
+test('flash keeps speaking mouth, speech-level animation, and voice bob active while non-speaking flash keeps O mouth', (t) => {
+  const { svg, face, stepMs } = setupHarness(t);
+  face.setIdle(true);
+  face.setEmotion('happy', 1);
+  stepMs(1000, 50);
+
+  const mp = svg.querySelector('#mp')!;
+  const faceG = svg.querySelector('#face')!;
+
+  // Start speaking on neutral and let transition settle to capture pill path at level 0.7
+  face.setEmotion('neutral', 1);
+  stepMs(1000, 50);
+  face.setSpeaking(true);
+  face.setSpeakLevel(0.7);
+  stepMs(400, 50);
+  const speakingPillD = mp.getAttribute('d');
+  const speakingSw = Number(mp.getAttribute('stroke-width'));
+
+  // Trigger obstacle flash while speaking -> mouth must stay speaking pill & voice bob keeps #face moving
+  face.flash('surprised', 1200);
+  stepMs(400, 50);
+  assert.equal(mp.getAttribute('d'), speakingPillD, 'flash while speaking must keep pill mouth');
+  assert.ok(Math.abs(Number(mp.getAttribute('stroke-width')) - speakingSw) < 0.05, 'flash while speaking must keep speech stroke-width');
+  assert.equal(mp.getAttribute('fill'), 'none', 'speaking pill during flash has fill none instead of surprised O fill');
+
+  // Verify voice bob responds to speakLevel changes during active flash
+  const t1 = faceG.getAttribute('transform');
+  face.setSpeakLevel(0);
+  stepMs(300, 50);
+  const t0 = faceG.getAttribute('transform');
+  assert.notEqual(t1, t0, 'voice bob and glow continue responding to speakLevel during flash');
+
+  // Finish flash, then flash while NOT speaking -> keeps surprised round O mouth (stroke-width ~3, curved path)
+  stepMs(1000, 50);
+  face.setSpeaking(false);
+  stepMs(500, 50);
+  face.flash('surprised', 1200);
+  stepMs(500, 50);
+  assert.ok(Math.abs(Number(mp.getAttribute('stroke-width')) - 3) < 0.05, 'non-speaking flash keeps surprised round O stroke-width');
+  assert.notEqual(mp.getAttribute('d'), speakingPillD, 'non-speaking flash uses surprised round O path instead of speaking pill');
+
+  face.destroy();
+});
+
 
 
 

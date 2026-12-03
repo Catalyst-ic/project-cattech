@@ -26,7 +26,77 @@ const DROPPED_TITLE_TERMS = [
   "slowed",
   "sped up",
   "nightcore",
+  "1 hour",
+  "hour loop",
+  "full album",
+  "playlist",
+  "mashup",
+  "parody",
+  "tutorial",
+  "shorts",
+  "teaser",
+  "trailer",
+  "behind the scenes",
+  "interview",
 ] as const;
+
+const QUERY_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "and",
+  "by",
+  "feat",
+  "ft",
+  "in",
+  "music",
+  "of",
+  "on",
+  "play",
+  "song",
+  "the",
+  "to",
+  "track",
+  "version",
+  "video",
+  "with",
+]);
+
+export function normalizeMusicQuery(query: string): string {
+  return query.trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function extractQueryTokens(query: string): string[] {
+  const normalized = query
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .split(/\s+/)
+    .filter(Boolean);
+
+  const meaningful = normalized.filter(
+    (token) => token.length >= 2 && !QUERY_STOP_WORDS.has(token)
+  );
+  return meaningful.length > 0 ? Array.from(new Set(meaningful)) : Array.from(new Set(normalized));
+}
+
+function countTokenMatches(candidate: MusicSearchCandidate, tokens: string[]): number {
+  if (tokens.length === 0) return 0;
+  const haystack = `${candidate.title} ${candidate.channel}`
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ");
+  let matches = 0;
+  for (const token of tokens) {
+    if (haystack.includes(token)) {
+      matches += 1;
+    }
+  }
+  return matches;
+}
+
+function isPreferredAudioSource(candidate: MusicSearchCandidate): boolean {
+  const titleLower = candidate.title.toLowerCase();
+  const channelLower = candidate.channel.toLowerCase();
+  return /\s-\s*topic$/i.test(channelLower) || /\bofficial\s+audio\b/.test(titleLower);
+}
 
 export function parseIso8601Duration(iso: string | undefined | null): number {
   if (!iso || typeof iso !== "string") return 0;
@@ -60,19 +130,57 @@ export function rankMusicCandidates(
   lrclibDurationSec: number | null | undefined,
   maxResults = 5
 ): MusicSearchResultItem[] {
-  const filtered = candidates.filter(
+  const baseFiltered = candidates.filter(
     (item) => item.embeddable !== false && !shouldDropMusicTitle(item.title, query)
   );
 
   const hasValidLrclibDuration =
     typeof lrclibDurationSec === "number" && Number.isFinite(lrclibDurationSec) && lrclibDurationSec > 0;
 
+  const minReasonableSec = hasValidLrclibDuration && lrclibDurationSec < 45 ? 10 : 45;
+  const maxReasonableSec = hasValidLrclibDuration && lrclibDurationSec > 900 ? lrclibDurationSec + 180 : 900;
+
+  const durationSane = baseFiltered.filter(
+    (item) =>
+      item.durationSec <= 0 ||
+      (item.durationSec >= minReasonableSec && item.durationSec <= maxReasonableSec)
+  );
+  const filtered = durationSane.length > 0 ? durationSane : baseFiltered;
+
+  const queryTokens = extractQueryTokens(query);
+  let relevant = filtered;
+  if (queryTokens.length > 0) {
+    const scored = filtered.map((item, index) => ({
+      item,
+      index,
+      matches: countTokenMatches(item, queryTokens),
+    }));
+    const bestMatchCount = scored.reduce((max, entry) => Math.max(max, entry.matches), 0);
+    if (bestMatchCount > 0) {
+      // Exclude zero-match random videos whenever at least one real match exists
+      const minAcceptedMatches =
+        bestMatchCount === queryTokens.length && queryTokens.length >= 2
+          ? Math.max(1, queryTokens.length - 1)
+          : 1;
+      const matched = scored.filter((entry) => entry.matches >= minAcceptedMatches);
+      matched.sort((a, b) => b.matches - a.matches || a.index - b.index);
+      relevant = matched.map((entry) => entry.item);
+    }
+  }
+
+  const orderWithPreferredAudio = (items: MusicSearchCandidate[]): MusicSearchCandidate[] => [
+    ...items.filter((item) => isPreferredAudioSource(item)),
+    ...items.filter((item) => !isPreferredAudioSource(item)),
+  ];
+
   const ordered = hasValidLrclibDuration
     ? [
-        ...filtered.filter((item) => Math.abs(item.durationSec - lrclibDurationSec) <= 10),
-        ...filtered.filter((item) => Math.abs(item.durationSec - lrclibDurationSec) > 10),
+        ...orderWithPreferredAudio(
+          relevant.filter((item) => Math.abs(item.durationSec - lrclibDurationSec) <= 10)
+        ),
+        ...relevant.filter((item) => Math.abs(item.durationSec - lrclibDurationSec) > 10),
       ]
-    : filtered;
+    : orderWithPreferredAudio(relevant);
 
   return ordered.slice(0, maxResults).map(({ videoId, title, channel, durationSec, thumbnail }) => ({
     videoId,
