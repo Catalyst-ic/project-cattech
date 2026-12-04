@@ -34,7 +34,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
   const isListening = Boolean(state.isListening);
   const isThinking = Boolean(state.isThinking);
   const isMoving = Boolean(state.isMoving);
-  const isIdlePaused = !state.isConnected || isThinking || isMusicActive || isMoving || state.emotion === 'nap';
+  const isIdlePaused = !state.isConnected || isThinking || isListening || isMusicActive || isMoving || state.emotion === 'nap';
   const volumeLevel = state.volumeLevel ?? 0;
   const obstacleDetected = Boolean(state.obstacleDetected);
   const edgeDetected = Boolean(state.edgeDetected);
@@ -57,8 +57,8 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
     face.setCuriousEyes(Boolean(state.isQuestioning));
     face.setListening(Boolean(state.isListening));
     face.setThinking(false);
-    face.setIdlePause(Boolean(!state.isConnected || state.isThinking || state.musicState?.isActive || state.isMoving || state.emotion === 'nap'));
-    if (state.isSpeaking || (state.volumeLevel ?? 0) > USER_VOICE_THRESHOLD) {
+    face.setIdlePause(Boolean(!state.isConnected || state.isThinking || state.isListening || state.musicState?.isActive || state.isMoving || state.emotion === 'nap'));
+    if (state.isSpeaking || state.isListening || (state.volumeLevel ?? 0) > USER_VOICE_THRESHOLD) {
       face.markActivity();
     }
 
@@ -165,13 +165,16 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
     const face = faceRef.current;
     if (!face) return;
     face.setListening(isListening);
+    if (isListening) {
+      face.markActivity();
+    }
   }, [isListening]);
 
   useEffect(() => {
     const face = faceRef.current;
     if (!face) return;
 
-    if (isSpeaking) {
+    if (isSpeaking || isMusicActive) {
       if (thinkDelayTimerRef.current !== null) {
         window.clearTimeout(thinkDelayTimerRef.current);
         thinkDelayTimerRef.current = null;
@@ -214,7 +217,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
         faceRef.current?.setThinking(false);
       }, THINK_GRACE_MS);
     }
-  }, [isThinking, isSpeaking]);
+  }, [isThinking, isSpeaking, isMusicActive]);
 
   useEffect(() => {
     const face = faceRef.current;

@@ -2,16 +2,47 @@ import { EmoEmotion, DynamicFaceConfig } from "../types";
 import { arrayBufferToBase64 } from "../utils/audioUtils";
 
 const NON_SPEECH_MARKER_REGEX =
-    /<[^>]*(?:no speech|noise|silence|inaudible|pause)[^>]*>|\[[^\]]*(?:no speech|noise|silence|inaudible|pause)[^\]]*\]|\{[^}]*(?:no speech|noise|silence|inaudible|pause)[^}]*\}|\(\s*(?:no speech(?:\s+detected)?|noise|silence|inaudible|pause)\s*\)/gi;
+    /<[^>]*(?:no\s+speech|no\s+audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^>]*>|\[[^\]]*(?:no\s+speech|no\s+audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^\]]*\]|\{[^}]*(?:no\s+speech|no\s+audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^}]*\}|\(\s*(?:no\s+speech(?:\s+detected)?|no\s+audio|noise|silence(?:\s+detected)?|inaudible|unintelligible|pause|background\s+(?:noise|music)|music|static|cough|sigh|breath|thinking|thought)\s*\)/gi;
+
+const THOUGHT_HEADING_REGEX = /(?:^|\n)\s*\*\*[^*\n]{2,100}\*\*\s*(?:\n|$)/g;
 
 export function sanitizeTranscriptChunk(text: string): string {
-    return text.replace(NON_SPEECH_MARKER_REGEX, "");
+    return text
+        .replace(NON_SPEECH_MARKER_REGEX, "")
+        .replace(THOUGHT_HEADING_REGEX, " ");
+}
+
+function stripIncompleteStreamingMarker(text: string): string {
+    return sanitizeTranscriptChunk(text).replace(/(?:<|\[|\{|\()[^>\}\)\]\n]{0,40}$/g, "");
+}
+
+function isPendingNonSpeechPrefix(text: string): boolean {
+    const t = text.trim().toLowerCase();
+    if (!t) return true;
+    const candidates = [
+        "no",
+        "no speech",
+        "no speech detected",
+        "no audio",
+        "no user speech",
+        "silence",
+        "silence detected",
+        "inaudible",
+        "unintelligible",
+        "background",
+        "background noise",
+        "background music",
+        "ambient noise",
+        "nothing",
+        "nothing said",
+    ];
+    return candidates.some((c) => c === t || (t.length >= 2 && c.startsWith(t)));
 }
 
 export function isStandaloneNoSpeechOutput(text: string): boolean {
-    const trimmed = text.trim();
+    const trimmed = sanitizeTranscriptChunk(text).trim();
     if (!trimmed) return true;
-    return /^(?:no\s+speech(?:\s+detected)?|silence(?:\s+detected)?|inaudible)[.!?\s]*$/i.test(trimmed);
+    return /^(?:no\s+(?:speech|audio|user\s+speech)(?:\s+detected)?|silence(?:\s+detected)?|background\s+(?:noise|music|sound)|ambient\s+noise|inaudible|unintelligible|nothing\s+(?:said|heard))[.!?,:\s]*$/i.test(trimmed);
 }
 
 export interface MusicControlResult {
@@ -91,6 +122,8 @@ export class GeminiLiveService {
     private hasAudioStartedInTurn: boolean = false;
     private hasSpeechOrTextInTurn: boolean = false;
     private hasToolCallInTurn: boolean = false;
+    private suppressDuplicateTurn: boolean = false;
+    private lastCompletedAiTurn: { normalized: string; at: number; hadNewInputAfter: boolean } | null = null;
     private cancelledToolCallIds: Set<string> = new Set();
     private pendingFaceUpdate: {
         emotion: EmoEmotion;
@@ -123,6 +156,8 @@ export class GeminiLiveService {
         this.currentTurnTranscript = "";
         this.hasSpeechOrTextInTurn = false;
         this.hasToolCallInTurn = false;
+        this.suppressDuplicateTurn = false;
+        this.lastCompletedAiTurn = null;
 
         if (this.reconnectTimeoutId) {
             clearTimeout(this.reconnectTimeoutId);
@@ -262,6 +297,9 @@ export class GeminiLiveService {
     }
 
     sendText(text: string) {
+        if (this.lastCompletedAiTurn) {
+            this.lastCompletedAiTurn.hadNewInputAfter = true;
+        }
         const msg = {
             type: "text",
             text,
@@ -280,6 +318,9 @@ export class GeminiLiveService {
             return;
         }
 
+        if (this.lastCompletedAiTurn) {
+            this.lastCompletedAiTurn.hadNewInputAfter = true;
+        }
         this.lastUserInput = transcript;
         this.lastInputTime = Date.now();
         this.isProcessingInput = true;
@@ -351,6 +392,8 @@ export class GeminiLiveService {
         this.hasSpeechOrTextInTurn = false;
         this.hasToolCallInTurn = false;
         this.isInThinkingState = false;
+        this.suppressDuplicateTurn = false;
+        this.lastCompletedAiTurn = null;
 
         if (this.websocket) {
             this.websocket.onopen = null;
@@ -642,6 +685,13 @@ Do this NOW before doing anything else.`;
                             settleResolve();
                             return;
                         }
+                        if (parsed?.type === "toolCallCancellation" && Array.isArray(parsed.ids)) {
+                            for (const id of parsed.ids) {
+                                if (typeof id === "string") {
+                                    this.cancelledToolCallIds.add(id);
+                                }
+                            }
+                        }
                         if (parsed?.type === "closed") {
                             return;
                         }
@@ -729,6 +779,8 @@ Do this NOW before doing anything else.`;
                     this.hasSpeechOrTextInTurn = false;
                     this.hasToolCallInTurn = false;
                     this.isInThinkingState = false;
+                    this.suppressDuplicateTurn = false;
+                    this.lastCompletedAiTurn = null;
                     this.websocket = null;
 
                     if (!wasSettled) {
@@ -859,6 +911,7 @@ Do this NOW before doing anything else.`;
 
         if (data.type === "toolCall" && Array.isArray(data.functionCalls)) {
             this.hasToolCallInTurn = true;
+            const toolResponses: Array<{ id?: string; name?: string; response: Record<string, unknown> }> = [];
             let lastStartMusicIdx = -1;
             for (let i = 0; i < data.functionCalls.length; i++) {
                 if (data.functionCalls[i]?.name === 'start_music_performance') {
@@ -867,6 +920,9 @@ Do this NOW before doing anything else.`;
             }
             for (let fcIdx = 0; fcIdx < data.functionCalls.length; fcIdx++) {
                 const fc = data.functionCalls[fcIdx];
+                if (typeof fc?.id === "string" && this.cancelledToolCallIds.has(fc.id)) {
+                    continue;
+                }
                 try {
                     if (fc.name === 'update_face') {
                         const args = (fc.args || {}) as any;
@@ -925,15 +981,15 @@ Do this NOW before doing anything else.`;
                             }
                         }
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: "ok" } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'enter_nap_mode') {
                         this.config.onFaceUpdate(EmoEmotion.NAP, { label: "NAPPING", animation: 'breathe' });
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: {
                                 result: {
                                     status: "entered_nap_mode",
@@ -942,7 +998,7 @@ Do this NOW before doing anything else.`;
                             },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'remember') {
                         const args = (fc.args || {}) as any;
                         if (args.fact) {
@@ -961,11 +1017,11 @@ Do this NOW before doing anything else.`;
 
                         this.lastAIResponse += ` [Remembered: ${args.fact}]`;
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: "stored" } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'control_robot') {
                         const args = (fc.args || {}) as any;
                         console.log("[GeminiService] Robot Control:", args);
@@ -976,11 +1032,11 @@ Do this NOW before doing anything else.`;
 
                         this.lastAIResponse += ` [Robot moved: ${args.action}]`;
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: "executed" } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'mute_microphone') {
                         if (this.config.onToggleMute) {
                             this.config.onToggleMute(true);
@@ -988,11 +1044,11 @@ Do this NOW before doing anything else.`;
 
                         this.lastAIResponse += ` [Muted microphone]`;
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: "muted" } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'toggle_camera') {
                         const args = (fc.args || {}) as any;
                         if (this.config.onToggleCamera) {
@@ -1001,11 +1057,11 @@ Do this NOW before doing anything else.`;
 
                         this.lastAIResponse += ` [Camera ${args.active ? 'ON' : 'OFF'}]`;
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: "ok" } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'find_song_timestamps') {
                         const args = (fc.args || {}) as any;
                         const songQuery = typeof args.song === 'string' ? args.song.trim() : '';
@@ -1025,19 +1081,19 @@ Do this NOW before doing anything else.`;
                             }
                         }
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: lyricsResult },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'start_music_performance') {
                         const args = (fc.args || {}) as any;
                         if (fcIdx !== lastStartMusicIdx) {
-                            this.sendToolResponse([{
+                            toolResponses.push({
                                 response: { result: { status: "superseded" } },
                                 id: fc.id,
                                 name: fc.name
-                            }]);
+                            });
                             continue;
                         }
 
@@ -1055,11 +1111,11 @@ Do this NOW before doing anything else.`;
                             this.lastMusicToolStart.startOffset === startOffset &&
                             now - this.lastMusicToolStart.at < 2500
                         ) {
-                            this.sendToolResponse([{
+                            toolResponses.push({
                                 response: { result: { status: "playing" } },
                                 id: fc.id,
                                 name: fc.name
-                            }]);
+                            });
                             continue;
                         }
 
@@ -1083,11 +1139,11 @@ Do this NOW before doing anything else.`;
                         }
                         this.lastAIResponse += ` [Searching Music: ${rawQuery}]`;
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: musicResult },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'music_queue_control') {
                         const args = (fc.args || {}) as any;
                         if (this.config.onQueueControl) {
@@ -1096,22 +1152,22 @@ Do this NOW before doing anything else.`;
                                 Array.isArray(args.songs) ? args.songs : undefined
                             );
                         }
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: 'ok' } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'music_video_control') {
                         const args = (fc.args || {}) as any;
                         const fullscreen = Boolean(args.fullscreen);
                         if (this.config.onVideoControl) {
                             this.config.onVideoControl(fullscreen);
                         }
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: 'ok', fullscreen } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'stop_music_performance') {
                         this.lastMusicToolStart = null;
                         if (this.config.onMusicControl) {
@@ -1119,11 +1175,11 @@ Do this NOW before doing anything else.`;
                         }
                         this.lastAIResponse += ` [Stopped Music]`;
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: "stopped" } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else if (fc.name === 'check_edge_sensors') {
                         const args = (fc.args || {}) as any;
                         console.log("[GeminiService] Edge Check:", args.direction);
@@ -1145,7 +1201,7 @@ Do this NOW before doing anything else.`;
 
                         this.lastAIResponse += ` [Edge check: ${args.direction}, detected: ${edgeResult.detected}]`;
 
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: {
                                 result: {
                                     status: "checked",
@@ -1160,22 +1216,25 @@ Do this NOW before doing anything else.`;
                             },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     } else {
-                        this.sendToolResponse([{
+                        toolResponses.push({
                             response: { result: { status: "ignored" } },
                             id: fc.id,
                             name: fc.name
-                        }]);
+                        });
                     }
                 } catch (toolErr: any) {
                     console.error(`[GeminiService] Tool error (${fc?.name}):`, toolErr);
-                    this.sendToolResponse([{
+                    toolResponses.push({
                         response: { result: { status: "error", message: toolErr?.message || "Tool execution failed" } },
                         id: fc.id,
                         name: fc.name
-                    }]);
+                    });
                 }
+            }
+            if (toolResponses.length > 0) {
+                this.sendToolResponse(toolResponses);
             }
             return;
         }
@@ -1191,6 +1250,9 @@ Do this NOW before doing anything else.`;
         }
 
         if (data.type === "audio" && typeof data.data === "string" && data.data.length > 0) {
+            if (this.suppressDuplicateTurn) {
+                return;
+            }
             try {
                 const normalizedBase64 = data.data.replace(/-/g, '+').replace(/_/g, '/');
                 const binaryString = atob(normalizedBase64);
@@ -1202,7 +1264,7 @@ Do this NOW before doing anything else.`;
                 }
 
                 const audioBuffer = await this.decodeAudioData(bytes);
-                if (!audioBuffer) return;
+                if (!audioBuffer || this.suppressDuplicateTurn) return;
 
                 this.hasAudioStartedInTurn = true;
                 this.hasSpeechOrTextInTurn = true;
@@ -1225,32 +1287,68 @@ Do this NOW before doing anything else.`;
             return;
         }
 
-        if (data.type === "text" && typeof data.text === "string" && data.text.trim()) {
+        if (data.type === "text" && typeof data.text === "string") {
+            const cleanText = sanitizeTranscriptChunk(data.text).trim();
+            if (!cleanText || isStandaloneNoSpeechOutput(cleanText) || /^\*\*[^*\n]+\*\*/.test(data.text.trim())) {
+                return;
+            }
+            if (this.suppressDuplicateTurn) {
+                return;
+            }
             this.hasSpeechOrTextInTurn = true;
-            this.lastAIResponse = data.text.trim();
+            this.lastAIResponse = cleanText;
             this.config.onModelText?.(this.lastAIResponse);
             return;
         }
 
         if (data.type === "inputTranscript" && typeof data.text === "string") {
-            const cleanChunk = sanitizeTranscriptChunk(data.text);
-            this.currentInputTranscript += cleanChunk;
-            const combined = this.currentInputTranscript.trim();
-            if (combined && !isStandaloneNoSpeechOutput(combined)) {
-                this.lastUserInput = combined;
-                this.config.onInputTranscript?.(combined);
+            this.currentInputTranscript += data.text;
+            const cleaned = sanitizeTranscriptChunk(this.currentInputTranscript).trim();
+            if (cleaned && !isStandaloneNoSpeechOutput(cleaned) && !isPendingNonSpeechPrefix(cleaned)) {
+                if (this.lastCompletedAiTurn) {
+                    this.lastCompletedAiTurn.hadNewInputAfter = true;
+                }
+                this.lastUserInput = cleaned;
+                this.config.onInputTranscript?.(cleaned);
             }
             return;
         }
 
         if (data.type === "outputTranscript" && typeof data.text === "string") {
-            const cleanChunk = sanitizeTranscriptChunk(data.text);
-            this.currentTurnTranscript += cleanChunk;
-            const combined = this.currentTurnTranscript.trim();
-            if (combined && !isStandaloneNoSpeechOutput(combined)) {
-                this.hasSpeechOrTextInTurn = true;
-                this.config.onModelText?.(combined);
+            this.currentTurnTranscript += data.text;
+            if (this.suppressDuplicateTurn) {
+                return;
             }
+            const cleanedForDisplay = stripIncompleteStreamingMarker(this.currentTurnTranscript).trim();
+            if (!cleanedForDisplay || isStandaloneNoSpeechOutput(cleanedForDisplay)) {
+                if (this.hasSpeechOrTextInTurn) {
+                    this.config.onModelText?.("");
+                }
+                return;
+            }
+            if (isPendingNonSpeechPrefix(cleanedForDisplay)) {
+                return;
+            }
+
+            const normalizedPrefix = cleanedForDisplay.toLowerCase().replace(/\s+/g, " ");
+            if (
+                this.lastCompletedAiTurn &&
+                !this.lastCompletedAiTurn.hadNewInputAfter &&
+                Date.now() - this.lastCompletedAiTurn.at < 8000 &&
+                normalizedPrefix.length >= 24 &&
+                (this.lastCompletedAiTurn.normalized.startsWith(normalizedPrefix) ||
+                    normalizedPrefix.startsWith(this.lastCompletedAiTurn.normalized))
+            ) {
+                this.suppressDuplicateTurn = true;
+                this.clearPendingFaceUpdate();
+                this.config.onModelText?.("");
+                this.config.onInterrupted();
+                console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
+                return;
+            }
+
+            this.hasSpeechOrTextInTurn = true;
+            this.config.onModelText?.(cleanedForDisplay);
             return;
         }
 
@@ -1261,15 +1359,29 @@ Do this NOW before doing anything else.`;
             this.hasSpeechOrTextInTurn = false;
             this.hasToolCallInTurn = false;
             this.isInThinkingState = false;
+            this.suppressDuplicateTurn = false;
             this.clearPendingFaceUpdate();
             this.config.onInterrupted();
             return;
         }
 
         if (data.type === "turnComplete") {
+            if (this.suppressDuplicateTurn) {
+                this.suppressDuplicateTurn = false;
+                this.hasAudioStartedInTurn = false;
+                this.hasSpeechOrTextInTurn = false;
+                this.hasToolCallInTurn = false;
+                this.currentTurnTranscript = "";
+                this.lastAIResponse = "";
+                this.isProcessingInput = false;
+                this.config.onTurnComplete();
+                return;
+            }
             this.flushPendingFaceUpdate();
             this.hasAudioStartedInTurn = false;
-            const spokenTranscript = this.currentTurnTranscript.trim();
+            const rawTranscript = this.currentTurnTranscript;
+            const sanitizedFinal = sanitizeTranscriptChunk(rawTranscript).trim();
+            const spokenTranscript = isStandaloneNoSpeechOutput(sanitizedFinal) ? "" : sanitizedFinal;
             const isToolOnlySubTurn = this.hasToolCallInTurn && !this.hasSpeechOrTextInTurn && !spokenTranscript;
             this.hasToolCallInTurn = false;
             this.hasSpeechOrTextInTurn = false;
@@ -1292,6 +1404,11 @@ Do this NOW before doing anything else.`;
                 } else {
                     this.lastAIResponse = `${this.lastAIResponse.trim()} ${spokenTranscript}`;
                 }
+                this.lastCompletedAiTurn = {
+                    normalized: spokenTranscript.toLowerCase().replace(/\s+/g, " "),
+                    at: Date.now(),
+                    hadNewInputAfter: false,
+                };
             }
             this.currentInputTranscript = "";
 

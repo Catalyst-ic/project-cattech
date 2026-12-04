@@ -3,7 +3,7 @@ import { CatTechFace } from './components/CatTechFace';
 import { GeminiLiveService, type MusicControlResult } from './services/geminiLiveService';
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem } from './types';
 import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle } from 'lucide-react';
-import { downsampleBuffer } from './utils/audioUtils';
+import { analyzeVoiceBand, createVadState, downsampleBuffer, evaluateVoiceActivity, resetVadState } from './utils/audioUtils';
 import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
 import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack } from './services/musicSearchService';
@@ -241,9 +241,11 @@ const App: React.FC = () => {
   const SILENCE_TIMEOUT = 3000;
   const TURN_END_SILENCE_MS = 1100;
   const ECHO_TAIL_GUARD_MS = 900;
-  const SPEECH_START_DEBOUNCE = 150;
+  const SPEECH_START_DEBOUNCE = 40;
   const speechStartTimeRef = useRef<number>(0);
-  const noiseFloorRef = useRef<number>(0.01);
+  const noiseFloorRef = useRef<number>(0.006);
+  const peakRmsSinceUpdateRef = useRef<number>(0);
+  const vadStateRef = useRef(createVadState());
   const preRollAudioRef = useRef<Float32Array[]>([]);
   const isStreamingAudioTurnRef = useRef<boolean>(false);
 
@@ -256,6 +258,15 @@ const App: React.FC = () => {
 
   useEffect(() => {
     isMicMutedRef.current = isMicMuted;
+    if (isMicMuted) {
+      speechStartTimeRef.current = 0;
+      isUserSpeakingRef.current = false;
+      wasUserSpeakingRef.current = false;
+      setEmoState(prev => {
+        if (!prev.isListening && !prev.isThinking && prev.volumeLevel === 0) return prev;
+        return { ...prev, isListening: false, isThinking: false, volumeLevel: 0 };
+      });
+    }
   }, [isMicMuted]);
 
   useEffect(() => {
@@ -674,7 +685,7 @@ const App: React.FC = () => {
           isSpeaking: false,
           isThinking: false,
           isQuestioning: false,
-          isListening: options?.resumeListening ?? reason !== 'stop'
+          isListening: options?.resumeListening ?? isUserSpeakingRef.current
         };
       });
     },
@@ -832,7 +843,7 @@ const App: React.FC = () => {
       if (audioSourcesRef.current.length === 0) {
         isAISpeakingRef.current = false;
         logSpeakingChange(false, 'stop');
-        setEmoState(prev => ({ ...prev, isSpeaking: false, isThinking: false, isListening: true }));
+        setEmoState(prev => ({ ...prev, isSpeaking: false, isThinking: false, isListening: false }));
       }
       return;
     }
@@ -990,7 +1001,7 @@ const App: React.FC = () => {
     clearActivePlaybackState(reason, {
       stopSources: true,
       keepCooldownMs: 250,
-      resumeListening: reason === 'interrupt'
+      resumeListening: false
     });
   }, [clearActivePlaybackState, clearEmotionSettleTimer]);
 
@@ -1211,6 +1222,10 @@ const App: React.FC = () => {
 
       setEmoState(prev => ({
         ...prev,
+        isThinking: false,
+        isListening: false,
+        emotion: prev.emotion === EmoEmotion.THINKING ? EmoEmotion.NEUTRAL : prev.emotion,
+        dynamicConfig: prev.emotion === EmoEmotion.THINKING ? { label: 'NEUTRAL' } : prev.dynamicConfig,
         musicState: {
           ...(prev.musicState ?? { isActive: false }),
           isActive: true,
@@ -1468,24 +1483,26 @@ const App: React.FC = () => {
 
       if (stream) {
         const analyzer = ctx.createAnalyser();
-        analyzer.fftSize = 256;
+        analyzer.fftSize = 1024;
+        analyzer.smoothingTimeConstant = 0.25;
         analyzerRef.current = analyzer;
+        const freqBins = new Uint8Array(analyzer.frequencyBinCount);
 
         const micSource = ctx.createMediaStreamSource(stream);
 
         const hpf = ctx.createBiquadFilter();
         hpf.type = 'highpass';
-        hpf.frequency.value = 80;
+        hpf.frequency.value = 90;
 
         const lpf = ctx.createBiquadFilter();
         lpf.type = 'lowpass';
-        lpf.frequency.value = 7600;
+        lpf.frequency.value = 5500;
 
         micSource.connect(hpf);
         hpf.connect(lpf);
         lpf.connect(analyzer);
 
-        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        const processor = ctx.createScriptProcessor(2048, 1, 1);
 
         processor.onaudioprocess = (e) => {
           if (!isSessionStartingOrActiveRef.current) return;
@@ -1507,6 +1524,10 @@ const App: React.FC = () => {
             speechStartTimeRef.current = 0;
             isUserSpeakingRef.current = false;
             wasUserSpeakingRef.current = false;
+            setEmoState(prev => {
+              if (!prev.isListening && !prev.isThinking && prev.volumeLevel === 0) return prev;
+              return { ...prev, isListening: false, isThinking: false, volumeLevel: 0 };
+            });
             return;
           }
 
@@ -1516,8 +1537,11 @@ const App: React.FC = () => {
           const downsampledData = downsampleBuffer(inputData, inputSampleRate, targetRate);
           const now = Date.now();
           let sum = 0;
-          for (let i = 0; i < inputData.length; i += 10) sum += inputData[i] * inputData[i];
-          const rms = Math.sqrt(sum / (inputData.length / 10));
+          for (let i = 0; i < inputData.length; i += 4) sum += inputData[i] * inputData[i];
+          const rms = Math.sqrt(sum / (inputData.length / 4));
+          if (rms > peakRmsSinceUpdateRef.current) {
+            peakRmsSinceUpdateRef.current = rms;
+          }
 
           if (isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
             clearActivePlaybackState('watchdog', { keepCooldownMs: 0 });
@@ -1537,30 +1561,33 @@ const App: React.FC = () => {
             return;
           }
 
-          if (rms < noiseFloorRef.current) {
-            noiseFloorRef.current = noiseFloorRef.current * 0.95 + rms * 0.05;
-          } else if (musicActiveRef.current && !isUserSpeakingRef.current && rms < 0.07) {
-            noiseFloorRef.current = noiseFloorRef.current * 0.98 + rms * 0.02;
-          } else {
-            noiseFloorRef.current = noiseFloorRef.current * 0.999 + rms * 0.001;
-          }
+          analyzer.getByteFrequencyData(freqBins);
+          const spectrum = analyzeVoiceBand(freqBins, inputSampleRate, analyzer.fftSize);
+          const isInWarmup = now < micWarmupUntilRef.current;
+          const vad = evaluateVoiceActivity({
+            rms,
+            noiseFloor: noiseFloorRef.current,
+            isCurrentlySpeaking: !isInWarmup && isUserSpeakingRef.current,
+            isMusicActive: musicActiveRef.current,
+            spectrum,
+            vadState: vadStateRef.current,
+          });
+          noiseFloorRef.current = vad.nextNoiseFloor;
+          const isSignalAboveNoise = !isInWarmup && vad.isVoiceDetected;
 
-          const MIN_LOUDNESS_THRESHOLD = musicActiveRef.current && !isUserSpeakingRef.current ? 0.026 : 0.014;
-          const thresholdMultiplier = musicActiveRef.current && !isUserSpeakingRef.current ? 2.1 : 1.9;
-          const dynamicThreshold = Math.max(MIN_LOUDNESS_THRESHOLD, noiseFloorRef.current * thresholdMultiplier);
-          const isSignalAboveNoise = rms > dynamicThreshold;
-
+          let justStartedSpeaking = false;
           if (isSignalAboveNoise) {
             if (speechStartTimeRef.current === 0) {
               speechStartTimeRef.current = now;
             }
-            if (now - speechStartTimeRef.current > SPEECH_START_DEBOUNCE) {
+            if (now - speechStartTimeRef.current >= SPEECH_START_DEBOUNCE) {
               const wasUserSpeaking = isUserSpeakingRef.current;
               lastVoiceActivityTimeRef.current = now;
               isUserSpeakingRef.current = true;
               lastInteractionTimeRef.current = now;
 
               if (!wasUserSpeaking) {
+                justStartedSpeaking = true;
                 setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
                 const currentEmotion = latestFaceRef.current.emotion;
                 if (
@@ -1586,7 +1613,7 @@ const App: React.FC = () => {
           const withinTurnHangover =
             isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
 
-          if (geminiServiceRef.current && ctx.state === 'running' && now >= micWarmupUntilRef.current) {
+          if (geminiServiceRef.current && ctx.state === 'running' && !isInWarmup) {
             if (withinTurnHangover) {
               if (!isStreamingAudioTurnRef.current) {
                 isStreamingAudioTurnRef.current = true;
@@ -1603,7 +1630,7 @@ const App: React.FC = () => {
                 geminiServiceRef.current.completeAudioTurn();
               }
               preRollAudioRef.current.push(downsampledData);
-              if (preRollAudioRef.current.length > 4) {
+              if (preRollAudioRef.current.length > 8) {
                 preRollAudioRef.current.shift();
               }
             }
@@ -1612,20 +1639,23 @@ const App: React.FC = () => {
             isStreamingAudioTurnRef.current = false;
           }
 
-          if (now - lastVolumeUpdateRef.current >= 100) {
+          const uiIntervalMs = isUserSpeakingRef.current ? 55 : 100;
+          if (justStartedSpeaking || now - lastVolumeUpdateRef.current >= uiIntervalMs) {
             lastVolumeUpdateRef.current = now;
-            const nextVolume = rms * 6;
+            const measuredRms = Math.max(rms, peakRmsSinceUpdateRef.current);
+            peakRmsSinceUpdateRef.current = 0;
+            const excess = Math.max(0, measuredRms - noiseFloorRef.current);
+            const nextVolume = isUserSpeakingRef.current ? Math.min(1, Math.max(0.18, excess * 18)) : 0;
             setEmoState(prev => {
               if (prev.isSpeaking) return prev;
 
-              const withinSilenceWindow = isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < SILENCE_TIMEOUT);
-              const isListening = isSignalAboveNoise || withinSilenceWindow;
               const timeSinceVoice = now - lastVoiceActivityTimeRef.current;
               const speakingTurnActive = isUserSpeakingRef.current && (timeSinceVoice < TURN_END_SILENCE_MS);
+              const withinSilenceWindow = isUserSpeakingRef.current && (timeSinceVoice < SILENCE_TIMEOUT);
 
               let isThinking = prev.isThinking;
 
-              if (isSignalAboveNoise) {
+              if (isSignalAboveNoise && isUserSpeakingRef.current) {
                 isThinking = false;
               } else if (isUserSpeakingRef.current && !withinSilenceWindow) {
                 isThinking = true;
@@ -1638,6 +1668,7 @@ const App: React.FC = () => {
                 isUserSpeakingRef.current = false;
               }
               wasUserSpeakingRef.current = speakingTurnActive;
+              const isListening = speakingTurnActive;
 
               if (
                 prev.isListening === isListening &&
@@ -1654,7 +1685,7 @@ const App: React.FC = () => {
 
         const muteNode = ctx.createGain();
         muteNode.gain.value = 0;
-        lpf.connect(processor);
+        analyzer.connect(processor);
         processor.connect(muteNode);
         muteNode.connect(ctx.destination);
         inputProcessorRef.current = processor;
@@ -1764,6 +1795,10 @@ const App: React.FC = () => {
         onModelText: (text) => {
           const cleanText = text.trim();
           if (!cleanText) {
+            if (!aiTurnCompletedRef.current) {
+              setLiveAIResponse('');
+              setTypedCount(0);
+            }
             return;
           }
 
@@ -1826,7 +1861,7 @@ const App: React.FC = () => {
               isSpeaking: false,
               isThinking: false,
               isQuestioning: false,
-              isListening: true,
+              isListening: isUserSpeakingRef.current,
               emotion: prev.emotion === EmoEmotion.NAP ? EmoEmotion.NAP : EmoEmotion.NEUTRAL,
               dynamicConfig: prev.emotion === EmoEmotion.NAP ? prev.dynamicConfig : { label: 'NEUTRAL' }
             };
@@ -1837,7 +1872,10 @@ const App: React.FC = () => {
           if (audioSourcesRef.current.length === 0 && isAISpeakingRef.current) {
             clearActivePlaybackState('onended', { keepCooldownMs: ECHO_TAIL_GUARD_MS });
           } else if (audioSourcesRef.current.length === 0 && !isAISpeakingRef.current) {
-            setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
+            setEmoState(prev => {
+              if (!prev.isQuestioning && !prev.isThinking) return prev;
+              return { ...prev, isQuestioning: false, isThinking: false };
+            });
           } else if (audioSourcesRef.current.length > 0) {
             const curOutCtx = outputAudioContextRef.current;
             if (!curOutCtx || curOutCtx.state !== 'running') {
@@ -1971,6 +2009,10 @@ const App: React.FC = () => {
 
       await gemini.connect();
       micWarmupUntilRef.current = Date.now() + 600;
+      noiseFloorRef.current = 0.006;
+      peakRmsSinceUpdateRef.current = 0;
+      resetVadState(vadStateRef.current);
+      speechStartTimeRef.current = 0;
       lastInteractionTimeRef.current = Date.now();
       preRollAudioRef.current = [];
       isStreamingAudioTurnRef.current = false;
@@ -2103,6 +2145,10 @@ const App: React.FC = () => {
     turnAudioWallStartMsRef.current = null;
     turnHasAudioRef.current = false;
     micWarmupUntilRef.current = 0;
+    noiseFloorRef.current = 0.006;
+    peakRmsSinceUpdateRef.current = 0;
+    resetVadState(vadStateRef.current);
+    speechStartTimeRef.current = 0;
     preRollAudioRef.current = [];
     isStreamingAudioTurnRef.current = false;
     setLiveAIResponse('');

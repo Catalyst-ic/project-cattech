@@ -908,6 +908,135 @@ test('flash keeps speaking mouth, speech-level animation, and voice bob active w
   face.destroy();
 });
 
+test('setListening(true) expands eyes and pupils in concentration and locks gaze centered without looking around', (t) => {
+  const origRandom = Math.random;
+  // Bias random glances strongly off-center when idle gaze is allowed
+  Math.random = () => 0.9;
+  t.after(() => {
+    Math.random = origRandom;
+  });
+
+  const { svg, face, stepMs } = setupHarness(t);
+  face.setIdle(true);
+  face.setEmotion('neutral', 1);
+  stepMs(600, 50);
+
+  const getEy = (idx: number) => svg.querySelector('#eyes')!.children[idx].children[0].children[0].children[0];
+  const getEt = (idx: number) => svg.querySelector('#eyes')!.children[idx].children[0].children[0];
+  const getPu = (idx: number) => svg.querySelector('#eyes')!.children[idx].children[0].children[0].children[1].children[0];
+  const getPe = (idx: number) => svg.querySelector('#eyes')!.children[idx].children[0].children[0].children[2];
+  const getGlow = () => svg.querySelector('defs')!.children[0];
+
+  const parseTranslate = (tr: string | null): [number, number] => {
+    const m = (tr || '').match(/translate\(([-\d.]+)\s+([-\d.]+)\)/);
+    return m ? [Number(m[1]), Number(m[2])] : [0, 0];
+  };
+
+  const baseW = Number(getEy(0).getAttribute('width'));
+  const baseH = Number(getEy(0).getAttribute('height'));
+  const basePuH = Number(getPu(0).getAttribute('height'));
+  const baseGlow = Number(getGlow().getAttribute('stdDeviation'));
+
+  // Let idle random glance move eyes off-center first
+  stepMs(3000, 50);
+
+  // Start listening: eyes & pupils should expand cleanly and gaze should lock dead-center and stay motionless
+  face.setListening(true);
+  stepMs(400, 50);
+
+  const lisW = Number(getEy(0).getAttribute('width'));
+  const lisH = Number(getEy(0).getAttribute('height'));
+  const lisPuH = Number(getPu(0).getAttribute('height'));
+  const lisGlow = Number(getGlow().getAttribute('stdDeviation'));
+
+  assert.ok(lisW > baseW * 1.22, `expected eye width to expand noticeably while listening (${baseW} -> ${lisW})`);
+  assert.ok(lisH > baseH * 1.18, `expected eye height to expand noticeably while listening (${baseH} -> ${lisH})`);
+  assert.ok(lisPuH > basePuH * 1.35, `expected pupil to dilate while concentrating (${basePuH} -> ${lisPuH})`);
+  assert.ok(lisGlow > baseGlow * 1.08, `expected subtle focus glow boost (${baseGlow} -> ${lisGlow})`);
+
+  const samples: Array<[number, number, number, number]> = [];
+  for (let i = 0; i < 60; i++) {
+    stepMs(50, 50);
+    const [tx, ty] = parseTranslate(getEt(0).getAttribute('transform'));
+    const hx = Number(getPe(0).getAttribute('cx'));
+    const h = Number(getEy(0).getAttribute('height'));
+    samples.push([tx, ty, hx, h]);
+  }
+  const hxSpread = Math.max(...samples.map((s) => s[2])) - Math.min(...samples.map((s) => s[2]));
+  assert.ok(hxSpread < 0.05, `expected gaze offset hx to stay locked at 0 while listening, saw spread ${hxSpread}`);
+
+  // Outside momentary blinks (where height squashes < 70), eye center stays completely fixed
+  const openSamples = samples.filter((s) => s[3] > 75);
+  assert.ok(openSamples.length >= 45, `expected most listening frames to remain open, got ${openSamples.length}`);
+  const minX = Math.min(...openSamples.map(([x]) => x));
+  const maxX = Math.max(...openSamples.map(([x]) => x));
+  const minY = Math.min(...openSamples.map(([, y]) => y));
+  const maxY = Math.max(...openSamples.map(([, y]) => y));
+  assert.ok(maxX - minX < 0.05, `expected locked horizontal gaze while listening, saw spread ${maxX - minX}`);
+  assert.ok(maxY - minY < 0.05, `expected locked vertical gaze while listening, saw spread ${maxY - minY}`);
+  assert.ok(Math.abs(openSamples[openSamples.length - 1][1] - 72) < 0.1, `expected centered y=72, got ${openSamples[openSamples.length - 1][1]}`);
+
+  // Also locks centered and expands when an emotion like confused ('look' sweep) is active
+  face.setEmotion('confused', 1);
+  stepMs(1200, 50);
+  const confusedHx: number[] = [];
+  for (let i = 0; i < 30; i++) {
+    stepMs(50, 50);
+    confusedHx.push(Number(getPe(0).getAttribute('cx')));
+  }
+  assert.ok(Math.max(...confusedHx) - Math.min(...confusedHx) < 0.05, 'must not sweep/look around during listening even on confused');
+
+  // Stop listening -> eases back to resting neutral proportions
+  face.setEmotion('neutral', 1);
+  face.setListening(false);
+  stepMs(1200, 50);
+  const settledW = Number(getEy(0).getAttribute('width'));
+  assert.ok(settledW < lisW - 8, `expected eyes to relax after listening ends (${lisW} -> ${settledW})`);
+
+  face.destroy();
+});
+
+test('setMusicSway(true) suppresses and cancels thinking thought bubble in music mode', (t) => {
+  const { svg, face, stepMs } = setupHarness(t);
+  const ex = svg.querySelector('#ex')!;
+  const bubble = ex.children[6]!;
+
+  // Start thinking on neutral, then enter music mode -> thought bubble must disappear
+  face.setEmotion('neutral', 1);
+  stepMs(500, 50);
+  face.setThinking(true);
+  stepMs(600, 50);
+  assert.ok(Number(bubble.getAttribute('opacity') ?? '0') > 0.5, 'neutral thinking shows bubble before music mode');
+
+  face.setMusicSway(true);
+  stepMs(700, 50);
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0'), 0, 'music mode must hide neutral thinking bubble');
+
+  // Non-neutral emotion while in music mode must not switch into thinking bubble
+  face.setThinking(false);
+  face.setEmotion('happy', 1);
+  stepMs(1000, 50);
+  face.setThinking(true);
+  stepMs(1000, 50);
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0'), 0, 'music mode must suppress temporary thinking on non-neutral emotions');
+
+  // Entering music mode while temporary thinking is active cancels bubble and restores happy expression
+  face.setMusicSway(false);
+  face.setThinking(false);
+  face.setEmotion('happy', 1);
+  stepMs(900, 50);
+  face.setThinking(true);
+  stepMs(900, 50);
+  assert.ok(Number(bubble.getAttribute('opacity') ?? '0') > 0.5, 'non-music thinking shows bubble on non-neutral');
+  face.setMusicSway(true);
+  stepMs(900, 50);
+  assert.equal(Number(bubble.getAttribute('opacity') ?? '0'), 0, 'entering music mode cancels temporary thinking bubble');
+
+  face.destroy();
+});
+
+
+
 
 
 

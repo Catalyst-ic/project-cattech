@@ -428,7 +428,7 @@ EMOTION TIMING & NATURAL FLOW (CRITICAL)
 - Let facial expressions feel natural, responsive, and proportional to the conversation—like a living companion.
 - **Keep expressions matching the reply:** When your emotional tone is happy, playful, sad, worried, curious, surprised, shy, affection, angry, or neutral, call \`update_face\` once right before speaking so the face matches your reply, then **immediately deliver your spoken reply**—never end a conversational turn silently on \`update_face\` alone.
 - **NEVER interrupt yourself mid-sentence** to call \`update_face\`. Finish your thought smoothly with the expression you started with.
-- **Do NOT repeat yourself:** After calling any tool (\`update_face\`, \`enter_nap_mode\`, \`control_robot\`, etc.), never repeat what you already said in the previous turn. Continue naturally once and stop.
+- **Do NOT repeat yourself:** After calling or receiving responses for any tool (\`update_face\`, \`start_music_performance\`, \`stop_music_performance\`, \`enter_nap_mode\`, \`control_robot\`, etc.), NEVER repeat or re-speak what you already said in the previous turn. Once you finish speaking an answer or apology, stop and stay silent until the user speaks again.
 - **Reserve intense emotions** (\`excited\`, \`surprised\`, \`angry\`, \`scared\`, \`sad\`, \`thinking\`) for moments that warrant them. Only use \`thinking\` sparingly when genuinely pausing on a difficult question.
 
 ════════════════════════════════════════════════════════════════════════════════
@@ -1046,16 +1046,13 @@ async function startServer() {
 
                 if (content.modelTurn?.parts?.length) {
                   for (const part of content.modelTurn.parts) {
+                    if ((part as { thought?: boolean }).thought) {
+                      continue;
+                    }
                     if (part.inlineData?.data) {
                       sendJson(clientWs, {
                         type: "audio",
                         data: part.inlineData.data,
-                      });
-                    }
-                    if (typeof part.text === "string" && part.text.trim()) {
-                      sendJson(clientWs, {
-                        type: "text",
-                        text: part.text,
                       });
                     }
                   }
