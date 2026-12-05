@@ -144,10 +144,10 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
 
   useEffect(() => {
     faceRef.current?.setIdlePause(isIdlePaused);
-    if (!state.isConnected && isStandby) {
+    if ((!state.isConnected || isMusicActive) && isStandby) {
       faceRef.current?.wake();
     }
-  }, [isIdlePaused, state.isConnected, isStandby]);
+  }, [isIdlePaused, state.isConnected, isMusicActive, isStandby]);
 
   useEffect(() => {
     const face = faceRef.current;
@@ -222,7 +222,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
   useEffect(() => {
     const face = faceRef.current;
     if (face && obstacleDetected && !prevObstacleRef.current) {
-      face.flash('surprised', 1200);
+      face.flash('worried', 1500, 0);
     }
     prevObstacleRef.current = obstacleDetected;
   }, [obstacleDetected]);

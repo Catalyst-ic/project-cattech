@@ -47,12 +47,27 @@ export function cleanTrackTitle(rawTitle: string, channel: string): { title: str
     const parts = cleanedTitle.split(/\s+[-–—]\s+/);
 
     if (parts.length >= 2) {
-        const artistPart = parts[0].trim();
-        const songPart = parts.slice(1).join(' - ').trim();
-        if (artistPart && songPart) {
+        const firstPart = parts[0].trim();
+        const restPart = parts.slice(1).join(' - ').trim();
+        if (firstPart && restPart) {
+            if (fallbackArtist) {
+                const normChannel = fallbackArtist.toLowerCase();
+                const normFirst = firstPart.toLowerCase();
+                const normRest = restPart.toLowerCase();
+                const firstMatchesChannel =
+                    normChannel.includes(normFirst) || normFirst.includes(normChannel);
+                const restMatchesChannel =
+                    normChannel.includes(normRest) || normRest.includes(normChannel);
+                if (restMatchesChannel && !firstMatchesChannel) {
+                    return {
+                        title: firstPart,
+                        artist: restPart,
+                    };
+                }
+            }
             return {
-                title: songPart,
-                artist: artistPart,
+                title: restPart,
+                artist: firstPart,
             };
         }
     }
@@ -60,6 +75,43 @@ export function cleanTrackTitle(rawTitle: string, channel: string): { title: str
     return {
         title: cleanedTitle || rawTitle.trim(),
         artist: fallbackArtist,
+    };
+}
+
+export function parseQueueQueryParts(rawQuery: string): {
+    song: string;
+    artist: string;
+    altSong?: string;
+    altArtist?: string;
+} {
+    const trimmed = rawQuery.trim();
+    const byMatch = trimmed.match(/^(.+?)\s+\bby\b\s+(.+)$/i);
+    if (byMatch) {
+        const song = cleanTrackTitle(byMatch[1], '').title;
+        const artist = byMatch[2].trim();
+        if (song && artist) {
+            return { song, artist };
+        }
+    }
+
+    const dashParts = trimmed.split(/\s+[-–—]\s+/);
+    if (dashParts.length >= 2) {
+        const left = cleanTrackTitle(dashParts[0], '').title;
+        const right = cleanTrackTitle(dashParts.slice(1).join(' - '), '').title;
+        if (left && right) {
+            return {
+                song: right,
+                artist: left,
+                altSong: left,
+                altArtist: right,
+            };
+        }
+    }
+
+    const cleaned = cleanTrackTitle(trimmed, '');
+    return {
+        song: cleaned.title || trimmed,
+        artist: cleaned.artist || '',
     };
 }
 
@@ -282,3 +334,61 @@ export function prefetchTrack(
         void fetchTrackMeta(cleaned.title, cleaned.artist);
     });
 }
+
+export async function resolveQueueItemMeta(
+    rawQuery: string,
+    mode: 'original' | 'karaoke' = 'original'
+): Promise<TrackMetadata | null> {
+    const clean = rawQuery.trim();
+    if (!clean) return null;
+
+    const parts = parseQueueQueryParts(clean);
+    let ytTrack =
+        getCachedClientTrack(clean, mode) ??
+        (mode !== 'original' ? getCachedClientTrack(clean, 'original') : null);
+
+    let itunesMeta = await fetchTrackMeta(parts.song, parts.artist);
+    if (!itunesMeta && parts.altSong) {
+        itunesMeta = await fetchTrackMeta(parts.altSong, parts.altArtist || '');
+    }
+
+    if (itunesMeta?.coverUrl && itunesMeta.artist) {
+        return itunesMeta;
+    }
+
+    if (!ytTrack) {
+        ytTrack = await searchTrack(clean, mode);
+    }
+
+    if (ytTrack) {
+        const ytCleaned = cleanTrackTitle(ytTrack.title, ytTrack.artist);
+        if (!itunesMeta) {
+            itunesMeta = await fetchTrackMeta(ytCleaned.title, ytCleaned.artist);
+            if (!itunesMeta && ytCleaned.artist) {
+                itunesMeta = await fetchTrackMeta(ytCleaned.title, '');
+            }
+        }
+        return {
+            title: itunesMeta?.title?.trim() || ytCleaned.title || parts.song || clean,
+            artist: itunesMeta?.artist?.trim() || ytCleaned.artist || parts.artist || '',
+            album: itunesMeta?.album,
+            year: itunesMeta?.year,
+            genre: itunesMeta?.genre,
+            coverUrl: itunesMeta?.coverUrl || ytTrack.coverUrl || undefined,
+        };
+    }
+
+    if (itunesMeta) {
+        return itunesMeta;
+    }
+
+    if (parts.artist) {
+        return {
+            title: parts.song || clean,
+            artist: parts.artist,
+        };
+    }
+
+    return null;
+}
+

@@ -180,3 +180,150 @@ test("handleServerMessage suppresses unprompted verbatim AI repeat after turnCom
   }
 });
 
+test("handleServerMessage suppresses spoken audio and captions for all <no speech> variants", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+
+  try {
+    assert.equal(sanitizeTranscriptChunk("<no_speech>"), "");
+    assert.equal(sanitizeTranscriptChunk('"<no-speech>"'), '""');
+    assert.equal(isStandaloneNoSpeechOutput('"<no_speech>"'), true);
+    assert.equal(isStandaloneNoSpeechOutput("<no speech"), true);
+
+    const emittedCaptions: string[] = [];
+    const emittedInputs: string[] = [];
+    let interruptedCount = 0;
+    let audioChunkCount = 0;
+    const service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {
+          audioChunkCount += 1;
+        },
+        onFaceUpdate: () => {},
+        onInterrupted: () => {
+          interruptedCount += 1;
+        },
+        onTurnComplete: () => {},
+        onModelText: (t) => emittedCaptions.push(t),
+        onInputTranscript: (t) => emittedInputs.push(t),
+      }
+    );
+
+    const handle = (service as unknown as {
+      handleServerMessage: (data: unknown) => Promise<void>;
+    }).handleServerMessage.bind(service);
+
+    // Partial/unclosed input <no speech never emits user transcript
+    await handle({ type: "inputTranscript", text: "<no" });
+    await handle({ type: "inputTranscript", text: "_speech" });
+    assert.deepEqual(emittedInputs, []);
+
+    // Turn where audio arrives before/with <no speech> outputTranscript interrupts speech & hides caption
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    assert.equal(audioChunkCount, 1);
+    await handle({ type: "outputTranscript", text: "<no " });
+    await handle({ type: "outputTranscript", text: "speech>" });
+    assert.equal(interruptedCount, 1, "must interrupt audio playback when model emits <no speech>");
+
+    // Trailing audio chunks in the suppressed non-speech turn must be dropped silently
+    await handle({ type: "audio", data: btoa("\x03\x00\x04\x00") });
+    assert.equal(audioChunkCount, 1);
+    await handle({ type: "turnComplete" });
+    assert.deepEqual(emittedCaptions, []);
+
+    // Plain "No speech." or unclosed "<no speech" also produces zero captions and interrupts started audio
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "outputTranscript", text: "No speech." });
+    await handle({ type: "turnComplete" });
+    assert.equal(interruptedCount, 2);
+    assert.deepEqual(emittedCaptions, []);
+
+    // Next genuine speech turn works normally
+    await handle({ type: "outputTranscript", text: "Hey! What's up?" });
+    await handle({ type: "turnComplete" });
+    assert.equal(emittedCaptions[emittedCaptions.length - 1], "Hey! What's up?");
+  } finally {
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+test("handleServerMessage forwards all music_queue_control arguments and returns toolResponse", async () => {
+  const sentPayloads: any[] = [];
+  const calls: Array<{ action: string; args?: Record<string, unknown> }> = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onQueueControl: (action, args) => {
+      calls.push({ action, args: args ? { ...args } : undefined });
+      if (action === "move") {
+        return { status: "moved", nowPlaying: "Song A", queue: ["Yellow", "Fix You"] };
+      }
+      if (action === "show") {
+        return { status: "shown", nowPlaying: "Song A", queue: ["Yellow", "Fix You"] };
+      }
+      if (action === "hide") {
+        return { status: "hidden", nowPlaying: "Song A", queue: ["Yellow", "Fix You"] };
+      }
+      return { status: "ok", nowPlaying: "Song A", queue: ["Yellow", "Fix You"] };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      { id: "q-1", name: "music_queue_control", args: { action: "move", target: "yellow", before: "2" } },
+      { id: "q-2", name: "music_queue_control", args: { action: "show" } },
+      { id: "q-3", name: "music_queue_control", args: { action: "hide" } },
+    ],
+  });
+
+  assert.equal(calls.length, 3);
+  assert.equal(calls[0].action, "move");
+  assert.equal(calls[0].args?.target, "yellow");
+  assert.equal(calls[0].args?.before, "2");
+  assert.equal(calls[1].action, "show");
+  assert.equal(calls[2].action, "hide");
+
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(sentPayloads[0].functionResponses[0].response.result, {
+    status: "moved",
+    nowPlaying: "Song A",
+    queue: ["Yellow", "Fix You"],
+  });
+  assert.deepEqual(sentPayloads[0].functionResponses[1].response.result, {
+    status: "shown",
+    nowPlaying: "Song A",
+    queue: ["Yellow", "Fix You"],
+  });
+  assert.deepEqual(sentPayloads[0].functionResponses[2].response.result, {
+    status: "hidden",
+    nowPlaying: "Song A",
+    queue: ["Yellow", "Fix You"],
+  });
+});
+

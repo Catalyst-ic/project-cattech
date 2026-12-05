@@ -1035,8 +1035,54 @@ test('setMusicSway(true) suppresses and cancels thinking thought bubble in music
   face.destroy();
 });
 
+test('flash supports custom intensity level so flash("worried", 1500, 0) shows soft worried face', (t) => {
+  const { svg, face, stepMs } = setupHarness(t);
+  face.setIdle(false);
+  const mp = svg.querySelector('#mp')!;
+  const getRightMaskRotate = () => {
+    const lt = svg.querySelector('defs')!.children[2].children[0].children[1];
+    const m = (lt.getAttribute('transform') || '').match(/rotate\(([-\d.]+)/);
+    return m ? Number(m[1]) : 0;
+  };
+  const getLeftEyeHeight = () => {
+    const ey = svg.querySelector('#eyes')!.children[0].children[0].children[0].children[0];
+    return Number(ey.getAttribute('height'));
+  };
+  const waitOpenFrame = () => {
+    for (let i = 0; i < 6 && getLeftEyeHeight() < 55; i++) {
+      stepMs(50, 50);
+    }
+  };
 
+  // Capture normal worried (level 1) upper lid rotation and eye height
+  face.setEmotion('worried', 1);
+  stepMs(1400, 50);
+  waitOpenFrame();
+  const normalWorriedTa = Math.abs(getRightMaskRotate());
+  const normalWorriedH = getLeftEyeHeight();
 
+  // Flash soft worried (level 0) while already in worried level 1: level 0 must still apply (lv !== level)
+  face.flash('worried', 1500, 0);
+  stepMs(1000, 50);
+  waitOpenFrame();
+  const softWorriedTa = Math.abs(getRightMaskRotate());
+  const softWorriedH = getLeftEyeHeight();
+  assert.ok(softWorriedTa > 2 && softWorriedTa < normalWorriedTa - 1.5, `expected soft worried brow tilt < normal worried (${softWorriedTa} vs ${normalWorriedTa})`);
+  assert.ok(softWorriedH > normalWorriedH + 1, `expected soft worried eyes less narrowed than normal worried (${softWorriedH} vs ${normalWorriedH})`);
+  assert.notEqual(mp.getAttribute('d'), '', 'worried flash renders wavy mouth path');
 
+  // Flash expires back to base emotion after 1500ms
+  face.setEmotion('neutral', 1);
+  stepMs(1400, 50);
+  face.flash('worried', 1500, 0);
+  stepMs(1000, 50);
+  waitOpenFrame();
+  assert.ok(Math.abs(getRightMaskRotate()) > 2, 'soft worried flash active before 1500ms');
+  stepMs(2400, 50);
+  waitOpenFrame();
+  assert.ok(Math.abs(getRightMaskRotate()) < 0.8, 'soft worried flash settles back to neutral after expiry');
+
+  face.destroy();
+});
 
 

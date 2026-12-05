@@ -289,19 +289,46 @@ const functionDeclarations: FunctionDeclaration[] = [
   },
   {
     name: "music_queue_control",
-    description: "Controls the song queue while music is playing. Call it silently.",
+    description:
+      "Controls the song queue while music is playing. Call it silently. For any request to open, show, or see the queue (e.g. 'open the queue', 'show the queue', 'what is in the queue', 'queue kholo', 'क्यू खोलो'), call action='show' silently and never answer by voice; call action='hide' silently to close it.",
     parameters: {
       type: Type.OBJECT,
       properties: {
         action: {
           type: Type.STRING,
-          enum: ["next", "previous", "add", "clear"],
+          enum: ["next", "previous", "add", "remove", "move", "show", "hide", "clear"],
           description: "Queue action to perform.",
         },
         songs: {
           type: Type.ARRAY,
           items: { type: Type.STRING },
           description: "Array of songs (each 'song title artist') used by the add action.",
+        },
+        target: {
+          type: Type.STRING,
+          description:
+            "For remove or move: the song to remove or move. Pass a 1-based digit string for ordinals (convert Hindi or Nepali ordinals such as pehla/pahilo->'1', doosra/dosro->'2', teesra/tesro->'3' to digits), 'next', 'last', English ordinals ('first'..'tenth'), or the song title or artist name.",
+        },
+        position: {
+          type: Type.NUMBER,
+          description: "1-based destination position in the queue for move or placed add.",
+        },
+        before: {
+          type: Type.STRING,
+          description: "Song reference (song/artist name, digit string, English ordinal, 'next', or 'last') to place the song before (for move or add).",
+        },
+        after: {
+          type: Type.STRING,
+          description: "Song reference (song/artist name, digit string, English ordinal, 'next', or 'last') to place the song after (for move or add).",
+        },
+        to: {
+          type: Type.STRING,
+          enum: ["next", "last"],
+          description: "Destination shortcut for move: 'next' puts it right after the current song (position 1), 'last' puts it at the end.",
+        },
+        next: {
+          type: Type.BOOLEAN,
+          description: "Optional flag for add: true inserts the added song(s) right after the current song at position 1.",
         },
       },
       required: ["action"],
@@ -417,8 +444,8 @@ RESPONSE OPTIMIZATION & LATENCY
 - DO NOT sacrifice meaningful responses for speed—speed comes from being concise, not shallow.
 
 **SILENCE & NOISE HANDLING (CRITICAL)**
-- If the audio input is silent, ambient room noise, static, breathing, clicks, inaudible, or a non-speech marker (such as \`<no speech>\`, \`<no speech detected>\`, \`[no speech]\`, or empty audio), **STAY COMPLETELY SILENT**.
-- **NEVER** speak or output phrases like "No speech detected", "I didn't hear anything", "I couldn't hear you", or comment on silence/background noise.
+- If the audio input is silent, ambient room noise, static, breathing, clicks, inaudible, background music, or a non-speech ASR token (such as \`<no speech>\`, \`<no_speech>\`, \`<no speech detected>\`, \`[no speech]\`, \`<silence>\`, or empty audio), **STAY COMPLETELY SILENT**: emit **ZERO audio, ZERO text, and ZERO tool calls**.
+- **NEVER** vocalize, read aloud, echo, or output \`<no speech>\`, \`no speech\`, "No speech detected", "I didn't hear anything", "I couldn't hear you", or any bracketed/angle-bracketed tag.
 - Do NOT speak on your own, greet unprompted, or initiate speech mode unless the user actually spoke intelligible words or sent an explicit command. Simply wait silently.
 
 ════════════════════════════════════════════════════════════════════════════════
@@ -457,11 +484,19 @@ MUSIC MODE (STRICT PROTOCOL)
 
 **QUEUE:**
 - Only if the user explicitly asks for several songs or says "play something in a queue", call \`start_music_performance\` once with the first song as \`search_query\` and the rest in \`queue\`. If they specifically asked for a queue/playlist with no song titles, pick 3-5 cohesive tracks.
+- For ANY request to open, show, or see the queue (including "open the queue", "show the queue", "what's in the queue?", "queue kholo", "क्यू खोलो"), call \`music_queue_control\` with \`action='show'\` silently — NEVER answer by voice.
+- To close or hide the queue ("close the queue", "hide the queue", "queue band karo"), call \`music_queue_control\` with \`action='hide'\` silently.
 - "Skip" or "next song" → call \`music_queue_control\` with \`action='next'\`.
 - "Go back" or "previous song" → call \`music_queue_control\` with \`action='previous'\`.
-- "Add X" → call \`music_queue_control\` with \`action='add'\` and \`songs=['X ...']\`.
+- "Add X" → call \`music_queue_control\` with \`action='add'\` and \`songs=['X ...']\`. Optional placement: pass \`next=true\` ("add X next"), \`position\` (1-based), \`before\`, or \`after\` (e.g. "add X before Y" → \`action='add'\`, \`songs=['X']\`, \`before='Y'\`). Without placement it appends to the end.
+- "Play X next" → \`music_queue_control\` with \`action='move'\`, \`target='X'\`, \`to='next'\`.
+- "Put X before Y" → \`music_queue_control\` with \`action='move'\`, \`target='X'\`, \`before='Y'\` (likewise \`after='Y'\` or 1-based \`position\`).
+- "Move X to the end" → \`music_queue_control\` with \`action='move'\`, \`target='X'\`, \`to='last'\`.
+- "Swap X and Y" → perform two sequential \`move\` calls using the positions/titles from the tool response.
+- "Remove ..." / "Take out [song/artist/ordinal]" → call \`music_queue_control\` with \`action='remove'\` and \`target\`.
+- Always pass 1-based digits for Hindi or Nepali ordinals in \`target\`, \`before\`, or \`after\` (e.g. pehla/pahilo → "1", doosra/dosro → "2", teesra/tesro → "3", chautha/chautho → "4", aakhri/antim → "last").
 - "Clear the queue" → call \`music_queue_control\` with \`action='clear'\`.
-- All of these stay silent.
+- All of these (\`next\`, \`previous\`, \`add\`, \`remove\`, \`move\`, \`show\`, \`hide\`, \`clear\`) are STRICTLY SILENT — never speak.
 
 **Case A: PLAY SONG (Listening)**
 - If user says "play [song]", call \`start_music_performance\` ONCE with \`mode='original'\` and the clean \`search_query\`.

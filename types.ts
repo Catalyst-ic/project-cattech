@@ -42,6 +42,9 @@ export interface VoiceConfig {
 
 export interface QueueItem {
   query: string;
+  title?: string;
+  artist?: string;
+  coverUrl?: string;
 }
 
 export interface MusicState {

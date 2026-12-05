@@ -1,7 +1,29 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Loader2, Maximize2, Minimize2, Music, Pause, Play, SkipForward, Square } from 'lucide-react';
+import {
+  ArrowUpToLine,
+  GripVertical,
+  Loader2,
+  Maximize2,
+  Minimize2,
+  Music,
+  Pause,
+  Play,
+  SkipForward,
+  Square,
+  X,
+} from 'lucide-react';
 import { MusicState } from '../types';
-import { cleanTrackTitle } from '../services/musicSearchService';
+import {
+  cleanTrackTitle,
+  getCachedClientTrack,
+  resolveQueueItemMeta,
+} from '../services/musicSearchService';
+import {
+  getCachedQueueMeta,
+  getQueueItemDisplay,
+  normalizeQueueMetaKey,
+  setCachedQueueMeta,
+} from '../utils/musicQueueUtils';
 
 interface YTPlayerOptions {
   width?: string | number;
@@ -150,19 +172,35 @@ interface MusicStageProps {
   musicState: MusicState;
   volume?: number;
   isSpeaking?: boolean;
+  isQueueOpen?: boolean;
   onPlaybackError: () => void;
   onTrackEnded: () => void;
   onStop?: () => void;
   onNext?: () => void;
+  onToggleQueueOpen?: () => void;
+  onCloseQueue?: () => void;
+  onRemoveQueueItem?: (index: number) => void;
+  onPlayQueueItem?: (index: number) => void;
+  onPlayNextQueueItem?: (index: number) => void;
+  onMoveQueueItem?: (fromIndex: number, toIndex: number) => void;
+  onClearQueue?: () => void;
   onToggleVideoFullscreen?: (fullscreen: boolean) => void;
 }
 
 export const MusicStage: React.FC<MusicStageProps> = ({
   musicState,
+  isQueueOpen = false,
   onPlaybackError,
   onTrackEnded,
   onStop,
   onNext,
+  onToggleQueueOpen,
+  onCloseQueue,
+  onRemoveQueueItem,
+  onPlayQueueItem,
+  onPlayNextQueueItem,
+  onMoveQueueItem,
+  onClearQueue,
   onToggleVideoFullscreen,
 }) => {
   const {
@@ -178,6 +216,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     coverArtUrl,
     startOffset,
     queue,
+    mode,
     isVideoFullscreen,
   } = musicState;
 
@@ -203,6 +242,18 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   const [coverError, setCoverError] = useState(false);
   const [backdropLoaded, setBackdropLoaded] = useState(false);
   const [backdropError, setBackdropError] = useState(false);
+  const [, setQueueMetaVersion] = useState(0);
+  const [queueCoverErrors, setQueueCoverErrors] = useState<Record<string, boolean>>({});
+  const [dragState, setDragState] = useState<{ fromIndex: number; dropIndex: number } | null>(null);
+  const dragStateRef = useRef<{ fromIndex: number; dropIndex: number } | null>(null);
+  const rowRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+  const [isDesktopSidePanel, setIsDesktopSidePanel] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
+      return true;
+    }
+    return window.matchMedia('(min-width: 1000px) and (orientation: landscape)').matches;
+  });
 
   const onPlaybackErrorRef = useRef(onPlaybackError);
   onPlaybackErrorRef.current = onPlaybackError;
@@ -453,6 +504,117 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     loadYouTubeIframeApi().catch(() => {});
   }, []);
 
+  // Track responsive layout: side panel only on >=1000px landscape, bottom sheet otherwise
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(min-width: 1000px) and (orientation: landscape)');
+    const handleChange = () => setIsDesktopSidePanel(mq.matches);
+    handleChange();
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
+
+  const queueLength = queue?.length ?? 0;
+
+  useEffect(() => {
+    if (isActive) {
+      console.log('[MusicStage] Queue panel state:', {
+        isQueueOpen,
+        isVideoFullscreen: Boolean(isVideoFullscreen),
+        queueLength,
+        isDesktopSidePanel,
+      });
+    }
+  }, [isActive, isQueueOpen, isVideoFullscreen, queueLength, isDesktopSidePanel]);
+
+  useEffect(() => {
+    if (!isActive || !isQueueOpen || isVideoFullscreen) {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+      dragStateRef.current = null;
+      setDragState(null);
+    }
+  }, [isActive, isQueueOpen, isVideoFullscreen]);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+    };
+  }, []);
+
+  // Background prefetch iTunes + YouTube metadata for the first 6 queued songs sequentially, 300ms apart, cached by query
+  const queuePrefetchAttemptedRef = useRef<Set<string>>(new Set());
+  const musicMode = mode || 'original';
+  const queuePrefetchKey =
+    isActive && queue && queue.length > 0
+      ? queue
+          .slice(0, 6)
+          .map((item) => normalizeQueueMetaKey(item.query))
+          .join('|')
+      : '';
+
+  useEffect(() => {
+    if (!isActive || !queue || queue.length === 0) return;
+
+    const queries = queue
+      .slice(0, 6)
+      .map((item) => item.query.trim())
+      .filter(Boolean);
+    if (queries.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      let fetchedCount = 0;
+      for (const rawQuery of queries) {
+        if (cancelled) return;
+        const metaKey = `${musicMode}::${normalizeQueueMetaKey(rawQuery)}`;
+        const existing = getCachedQueueMeta(rawQuery);
+        if (existing?.coverUrl && existing?.artist) continue;
+        if (queuePrefetchAttemptedRef.current.has(metaKey) && existing) continue;
+
+        const cachedYt =
+          getCachedClientTrack(rawQuery, musicMode) ??
+          (musicMode !== 'original' ? getCachedClientTrack(rawQuery, 'original') : null);
+        if (cachedYt) {
+          const ytCleaned = cleanTrackTitle(cachedYt.title, cachedYt.artist);
+          setCachedQueueMeta(rawQuery, {
+            title: existing?.title || ytCleaned.title || rawQuery,
+            artist: existing?.artist || ytCleaned.artist || '',
+            coverUrl: existing?.coverUrl || cachedYt.coverUrl || undefined,
+          });
+          setQueueMetaVersion((v) => v + 1);
+        }
+
+        if (fetchedCount > 0) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 300));
+          if (cancelled) return;
+        }
+        fetchedCount += 1;
+        queuePrefetchAttemptedRef.current.add(metaKey);
+
+        try {
+          const meta = await resolveQueueItemMeta(rawQuery, musicMode);
+          if (cancelled) return;
+          if (meta) {
+            setCachedQueueMeta(rawQuery, {
+              title: meta.title?.trim() || rawQuery,
+              artist: meta.artist?.trim() || '',
+              coverUrl: meta.coverUrl,
+            });
+            setQueueMetaVersion((v) => v + 1);
+          }
+        } catch {
+          // Ignore transient metadata failures; fallback stays visible
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isActive, queuePrefetchKey, musicMode]);
+
   // Only show loading pill when loading genuinely takes noticeable time and we aren't waiting for tap
   useEffect(() => {
     if (!isActive || playbackStatus !== 'loading' || showTapToPlay) {
@@ -646,13 +808,228 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 
   const isPlaying = playbackStatus === 'playing';
   const isPaused = playbackStatus === 'paused';
-  const hasQueue = Boolean(queue && queue.length > 0);
+  const queueItems = queue ?? [];
+  const hasQueue = queueItems.length > 0;
+  const visibleQueueItems = queueItems.slice(0, 5);
+  const remainingQueueCount = Math.max(0, queueItems.length - 5);
+  const showQueuePanel = Boolean(isActive && !isVideoFullscreen && isQueueOpen);
   const totalSec = playerDurationSec > 0 ? playerDurationSec : (durationSec || 0);
   const progressPct = totalSec > 0 ? Math.min(100, Math.max(0, (currentTimeSec / totalSec) * 100)) : 0;
   const metaParts = [album, year, genre].filter((part): part is string => Boolean(part && part.trim()));
-  const nextQueueTitle = hasQueue && queue ? cleanTrackTitle(queue[0].query, '').title : '';
+  const nextQueueDisplay = hasQueue ? getQueueItemDisplay(queueItems[0]) : null;
+  const nextQueueTitle = nextQueueDisplay?.title || '';
   const showCoverBackdrop = Boolean(coverArtUrl && !backdropError);
   const showCardCover = Boolean(coverArtUrl && !coverError);
+
+  const handleRowPointerDown = (e: React.PointerEvent, fromIndex: number) => {
+    e.stopPropagation();
+    e.preventDefault();
+    if (!showQueuePanel || visibleQueueItems.length < 2) return;
+
+    dragCleanupRef.current?.();
+
+    const visibleCount = visibleQueueItems.length;
+    const initial = { fromIndex, dropIndex: fromIndex };
+    dragStateRef.current = initial;
+    setDragState(initial);
+
+    const handlePointerMove = (moveEvent: PointerEvent) => {
+      let nextDrop = visibleCount;
+      for (let i = 0; i < visibleCount; i++) {
+        const el = rowRefs.current[i];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        const midY = rect.top + rect.height / 2;
+        if (moveEvent.clientY < midY) {
+          nextDrop = i;
+          break;
+        }
+      }
+      const cur = dragStateRef.current;
+      if (cur && cur.dropIndex !== nextDrop) {
+        const updated = { fromIndex: cur.fromIndex, dropIndex: nextDrop };
+        dragStateRef.current = updated;
+        setDragState(updated);
+      }
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerUp);
+      window.removeEventListener('pointercancel', handlePointerCancel);
+      dragCleanupRef.current = null;
+    };
+
+    const handlePointerUp = () => {
+      cleanup();
+      const finished = dragStateRef.current;
+      dragStateRef.current = null;
+      setDragState(null);
+      if (!finished) return;
+      const { fromIndex: src, dropIndex } = finished;
+      if (dropIndex === src || dropIndex === src + 1) return;
+      const toIndex = dropIndex > src ? dropIndex - 1 : dropIndex;
+      if (toIndex !== src && toIndex >= 0 && toIndex < visibleCount) {
+        onMoveQueueItem?.(src, toIndex);
+      }
+    };
+
+    const handlePointerCancel = () => {
+      cleanup();
+      dragStateRef.current = null;
+      setDragState(null);
+    };
+
+    dragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', handlePointerUp);
+    window.addEventListener('pointercancel', handlePointerCancel);
+  };
+
+  const renderQueueListBody = (compact: boolean) => {
+    if (!hasQueue) {
+      return (
+        <div className="px-2 py-4 text-center text-xs text-white/45">
+          Queue is empty
+        </div>
+      );
+    }
+
+    return (
+      <>
+        {visibleQueueItems.map((item, idx) => {
+          const cachedMeta = getCachedQueueMeta(item.query);
+          const cachedYt =
+            !cachedMeta?.coverUrl || !cachedMeta?.artist
+              ? getCachedClientTrack(item.query, musicMode) ??
+                (musicMode !== 'original' ? getCachedClientTrack(item.query, 'original') : null)
+              : null;
+          const ytFallbackMeta = cachedYt
+            ? (() => {
+                const ytCleaned = cleanTrackTitle(cachedYt.title, cachedYt.artist);
+                return {
+                  title: cachedMeta?.title || ytCleaned.title || item.query.trim(),
+                  artist: cachedMeta?.artist || ytCleaned.artist || '',
+                  coverUrl: cachedMeta?.coverUrl || cachedYt.coverUrl || undefined,
+                };
+              })()
+            : cachedMeta;
+          const display = getQueueItemDisplay(item, ytFallbackMeta);
+          const metaKey = normalizeQueueMetaKey(item.query);
+          const coverUrl = display.coverUrl;
+          const showThumb = Boolean(coverUrl && !queueCoverErrors[coverUrl]);
+          const isBeingDragged = dragState?.fromIndex === idx;
+          const showLineBefore =
+            dragState !== null &&
+            dragState.dropIndex === idx &&
+            dragState.dropIndex !== dragState.fromIndex &&
+            dragState.dropIndex !== dragState.fromIndex + 1;
+
+          return (
+            <React.Fragment key={`${metaKey}-${idx}`}>
+              {showLineBefore && (
+                <div className="h-[2px] mx-1 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.85)] transition-opacity duration-150 ease-out" />
+              )}
+              <div
+                ref={(el) => {
+                  rowRefs.current[idx] = el;
+                }}
+                className={`flex items-center ${compact ? 'gap-1.5 px-1.5 py-1.5' : 'gap-2 px-2 py-1.5'} rounded-xl transition-all duration-150 ease-out ${
+                  isBeingDragged ? 'opacity-50 bg-cyan-400/10' : 'hover:bg-white/10'
+                }`}
+              >
+                <div
+                  role="button"
+                  tabIndex={showQueuePanel ? 0 : -1}
+                  aria-label={`Drag to reorder ${display.title}`}
+                  onPointerDown={(e) => handleRowPointerDown(e, idx)}
+                  onClick={(e) => e.stopPropagation()}
+                  className="touch-none w-3.5 h-8 flex items-center justify-center text-white/35 hover:text-white/75 cursor-grab active:cursor-grabbing shrink-0 pointer-events-auto select-none"
+                >
+                  <GripVertical size={compact ? 12 : 14} />
+                </div>
+
+                <button
+                  type="button"
+                  tabIndex={showQueuePanel ? 0 : -1}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPlayQueueItem?.(idx);
+                  }}
+                  className="flex-1 min-w-0 flex items-center gap-2 text-left cursor-pointer pointer-events-auto"
+                >
+                  <span className="w-3 text-[11px] font-mono text-white/45 tabular-nums shrink-0 text-center">
+                    {idx + 1}
+                  </span>
+                  <div className={`${compact ? 'w-10 h-10' : 'w-11 h-11'} rounded-lg overflow-hidden bg-white/10 border border-white/15 shrink-0 flex items-center justify-center`}>
+                    {showThumb ? (
+                      <img
+                        src={coverUrl}
+                        alt={display.title}
+                        referrerPolicy="no-referrer"
+                        onError={() =>
+                          coverUrl &&
+                          setQueueCoverErrors((prev) =>
+                            prev[coverUrl] ? prev : { ...prev, [coverUrl]: true }
+                          )
+                        }
+                        className="w-full h-full object-cover"
+                      />
+                    ) : (
+                      <Music className="w-4 h-4 text-white/40" aria-hidden="true" />
+                    )}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className={`${compact ? 'text-[13px]' : 'text-sm'} font-medium text-white truncate leading-snug`}>
+                      {display.title}
+                    </div>
+                    {display.artist && (
+                      <div className={`${compact ? 'text-[11px]' : 'text-xs'} text-white/60 truncate leading-snug mt-0.5`}>
+                        {display.artist}
+                      </div>
+                    )}
+                  </div>
+                </button>
+
+                <div className={`flex ${compact ? 'flex-col gap-0.5' : 'items-center gap-1'} shrink-0`}>
+                  <button
+                    type="button"
+                    tabIndex={showQueuePanel ? 0 : -1}
+                    title="Play next"
+                    aria-label={`Play ${display.title} next`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onPlayNextQueueItem?.(idx);
+                    }}
+                    className={`${compact ? 'w-5 h-5' : 'w-7 h-7'} rounded-full flex items-center justify-center text-cyan-300/70 hover:text-cyan-200 hover:bg-cyan-400/15 transition-colors duration-150 ease-out cursor-pointer pointer-events-auto`}
+                  >
+                    <ArrowUpToLine size={compact ? 11 : 14} />
+                  </button>
+                  <button
+                    type="button"
+                    tabIndex={showQueuePanel ? 0 : -1}
+                    aria-label={`Remove ${display.title}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onRemoveQueueItem?.(idx);
+                    }}
+                    className={`${compact ? 'w-5 h-5' : 'w-7 h-7'} rounded-full flex items-center justify-center text-white/45 hover:text-white hover:bg-white/15 transition-colors duration-150 ease-out cursor-pointer pointer-events-auto`}
+                  >
+                    <X size={compact ? 11 : 14} />
+                  </button>
+                </div>
+              </div>
+            </React.Fragment>
+          );
+        })}
+        {dragState !== null &&
+          dragState.dropIndex === visibleQueueItems.length &&
+          dragState.dropIndex !== dragState.fromIndex + 1 && (
+            <div className="h-[2px] mx-1 rounded-full bg-cyan-400 shadow-[0_0_8px_rgba(34,211,238,0.85)] transition-opacity duration-150 ease-out" />
+          )}
+      </>
+    );
+  };
 
   const handleTogglePlayPause = (e: React.MouseEvent) => {
     e.stopPropagation();
@@ -705,6 +1082,128 @@ export const MusicStage: React.FC<MusicStageProps> = ({
         ) : (
           <div className="absolute inset-0 bg-gradient-to-t from-indigo-950/90 via-transparent to-transparent z-0 transition-opacity duration-300 ease-out" />
         )
+      )}
+
+      {/* Desktop Left-Edge Queue Panel (>=1000px landscape) */}
+      {isDesktopSidePanel && !isVideoFullscreen && (
+        <div
+          aria-hidden={!showQueuePanel}
+          onClick={(e) => e.stopPropagation()}
+          className={`fixed left-6 top-24 w-[min(296px,27vw)] min-w-[264px] max-h-[45vh] z-30 rounded-2xl bg-black/40 backdrop-blur-xl border border-white/10 shadow-[0_20px_50px_rgba(0,0,0,0.65)] flex flex-col overflow-hidden transition-opacity duration-200 ease-out ${
+            showQueuePanel ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <div className="px-3 pt-2.5 pb-1.5 flex items-center justify-between border-b border-white/10 shrink-0">
+            <span className="font-mono text-[10px] tracking-[0.18em] uppercase text-cyan-300/80">
+              Queue ({queueItems.length})
+            </span>
+            <button
+              type="button"
+              tabIndex={showQueuePanel ? 0 : -1}
+              aria-label="Close queue panel"
+              onClick={(e) => {
+                e.stopPropagation();
+                onCloseQueue?.();
+              }}
+              className="w-5 h-5 rounded-full flex items-center justify-center text-white/40 hover:text-white hover:bg-white/10 transition-colors duration-150 ease-out cursor-pointer pointer-events-auto"
+            >
+              <X size={12} />
+            </button>
+          </div>
+
+          <div className="p-1.5 flex flex-col gap-1 overflow-y-auto min-h-0">
+            {renderQueueListBody(true)}
+          </div>
+
+          {hasQueue && (
+            <div className="px-3 py-2 border-t border-white/10 flex items-center justify-between gap-2 shrink-0">
+              {remainingQueueCount > 0 ? (
+                <span className="text-[11px] font-mono text-white/50">+{remainingQueueCount} more</span>
+              ) : (
+                <span />
+              )}
+              <button
+                type="button"
+                tabIndex={showQueuePanel ? 0 : -1}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseQueue?.();
+                  onClearQueue?.();
+                }}
+                className="text-[11px] text-white/55 hover:text-white underline underline-offset-2 transition-colors duration-150 ease-out cursor-pointer pointer-events-auto"
+              >
+                Clear
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Portrait / <1000px Queue Bottom Sheet */}
+      {!isDesktopSidePanel && !isVideoFullscreen && (
+        <>
+          <div
+            aria-hidden={!showQueuePanel}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCloseQueue?.();
+            }}
+            className={`fixed inset-0 z-30 bg-black/30 transition-opacity duration-200 ease-out ${
+              showQueuePanel ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+            }`}
+          />
+          <div
+            aria-hidden={!showQueuePanel}
+            onClick={(e) => e.stopPropagation()}
+            className={`fixed inset-x-0 bottom-0 max-h-[45vh] z-40 rounded-t-3xl bg-black/80 backdrop-blur-xl border-t border-white/15 shadow-[0_-20px_50px_rgba(0,0,0,0.75)] flex flex-col overflow-hidden transition-opacity duration-200 ease-out ${
+              showQueuePanel ? 'opacity-100 pointer-events-auto' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            <div className="px-4 pt-3 pb-2 flex items-center justify-between border-b border-white/10 shrink-0">
+              <span className="font-mono text-[11px] tracking-[0.18em] uppercase text-cyan-300/85">
+                Queue ({queueItems.length})
+              </span>
+              <button
+                type="button"
+                tabIndex={showQueuePanel ? 0 : -1}
+                aria-label="Close queue sheet"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCloseQueue?.();
+                }}
+                className="w-7 h-7 rounded-full flex items-center justify-center text-white/50 hover:text-white hover:bg-white/10 transition-colors duration-150 ease-out cursor-pointer pointer-events-auto"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="px-3 py-2 flex flex-col gap-1 overflow-y-auto min-h-0">
+              {renderQueueListBody(false)}
+            </div>
+
+            {hasQueue && (
+              <div className="px-4 py-2.5 border-t border-white/10 flex items-center justify-between gap-2 shrink-0">
+                {remainingQueueCount > 0 ? (
+                  <span className="text-xs font-mono text-white/50">+{remainingQueueCount} more</span>
+                ) : (
+                  <span />
+                )}
+                <button
+                  type="button"
+                  tabIndex={showQueuePanel ? 0 : -1}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCloseQueue?.();
+                    onClearQueue?.();
+                  }}
+                  className="text-xs text-white/60 hover:text-white underline underline-offset-2 transition-colors duration-150 ease-out cursor-pointer pointer-events-auto"
+                >
+                  Clear
+                </button>
+              </div>
+            )}
+          </div>
+        </>
       )}
 
       {/* Viewport Dock: Loading Pill + (Now Playing Card + Video Tile beside it on >=640px, stacked on portrait) */}
@@ -804,55 +1303,89 @@ export const MusicStage: React.FC<MusicStageProps> = ({
               </div>
             </div>
 
-            {/* Playback Controls */}
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                aria-label={isPlaying ? 'Pause music' : 'Play music'}
-                onClick={handleTogglePlayPause}
-                className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
-              >
-                {isPlaying && !isPaused ? (
-                  <Pause size={18} fill="currentColor" />
-                ) : (
-                  <Play size={18} fill="currentColor" className="ml-0.5" />
-                )}
-              </button>
-
-              {hasQueue && (
+            {/* Playback Controls + Queue Pill */}
+            <div className="flex flex-col lg:flex-row items-end lg:items-center gap-2 shrink-0">
+              <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  aria-label="Next song"
+                  aria-label={isPlaying ? 'Pause music' : 'Play music'}
+                  onClick={handleTogglePlayPause}
+                  className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+                >
+                  {isPlaying && !isPaused ? (
+                    <Pause size={18} fill="currentColor" />
+                  ) : (
+                    <Play size={18} fill="currentColor" className="ml-0.5" />
+                  )}
+                </button>
+
+                {hasQueue && (
+                  <button
+                    type="button"
+                    aria-label="Next song"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onNext?.();
+                    }}
+                    className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+                  >
+                    <SkipForward size={18} fill="currentColor" />
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  aria-label="Stop music"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onNext?.();
+                    onStop?.();
                   }}
-                  className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+                  className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
                 >
-                  <SkipForward size={18} fill="currentColor" />
+                  <Square size={16} fill="currentColor" />
+                </button>
+              </div>
+
+              {hasQueue ? (
+                <button
+                  type="button"
+                  aria-expanded={isQueueOpen}
+                  aria-label={`Toggle queue (${queueItems.length} songs)`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onToggleQueueOpen?.();
+                  }}
+                  className={`px-3 py-1.5 rounded-full text-[11px] font-medium tracking-wide border transition-colors duration-200 ease-out cursor-pointer pointer-events-auto whitespace-nowrap ${
+                    isQueueOpen
+                      ? 'bg-cyan-400/20 text-cyan-200 border-cyan-400/40 hover:bg-cyan-400/30'
+                      : 'bg-white/10 text-white/80 border-white/15 hover:bg-white/20'
+                  }`}
+                >
+                  Queue ({queueItems.length})
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-expanded={isQueueOpen}
+                  aria-label="Queue empty"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isQueueOpen) onCloseQueue?.();
+                  }}
+                  className="px-3 py-1.5 rounded-full text-[11px] font-medium text-white/30 bg-white/[0.04] border border-white/10 cursor-default pointer-events-auto whitespace-nowrap"
+                >
+                  Queue empty
                 </button>
               )}
-
-              <button
-                type="button"
-                aria-label="Stop music"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onStop?.();
-                }}
-                className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
-              >
-                <Square size={16} fill="currentColor" />
-              </button>
             </div>
           </div>
 
-          {hasQueue && queue && (
+          {hasQueue && (
             <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2 text-xs text-cyan-300/80">
-              <span className="truncate">Up next: {nextQueueTitle || queue[0].query}</span>
-              {queue.length > 1 && (
+              <span className="truncate">Up next: {nextQueueTitle || queueItems[0].query}</span>
+              {queueItems.length > 1 && (
                 <span className="shrink-0 font-mono text-[11px] text-cyan-300/70">
-                  +{queue.length - 1} more
+                  +{queueItems.length - 1} more
                 </span>
               )}
             </div>

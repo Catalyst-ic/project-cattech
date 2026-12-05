@@ -1,6 +1,12 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { CatTechFace } from './components/CatTechFace';
-import { GeminiLiveService, type MusicControlResult } from './services/geminiLiveService';
+import {
+  GeminiLiveService,
+  isStandaloneNoSpeechOutput,
+  sanitizeTranscriptChunk,
+  type MusicControlResult,
+  type QueueControlResult
+} from './services/geminiLiveService';
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem } from './types';
 import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle } from 'lucide-react';
 import { analyzeVoiceBand, createVadState, downsampleBuffer, evaluateVoiceActivity, resetVadState } from './utils/audioUtils';
@@ -8,6 +14,7 @@ import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
 import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack } from './services/musicSearchService';
 import { clampStartOffset, normalizeMusicQuery } from './utils/musicSearchUtils';
+import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex, resolveMoveDestinationIndex, resolveQueueIndex } from './utils/musicQueueUtils';
 import { EdgeDetectionService } from './services/edgeDetection';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -168,6 +175,8 @@ const App: React.FC = () => {
   const [typedCount, setTypedCount] = useState(0);
   const [isAudioBlocked, setIsAudioBlocked] = useState(false);
   const [blinkTrigger, setBlinkTrigger] = useState(0);
+  const [isQueueOpen, setIsQueueOpen] = useState(false);
+  const queueAutoCloseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const audioContextRef = useRef<AudioContext | null>(null);
   const outputAudioContextRef = useRef<AudioContext | null>(null);
@@ -248,6 +257,7 @@ const App: React.FC = () => {
   const vadStateRef = useRef(createVadState());
   const preRollAudioRef = useRef<Float32Array[]>([]);
   const isStreamingAudioTurnRef = useRef<boolean>(false);
+  const voicedMsInTurnRef = useRef<number>(0);
 
   // Autonomous Motion Ref
   const autoMoveTimeoutRef = useRef<any>(null);
@@ -542,8 +552,86 @@ const App: React.FC = () => {
     []
   );
 
+  const clearQueueAutoCloseTimer = useCallback(() => {
+    if (queueAutoCloseTimerRef.current) {
+      clearTimeout(queueAutoCloseTimerRef.current);
+      queueAutoCloseTimerRef.current = null;
+    }
+  }, []);
+
+  const openQueuePanelFor8s = useCallback(() => {
+    console.log('[App] openQueuePanelFor8s -> isQueueOpen = true (8s timer)');
+    clearQueueAutoCloseTimer();
+    setIsQueueOpen(true);
+    queueAutoCloseTimerRef.current = setTimeout(() => {
+      queueAutoCloseTimerRef.current = null;
+      setIsQueueOpen(false);
+    }, 8000);
+  }, [clearQueueAutoCloseTimer]);
+
+  const closeQueuePanel = useCallback(() => {
+    console.log('[App] closeQueuePanel -> isQueueOpen = false');
+    clearQueueAutoCloseTimer();
+    setIsQueueOpen(false);
+  }, [clearQueueAutoCloseTimer]);
+
+  const handleToggleQueueOpen = useCallback(() => {
+    clearQueueAutoCloseTimer();
+    setIsQueueOpen(prev => {
+      const next = !prev;
+      console.log('[App] handleToggleQueueOpen ->', next);
+      return next;
+    });
+  }, [clearQueueAutoCloseTimer]);
+
+  const resetFaceToNeutralForMusic = useCallback(() => {
+    clearEmotionSettleTimer();
+    if (pendingFaceUpdateTimerRef.current) {
+      clearTimeout(pendingFaceUpdateTimerRef.current);
+      pendingFaceUpdateTimerRef.current = null;
+    }
+    if (accentRestoreTimerRef.current) {
+      clearTimeout(accentRestoreTimerRef.current);
+      accentRestoreTimerRef.current = null;
+    }
+    if (blinkSwapTimerRef.current) {
+      clearTimeout(blinkSwapTimerRef.current);
+      blinkSwapTimerRef.current = null;
+    }
+    geminiFaceEpochRef.current += 1;
+    lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+    setEmoState(prev =>
+      prev.isThinking || prev.isQuestioning
+        ? { ...prev, isThinking: false, isQuestioning: false }
+        : prev
+    );
+    swapEmotion(EmoEmotion.NEUTRAL, { label: 'NEUTRAL' });
+  }, [clearEmotionSettleTimer, swapEmotion]);
+
+  const resumeRestingFaceAfterMusic = useCallback(() => {
+    clearEmotionSettleTimer();
+    if (pendingFaceUpdateTimerRef.current) {
+      clearTimeout(pendingFaceUpdateTimerRef.current);
+      pendingFaceUpdateTimerRef.current = null;
+    }
+    if (accentRestoreTimerRef.current) {
+      clearTimeout(accentRestoreTimerRef.current);
+      accentRestoreTimerRef.current = null;
+    }
+    if (blinkSwapTimerRef.current) {
+      clearTimeout(blinkSwapTimerRef.current);
+      blinkSwapTimerRef.current = null;
+    }
+    geminiFaceEpochRef.current += 1;
+    lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+    swapEmotion(EmoEmotion.NEUTRAL, { label: 'NEUTRAL' });
+  }, [clearEmotionSettleTimer, swapEmotion]);
+
   const scheduleEmotionSettle = useCallback((emotionHint?: EmoEmotion) => {
     clearEmotionSettleTimer();
+    if (musicActiveRef.current) {
+      return;
+    }
     let delayMs = 3800;
     if (emotionHint === EmoEmotion.EXCITED || emotionHint === EmoEmotion.FUNNY || emotionHint === EmoEmotion.HAPPY) {
       delayMs = 5000;
@@ -555,6 +643,9 @@ const App: React.FC = () => {
 
     emotionSettleTimerRef.current = setTimeout(() => {
       emotionSettleTimerRef.current = null;
+      if (musicActiveRef.current) {
+        return;
+      }
       const current = latestFaceRef.current;
       if (
         current.emotion === EmoEmotion.NEUTRAL ||
@@ -1176,6 +1267,10 @@ const App: React.FC = () => {
     musicCurrentQueryRef.current = cleanQuery;
     if (meta?.mode) musicModeRef.current = meta.mode;
 
+    if (!wasAlreadyActive) {
+      resetFaceToNeutralForMusic();
+    }
+
     prefetchUpcomingQueue(effectiveMode);
 
     const cachedTrack = getCachedClientTrack(cleanQuery, effectiveMode);
@@ -1224,8 +1319,7 @@ const App: React.FC = () => {
         ...prev,
         isThinking: false,
         isListening: false,
-        emotion: prev.emotion === EmoEmotion.THINKING ? EmoEmotion.NEUTRAL : prev.emotion,
-        dynamicConfig: prev.emotion === EmoEmotion.THINKING ? { label: 'NEUTRAL' } : prev.dynamicConfig,
+        isQuestioning: false,
         musicState: {
           ...(prev.musicState ?? { isActive: false }),
           isActive: true,
@@ -1278,6 +1372,7 @@ const App: React.FC = () => {
     } else {
       activeTrackMetaRef.current = null;
       musicActiveRef.current = false;
+      closeQueuePanel();
       setEmoState(prev => ({
         ...prev,
         musicState: {
@@ -1292,9 +1387,10 @@ const App: React.FC = () => {
           currentQuery: musicCurrentQueryRef.current
         }
       }));
+      resumeRestingFaceAfterMusic();
       return { status: 'not_found' };
     }
-  }, [prefetchUpcomingQueue]);
+  }, [closeQueuePanel, prefetchUpcomingQueue, resetFaceToNeutralForMusic, resumeRestingFaceAfterMusic]);
 
   const advanceQueue = useCallback(() => {
     if (musicQueueRef.current.length > 0) {
@@ -1304,6 +1400,12 @@ const App: React.FC = () => {
       const [nextItem, ...rest] = musicQueueRef.current;
       musicQueueRef.current = rest;
       musicCurrentQueryRef.current = nextItem.query;
+      resetFaceToNeutralForMusic();
+      if (rest.length > 0) {
+        openQueuePanelFor8s();
+      } else {
+        closeQueuePanel();
+      }
       void playTrackFromQuery(nextItem.query, 0);
       return;
     }
@@ -1312,6 +1414,7 @@ const App: React.FC = () => {
     activeTrackMetaRef.current = null;
     musicActiveRef.current = false;
     musicCurrentQueryRef.current = undefined;
+    closeQueuePanel();
     setEmoState(prev => ({
       ...prev,
       musicState: {
@@ -1321,8 +1424,124 @@ const App: React.FC = () => {
         currentQuery: undefined
       }
     }));
+    resumeRestingFaceAfterMusic();
     geminiServiceRef.current?.sendText("(System: The queue finished. Say one short cheerful line.)");
-  }, [playTrackFromQuery]);
+  }, [closeQueuePanel, openQueuePanelFor8s, playTrackFromQuery, resetFaceToNeutralForMusic, resumeRestingFaceAfterMusic]);
+
+  const getNowPlayingTitle = useCallback((): string | null => {
+    return activeTrackMetaRef.current?.title || musicCurrentQueryRef.current || null;
+  }, []);
+
+  const getQueueTitles = useCallback((items: readonly QueueItem[]): string[] => {
+    return items.map(item => getQueueItemDisplay(item).title || item.query);
+  }, []);
+
+  const removeFromQueue = useCallback((target: number | string): QueueControlResult => {
+    const idx = resolveQueueIndex(musicQueueRef.current, target);
+    if (idx === null) {
+      return {
+        status: 'not_found',
+        nowPlaying: getNowPlayingTitle(),
+        queue: getQueueTitles(musicQueueRef.current),
+        removed: null,
+      };
+    }
+
+    const nextQueue = [...musicQueueRef.current];
+    const [removedItem] = nextQueue.splice(idx, 1);
+    const removedTitle = getQueueItemDisplay(removedItem).title || removedItem.query;
+    musicQueueRef.current = nextQueue;
+
+    if (musicActiveRef.current) {
+      prefetchUpcomingQueue(musicModeRef.current || 'original');
+    }
+
+    setEmoState(prev => ({
+      ...prev,
+      musicState: prev.musicState
+        ? { ...prev.musicState, queue: [...nextQueue] }
+        : prev.musicState
+    }));
+    if (nextQueue.length > 0) {
+      openQueuePanelFor8s();
+    } else {
+      closeQueuePanel();
+    }
+
+    return {
+      status: 'removed',
+      nowPlaying: getNowPlayingTitle(),
+      queue: getQueueTitles(nextQueue),
+      removed: removedTitle,
+    };
+  }, [closeQueuePanel, getNowPlayingTitle, getQueueTitles, openQueuePanelFor8s, prefetchUpcomingQueue]);
+
+  const reorderQueueItem = useCallback((fromIndex: number, toIndex: number): QueueControlResult => {
+    const currentQueue = musicQueueRef.current;
+    if (
+      fromIndex < 0 ||
+      fromIndex >= currentQueue.length ||
+      toIndex < 0 ||
+      toIndex >= currentQueue.length
+    ) {
+      return {
+        status: 'not_found',
+        nowPlaying: getNowPlayingTitle(),
+        queue: getQueueTitles(currentQueue),
+      };
+    }
+
+    const nextQueue = moveQueueItemAtIndex(currentQueue, fromIndex, toIndex);
+    musicQueueRef.current = nextQueue;
+
+    if (musicActiveRef.current) {
+      prefetchUpcomingQueue(musicModeRef.current || 'original');
+    }
+
+    setEmoState(prev => ({
+      ...prev,
+      musicState: prev.musicState
+        ? { ...prev.musicState, queue: [...nextQueue] }
+        : prev.musicState
+    }));
+    openQueuePanelFor8s();
+
+    return {
+      status: 'moved',
+      nowPlaying: getNowPlayingTitle(),
+      queue: getQueueTitles(nextQueue),
+    };
+  }, [getNowPlayingTitle, getQueueTitles, openQueuePanelFor8s, prefetchUpcomingQueue]);
+
+  const handleRemoveQueueItem = useCallback((index: number) => {
+    void removeFromQueue(index + 1);
+  }, [removeFromQueue]);
+
+  const handlePlayQueueItem = useCallback((index: number) => {
+    const currentQueue = musicQueueRef.current;
+    if (index < 0 || index >= currentQueue.length) return;
+    if (index > 0) {
+      musicQueueRef.current = moveQueueItemAtIndex(currentQueue, index, 0);
+    }
+    advanceQueue();
+  }, [advanceQueue]);
+
+  const handlePlayNextQueueItem = useCallback((index: number) => {
+    void reorderQueueItem(index, 0);
+  }, [reorderQueueItem]);
+
+  const handleMoveQueueItem = useCallback((fromIndex: number, toIndex: number) => {
+    void reorderQueueItem(fromIndex, toIndex);
+  }, [reorderQueueItem]);
+
+  const handleClearQueue = useCallback(() => {
+    musicQueueRef.current = [];
+    closeQueuePanel();
+    setEmoState(prev => ({
+      ...prev,
+      musicState: prev.musicState ? { ...prev.musicState, queue: [] } : prev.musicState
+    }));
+  }, [closeQueuePanel]);
 
   const handlePlaybackError = useCallback(() => {
     if (musicQueueRef.current.length > 0) {
@@ -1334,12 +1553,14 @@ const App: React.FC = () => {
     musicSearchEpochRef.current += 1;
     activeTrackMetaRef.current = null;
     musicCurrentQueryRef.current = undefined;
+    musicActiveRef.current = false;
+    closeQueuePanel();
     setEmoState(prev => ({
       ...prev,
       musicState: { ...prev.musicState, isActive: false },
       isSpeaking: false
     }));
-    musicActiveRef.current = false;
+    resumeRestingFaceAfterMusic();
 
     if (geminiServiceRef.current) {
       const phrases = [
@@ -1350,7 +1571,7 @@ const App: React.FC = () => {
       const phrase = phrases[Math.floor(Math.random() * phrases.length)];
       geminiServiceRef.current.sendText(`(System: Playback failed. Say EXACTLY: "${phrase}" then wait for instructions.)`);
     }
-  }, [advanceQueue, stopAudioPlayback]);
+  }, [advanceQueue, closeQueuePanel, resumeRestingFaceAfterMusic, stopAudioPlayback]);
 
   const handleTrackEnded = useCallback(() => {
     advanceQueue();
@@ -1363,16 +1584,18 @@ const App: React.FC = () => {
     musicQueueRef.current = [];
     musicHistoryRef.current = [];
     musicCurrentQueryRef.current = undefined;
+    musicActiveRef.current = false;
+    closeQueuePanel();
     setEmoState(prev => ({
       ...prev,
       musicState: { isActive: false },
       isSpeaking: false
     }));
-    musicActiveRef.current = false;
+    resumeRestingFaceAfterMusic();
     if (geminiServiceRef.current) {
       geminiServiceRef.current.sendText("(System: User clicked STOP MUSIC. Immediately stop singing and exit music mode.)");
     }
-  }, [stopAudioPlayback]);
+  }, [closeQueuePanel, resumeRestingFaceAfterMusic, stopAudioPlayback]);
 
   const startSession = async () => {
     if (isSessionStartingOrActiveRef.current || emoState.isConnected || isConnecting) return;
@@ -1517,6 +1740,7 @@ const App: React.FC = () => {
 
           if (isMicMutedRef.current) {
             preRollAudioRef.current = [];
+            voicedMsInTurnRef.current = 0;
             if (isStreamingAudioTurnRef.current) {
               isStreamingAudioTurnRef.current = false;
               geminiServiceRef.current?.completeAudioTurn();
@@ -1533,6 +1757,7 @@ const App: React.FC = () => {
 
           const inputData = e.inputBuffer.getChannelData(0);
           const inputSampleRate = ctx.sampleRate;
+          const frameDurationMs = (inputData.length / Math.max(1, inputSampleRate)) * 1000;
           const targetRate = 16000;
           const downsampledData = downsampleBuffer(inputData, inputSampleRate, targetRate);
           const now = Date.now();
@@ -1554,6 +1779,7 @@ const App: React.FC = () => {
             now < echoCooldownUntilRef.current
           ) {
             preRollAudioRef.current = [];
+            voicedMsInTurnRef.current = 0;
             isStreamingAudioTurnRef.current = false;
             speechStartTimeRef.current = 0;
             isUserSpeakingRef.current = false;
@@ -1585,6 +1811,7 @@ const App: React.FC = () => {
               lastVoiceActivityTimeRef.current = now;
               isUserSpeakingRef.current = true;
               lastInteractionTimeRef.current = now;
+              voicedMsInTurnRef.current += frameDurationMs * (wasUserSpeaking ? 1 : 2);
 
               if (!wasUserSpeaking) {
                 justStartedSpeaking = true;
@@ -1612,6 +1839,7 @@ const App: React.FC = () => {
 
           const withinTurnHangover =
             isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
+          const hadSubstantialSpeechInTurn = voicedMsInTurnRef.current >= 120;
 
           if (geminiServiceRef.current && ctx.state === 'running' && !isInWarmup) {
             if (withinTurnHangover) {
@@ -1627,8 +1855,11 @@ const App: React.FC = () => {
             } else {
               if (isStreamingAudioTurnRef.current) {
                 isStreamingAudioTurnRef.current = false;
-                geminiServiceRef.current.completeAudioTurn();
+                if (voicedMsInTurnRef.current >= 120) {
+                  geminiServiceRef.current.completeAudioTurn();
+                }
               }
+              voicedMsInTurnRef.current = 0;
               preRollAudioRef.current.push(downsampledData);
               if (preRollAudioRef.current.length > 8) {
                 preRollAudioRef.current.shift();
@@ -1636,6 +1867,7 @@ const App: React.FC = () => {
             }
           } else {
             preRollAudioRef.current = [];
+            voicedMsInTurnRef.current = 0;
             isStreamingAudioTurnRef.current = false;
           }
 
@@ -1658,13 +1890,13 @@ const App: React.FC = () => {
               if (isSignalAboveNoise && isUserSpeakingRef.current) {
                 isThinking = false;
               } else if (isUserSpeakingRef.current && !withinSilenceWindow) {
-                isThinking = true;
+                isThinking = hadSubstantialSpeechInTurn;
                 isUserSpeakingRef.current = false;
               }
 
               const userJustStopped = wasUserSpeakingRef.current && !speakingTurnActive;
               if (userJustStopped) {
-                isThinking = true;
+                isThinking = hadSubstantialSpeechInTurn;
                 isUserSpeakingRef.current = false;
               }
               wasUserSpeakingRef.current = speakingTurnActive;
@@ -1705,8 +1937,8 @@ const App: React.FC = () => {
             console.log(`[App] Obstacle detected: ${direction} at ${distance}cm`);
             setEmoState(prev => ({
               ...prev,
-              emotion: EmoEmotion.ANGRY,
-              dynamicConfig: { label: 'OBSTACLE!' },
+              emotion: EmoEmotion.DYNAMIC,
+              dynamicConfig: { label: 'worried', intensity: 'soft' },
               obstacleDetected: true,
               obstacleDirection: direction,
               isMoving: false
@@ -1714,7 +1946,7 @@ const App: React.FC = () => {
 
             setTimeout(() => {
               setEmoState(prev => {
-                if (prev.obstacleDetected && prev.emotion === EmoEmotion.ANGRY && prev.dynamicConfig?.label === 'OBSTACLE!') {
+                if (prev.obstacleDetected && prev.emotion === EmoEmotion.DYNAMIC && prev.dynamicConfig?.label === 'worried') {
                   return {
                     ...prev,
                     emotion: EmoEmotion.NEUTRAL,
@@ -1766,10 +1998,13 @@ const App: React.FC = () => {
         }
 
         const commit = () => {
+          if (musicActiveRef.current) {
+            return;
+          }
           swapEmotion(emotion, config, {
             afterSwap: () => {
               lastFaceUpdateAtRef.current = Date.now();
-              if (!isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
+              if (!musicActiveRef.current && !isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
                 scheduleEmotionSettle(emotion);
               }
             }
@@ -1793,12 +2028,10 @@ const App: React.FC = () => {
           playAudioBuffer(buffer);
         },
         onModelText: (text) => {
-          const cleanText = text.trim();
-          if (!cleanText) {
-            if (!aiTurnCompletedRef.current) {
-              setLiveAIResponse('');
-              setTypedCount(0);
-            }
+          const cleanText = sanitizeTranscriptChunk(text).trim();
+          if (!cleanText || isStandaloneNoSpeechOutput(text)) {
+            setLiveAIResponse('');
+            setTypedCount(0);
             return;
           }
 
@@ -1830,6 +2063,9 @@ const App: React.FC = () => {
           }
         },
         onFaceUpdate: (emotion, config) => {
+          if (musicActiveRef.current) {
+            return;
+          }
           lastGeminiFaceRef.current = { emotion, dynamicConfig: config };
           geminiFaceEpochRef.current += 1;
           if (accentRestoreTimerRef.current) {
@@ -1926,6 +2162,9 @@ const App: React.FC = () => {
               musicQueueRef.current = nextQueue;
               musicHistoryRef.current = [];
               musicCurrentQueryRef.current = metadata.search_query;
+              if (nextQueue.length > 0) {
+                openQueuePanelFor8s();
+              }
               return await playTrackFromQuery(metadata.search_query, metadata.start_offset || 0, metadata);
             }
             return { status: 'not_found' };
@@ -1936,13 +2175,21 @@ const App: React.FC = () => {
             musicQueueRef.current = [];
             musicHistoryRef.current = [];
             musicCurrentQueryRef.current = undefined;
+            closeQueuePanel();
             setEmoState(prev => ({ ...prev, musicState: { isActive: false } }));
+            resumeRestingFaceAfterMusic();
             return { status: 'stopped' };
           }
         },
-        onQueueControl: (action, songs) => {
+        onQueueControl: (action, args) => {
+          console.log('[App] onQueueControl received:', action, args, {
+            isMusicActive: musicActiveRef.current,
+            queueLength: musicQueueRef.current.length,
+          });
+
           if (action === 'next') {
             advanceQueue();
+            return { status: 'ok', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
           } else if (action === 'previous') {
             if (musicHistoryRef.current.length > 0) {
               const prevItem = musicHistoryRef.current[musicHistoryRef.current.length - 1];
@@ -1951,39 +2198,90 @@ const App: React.FC = () => {
                 musicQueueRef.current = [{ query: musicCurrentQueryRef.current }, ...musicQueueRef.current];
               }
               musicCurrentQueryRef.current = prevItem.query;
+              resetFaceToNeutralForMusic();
+              if (musicQueueRef.current.length > 0) {
+                openQueuePanelFor8s();
+              }
               void playTrackFromQuery(prevItem.query, 0);
             }
+            return { status: 'ok', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
           } else if (action === 'add') {
-            const added: QueueItem[] = Array.isArray(songs)
-              ? songs
+            const added: QueueItem[] = Array.isArray(args?.songs)
+              ? args.songs
                   .map(s => (typeof s === 'string' ? s.trim() : ''))
                   .filter(Boolean)
                   .map(query => ({ query }))
               : [];
-            if (added.length === 0) return;
+            if (added.length === 0) {
+              return { status: 'empty', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
+            }
 
             if (!musicActiveRef.current) {
               const [first, ...rest] = added;
               musicQueueRef.current = [...musicQueueRef.current, ...rest];
               musicCurrentQueryRef.current = first.query;
+              if (musicQueueRef.current.length > 0) {
+                openQueuePanelFor8s();
+              }
               void playTrackFromQuery(first.query, 0);
-            } else {
-              musicQueueRef.current = [...musicQueueRef.current, ...added];
-              prefetchUpcomingQueue(musicModeRef.current || 'original');
-              setEmoState(prev => ({
-                ...prev,
-                musicState: prev.musicState
-                  ? { ...prev.musicState, queue: [...musicQueueRef.current] }
-                  : prev.musicState
-              }));
+              return { status: 'added', nowPlaying: first.query, queue: getQueueTitles(musicQueueRef.current) };
             }
-          } else if (action === 'clear') {
-            musicQueueRef.current = [];
+
+            const { queue: nextQueue, resolved } = insertQueueItemsAtPlacement(
+              musicQueueRef.current,
+              added,
+              {
+                position: args?.position,
+                before: args?.before,
+                after: args?.after,
+                next: args?.next,
+              }
+            );
+            if (!resolved) {
+              return { status: 'not_found', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
+            }
+
+            musicQueueRef.current = nextQueue;
+            prefetchUpcomingQueue(musicModeRef.current || 'original');
             setEmoState(prev => ({
               ...prev,
-              musicState: prev.musicState ? { ...prev.musicState, queue: [] } : prev.musicState
+              musicState: prev.musicState
+                ? { ...prev.musicState, queue: [...nextQueue] }
+                : prev.musicState
             }));
+            openQueuePanelFor8s();
+            return { status: 'added', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(nextQueue) };
+          } else if (action === 'remove') {
+            return removeFromQueue(args?.target ?? '');
+          } else if (action === 'move') {
+            const currentQueue = musicQueueRef.current;
+            const fromIndex = args?.target != null ? resolveQueueIndex(currentQueue, args.target) : null;
+            if (fromIndex === null) {
+              return { status: 'not_found', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(currentQueue) };
+            }
+            const toIndex = resolveMoveDestinationIndex(currentQueue, fromIndex, {
+              position: args?.position,
+              before: args?.before,
+              after: args?.after,
+              to: args?.to,
+            });
+            if (toIndex === null) {
+              return { status: 'not_found', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(currentQueue) };
+            }
+            return reorderQueueItem(fromIndex, toIndex);
+          } else if (action === 'show') {
+            console.log('[App] onQueueControl SHOW -> calling openQueuePanelFor8s()');
+            openQueuePanelFor8s();
+            return { status: 'shown', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
+          } else if (action === 'hide') {
+            console.log('[App] onQueueControl HIDE -> calling closeQueuePanel()');
+            closeQueuePanel();
+            return { status: 'hidden', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
+          } else if (action === 'clear') {
+            handleClearQueue();
+            return { status: 'cleared', nowPlaying: getNowPlayingTitle(), queue: [] };
           }
+          return { status: 'ok', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
         },
         onVideoControl: (fullscreen) => {
           setEmoState(prev => ({
@@ -2015,6 +2313,7 @@ const App: React.FC = () => {
       speechStartTimeRef.current = 0;
       lastInteractionTimeRef.current = Date.now();
       preRollAudioRef.current = [];
+      voicedMsInTurnRef.current = 0;
       isStreamingAudioTurnRef.current = false;
       geminiServiceRef.current = gemini;
       await unlockOutputAudio(outCtx);
@@ -2177,6 +2476,7 @@ const App: React.FC = () => {
     setIsMicMuted(false);
     musicSearchEpochRef.current += 1;
     musicActiveRef.current = false;
+    closeQueuePanel();
     musicModeRef.current = 'original';
     musicQueueRef.current = [];
     musicHistoryRef.current = [];
@@ -2217,10 +2517,18 @@ const App: React.FC = () => {
         musicState={emoState.musicState || { isActive: false }}
         volume={emoState.volumeLevel}
         isSpeaking={emoState.isSpeaking}
+        isQueueOpen={isQueueOpen}
         onPlaybackError={handlePlaybackError}
         onTrackEnded={handleTrackEnded}
         onStop={handleStopMusic}
         onNext={advanceQueue}
+        onToggleQueueOpen={handleToggleQueueOpen}
+        onCloseQueue={closeQueuePanel}
+        onRemoveQueueItem={handleRemoveQueueItem}
+        onPlayQueueItem={handlePlayQueueItem}
+        onPlayNextQueueItem={handlePlayNextQueueItem}
+        onMoveQueueItem={handleMoveQueueItem}
+        onClearQueue={handleClearQueue}
         onToggleVideoFullscreen={(fullscreen) => {
           setEmoState(prev => ({
             ...prev,

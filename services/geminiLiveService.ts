@@ -2,7 +2,10 @@ import { EmoEmotion, DynamicFaceConfig } from "../types";
 import { arrayBufferToBase64 } from "../utils/audioUtils";
 
 const NON_SPEECH_MARKER_REGEX =
-    /<[^>]*(?:no\s+speech|no\s+audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^>]*>|\[[^\]]*(?:no\s+speech|no\s+audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^\]]*\]|\{[^}]*(?:no\s+speech|no\s+audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^}]*\}|\(\s*(?:no\s+speech(?:\s+detected)?|no\s+audio|noise|silence(?:\s+detected)?|inaudible|unintelligible|pause|background\s+(?:noise|music)|music|static|cough|sigh|breath|thinking|thought)\s*\)/gi;
+    /<[^>]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^>]*>|&lt;(?:(?!&gt;).)*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)(?:(?!&gt;).)*&gt;|＜[^＞]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^＞]*＞|\[[^\]]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^\]]*\]|\{[^}]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^}]*\}|\(\s*(?:no[\s_-]*(?:user[\s_-]*)?speech(?:[\s_-]*detected)?|no[\s_-]*audio|noise|silence(?:[\s_-]*detected)?|inaudible|unintelligible|pause|background[\s_-]+(?:noise|music)|music|static|cough|sigh|breath|thinking|thought)\s*\)|(?:<|\[|\{|\(|＜|&lt;)\s*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible)[^\n>\}\)\]＞]*$/gi;
+
+const EXPLICIT_NO_SPEECH_TAG_REGEX =
+    /(?:<|＜|&lt;|\[|\{|\()\s*no[\s_-]*(?:user[\s_-]*)?(?:speech|audio)[^\n>\}\)\]＞]*(?:>|＞|&gt;|\]|\}|\))?/i;
 
 const THOUGHT_HEADING_REGEX = /(?:^|\n)\s*\*\*[^*\n]{2,100}\*\*\s*(?:\n|$)/g;
 
@@ -13,18 +16,29 @@ export function sanitizeTranscriptChunk(text: string): string {
 }
 
 function stripIncompleteStreamingMarker(text: string): string {
-    return sanitizeTranscriptChunk(text).replace(/(?:<|\[|\{|\()[^>\}\)\]\n]{0,40}$/g, "");
+    return sanitizeTranscriptChunk(text).replace(/(?:<|\[|\{|\(|＜|&lt;)[^>\}\)\]＞\n]{0,60}$/g, "");
+}
+
+function normalizeNonSpeechText(text: string): string {
+    return text
+        .replace(/[`"'“”‘’<>＜＞\[\]{}()]/g, " ")
+        .replace(/[_-]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
 }
 
 function isPendingNonSpeechPrefix(text: string): boolean {
-    const t = text.trim().toLowerCase();
+    const t = normalizeNonSpeechText(text);
     if (!t) return true;
     const candidates = [
         "no",
         "no speech",
         "no speech detected",
+        "no speech heard",
         "no audio",
         "no user speech",
+        "no voice",
         "silence",
         "silence detected",
         "inaudible",
@@ -35,14 +49,29 @@ function isPendingNonSpeechPrefix(text: string): boolean {
         "ambient noise",
         "nothing",
         "nothing said",
+        "nothing heard",
     ];
     return candidates.some((c) => c === t || (t.length >= 2 && c.startsWith(t)));
 }
 
 export function isStandaloneNoSpeechOutput(text: string): boolean {
-    const trimmed = sanitizeTranscriptChunk(text).trim();
-    if (!trimmed) return true;
-    return /^(?:no\s+(?:speech|audio|user\s+speech)(?:\s+detected)?|silence(?:\s+detected)?|background\s+(?:noise|music|sound)|ambient\s+noise|inaudible|unintelligible|nothing\s+(?:said|heard))[.!?,:\s]*$/i.test(trimmed);
+    const cleaned = sanitizeTranscriptChunk(text).trim();
+    if (!cleaned) return true;
+    // Pure punctuation / symbols left after stripping tags (e.g. `""`, `.`, `-`)
+    if (!/[\p{L}\p{N}]/u.test(cleaned)) return true;
+    const normalized = normalizeNonSpeechText(cleaned).replace(/[.!?,:;~]+$/g, "").trim();
+    if (!normalized) return true;
+    return /^(?:no\s+(?:speech|audio|user\s+speech|voice)(?:\s+(?:detected|heard|found))?|nospeech|silence(?:\s+detected)?|background\s+(?:noise|music|sound)|ambient\s+noise|inaudible|unintelligible|nothing\s+(?:said|heard|spoken))$/i.test(normalized);
+}
+
+function isConfirmedNoSpeechTurnText(rawText: string): boolean {
+    if (EXPLICIT_NO_SPEECH_TAG_REGEX.test(rawText) && isStandaloneNoSpeechOutput(rawText)) {
+        return true;
+    }
+    const stripped = sanitizeTranscriptChunk(rawText).trim();
+    if (!stripped) return EXPLICIT_NO_SPEECH_TAG_REGEX.test(rawText);
+    const normalized = normalizeNonSpeechText(stripped).replace(/[.!?,:;~]+$/g, "").trim();
+    return /^(?:no\s+(?:speech|audio|user\s+speech|voice)(?:\s+(?:detected|heard|found))?|nospeech|silence(?:\s+detected)?|inaudible|unintelligible|nothing\s+(?:said|heard|spoken))$/i.test(normalized);
 }
 
 export interface MusicControlResult {
@@ -50,6 +79,34 @@ export interface MusicControlResult {
     title?: string;
     artist?: string;
     queueLength?: number;
+}
+
+export type QueueControlAction =
+    | 'next'
+    | 'previous'
+    | 'add'
+    | 'remove'
+    | 'move'
+    | 'show'
+    | 'hide'
+    | 'clear';
+
+export interface QueueControlArgs {
+    songs?: string[];
+    target?: string;
+    position?: number;
+    before?: string;
+    after?: string;
+    to?: string;
+    next?: boolean;
+    [key: string]: unknown;
+}
+
+export interface QueueControlResult {
+    status: string;
+    nowPlaying?: string | null;
+    queue?: string[];
+    removed?: string | null;
 }
 
 interface ServiceConfig {
@@ -75,7 +132,10 @@ interface ServiceConfig {
         start_offset?: number;
         queue?: string[];
     }) => Promise<MusicControlResult | void> | MusicControlResult | void;
-    onQueueControl?: (action: 'next' | 'previous' | 'add' | 'clear', songs?: string[]) => void;
+    onQueueControl?: (
+        action: QueueControlAction,
+        args?: QueueControlArgs
+    ) => Promise<QueueControlResult | void> | QueueControlResult | void;
     onVideoControl?: (fullscreen: boolean) => void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
 }
@@ -123,6 +183,8 @@ export class GeminiLiveService {
     private hasSpeechOrTextInTurn: boolean = false;
     private hasToolCallInTurn: boolean = false;
     private suppressDuplicateTurn: boolean = false;
+    private suppressNonSpeechTurn: boolean = false;
+    private emittedCaptionInTurn: boolean = false;
     private lastCompletedAiTurn: { normalized: string; at: number; hadNewInputAfter: boolean } | null = null;
     private cancelledToolCallIds: Set<string> = new Set();
     private pendingFaceUpdate: {
@@ -157,6 +219,8 @@ export class GeminiLiveService {
         this.hasSpeechOrTextInTurn = false;
         this.hasToolCallInTurn = false;
         this.suppressDuplicateTurn = false;
+        this.suppressNonSpeechTurn = false;
+        this.emittedCaptionInTurn = false;
         this.lastCompletedAiTurn = null;
 
         if (this.reconnectTimeoutId) {
@@ -393,6 +457,8 @@ export class GeminiLiveService {
         this.hasToolCallInTurn = false;
         this.isInThinkingState = false;
         this.suppressDuplicateTurn = false;
+        this.suppressNonSpeechTurn = false;
+        this.emittedCaptionInTurn = false;
         this.lastCompletedAiTurn = null;
 
         if (this.websocket) {
@@ -1145,15 +1211,42 @@ Do this NOW before doing anything else.`;
                             name: fc.name
                         });
                     } else if (fc.name === 'music_queue_control') {
-                        const args = (fc.args || {}) as any;
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        console.log('[GeminiService] music_queue_control received:', rawArgs);
+                        const action = rawArgs.action as QueueControlAction;
+                        const forwardedArgs: QueueControlArgs = {
+                            ...rawArgs,
+                            songs: Array.isArray(rawArgs.songs) ? (rawArgs.songs as string[]) : undefined,
+                            target: rawArgs.target != null ? String(rawArgs.target) : undefined,
+                            position:
+                                typeof rawArgs.position === 'number'
+                                    ? rawArgs.position
+                                    : typeof rawArgs.position === 'string' &&
+                                      rawArgs.position.trim() !== '' &&
+                                      Number.isFinite(Number(rawArgs.position))
+                                        ? Number(rawArgs.position)
+                                        : undefined,
+                            before: rawArgs.before != null ? String(rawArgs.before) : undefined,
+                            after: rawArgs.after != null ? String(rawArgs.after) : undefined,
+                            to: rawArgs.to != null ? String(rawArgs.to) : undefined,
+                            next: typeof rawArgs.next === 'boolean' ? rawArgs.next : undefined,
+                        };
+
+                        let queueResult: QueueControlResult = { status: 'ok' };
                         if (this.config.onQueueControl) {
-                            this.config.onQueueControl(
-                                args.action,
-                                Array.isArray(args.songs) ? args.songs : undefined
-                            );
+                            try {
+                                const res = await this.config.onQueueControl(action, forwardedArgs);
+                                if (res && typeof res === 'object') {
+                                    queueResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] music_queue_control handler error:', err);
+                                queueResult = { status: 'error' };
+                            }
                         }
+                        console.log('[GeminiService] music_queue_control responding:', queueResult);
                         toolResponses.push({
-                            response: { result: { status: 'ok' } },
+                            response: { result: queueResult },
                             id: fc.id,
                             name: fc.name
                         });
@@ -1250,7 +1343,7 @@ Do this NOW before doing anything else.`;
         }
 
         if (data.type === "audio" && typeof data.data === "string" && data.data.length > 0) {
-            if (this.suppressDuplicateTurn) {
+            if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
                 return;
             }
             try {
@@ -1264,7 +1357,7 @@ Do this NOW before doing anything else.`;
                 }
 
                 const audioBuffer = await this.decodeAudioData(bytes);
-                if (!audioBuffer || this.suppressDuplicateTurn) return;
+                if (!audioBuffer || this.suppressDuplicateTurn || this.suppressNonSpeechTurn) return;
 
                 this.hasAudioStartedInTurn = true;
                 this.hasSpeechOrTextInTurn = true;
@@ -1288,22 +1381,36 @@ Do this NOW before doing anything else.`;
         }
 
         if (data.type === "text" && typeof data.text === "string") {
-            const cleanText = sanitizeTranscriptChunk(data.text).trim();
+            if (isConfirmedNoSpeechTurnText(data.text)) {
+                const hadAudioOrText = this.hasAudioStartedInTurn || this.hasSpeechOrTextInTurn;
+                this.suppressNonSpeechTurn = true;
+                this.clearPendingFaceUpdate();
+                if (this.emittedCaptionInTurn) {
+                    this.emittedCaptionInTurn = false;
+                    this.config.onModelText?.("");
+                }
+                if (hadAudioOrText) {
+                    this.config.onInterrupted();
+                }
+                return;
+            }
+            const cleanText = stripIncompleteStreamingMarker(data.text).trim();
             if (!cleanText || isStandaloneNoSpeechOutput(cleanText) || /^\*\*[^*\n]+\*\*/.test(data.text.trim())) {
                 return;
             }
-            if (this.suppressDuplicateTurn) {
+            if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
                 return;
             }
             this.hasSpeechOrTextInTurn = true;
             this.lastAIResponse = cleanText;
+            this.emittedCaptionInTurn = true;
             this.config.onModelText?.(this.lastAIResponse);
             return;
         }
 
         if (data.type === "inputTranscript" && typeof data.text === "string") {
             this.currentInputTranscript += data.text;
-            const cleaned = sanitizeTranscriptChunk(this.currentInputTranscript).trim();
+            const cleaned = stripIncompleteStreamingMarker(this.currentInputTranscript).trim();
             if (cleaned && !isStandaloneNoSpeechOutput(cleaned) && !isPendingNonSpeechPrefix(cleaned)) {
                 if (this.lastCompletedAiTurn) {
                     this.lastCompletedAiTurn.hadNewInputAfter = true;
@@ -1316,12 +1423,27 @@ Do this NOW before doing anything else.`;
 
         if (data.type === "outputTranscript" && typeof data.text === "string") {
             this.currentTurnTranscript += data.text;
-            if (this.suppressDuplicateTurn) {
+            if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
+                return;
+            }
+            if (isConfirmedNoSpeechTurnText(this.currentTurnTranscript)) {
+                const hadAudioOrText = this.hasAudioStartedInTurn || this.hasSpeechOrTextInTurn;
+                this.suppressNonSpeechTurn = true;
+                this.clearPendingFaceUpdate();
+                if (this.emittedCaptionInTurn) {
+                    this.emittedCaptionInTurn = false;
+                    this.config.onModelText?.("");
+                }
+                if (hadAudioOrText) {
+                    this.config.onInterrupted();
+                }
+                console.warn("[GeminiService] Suppressed non-speech output turn:", this.currentTurnTranscript.trim());
                 return;
             }
             const cleanedForDisplay = stripIncompleteStreamingMarker(this.currentTurnTranscript).trim();
             if (!cleanedForDisplay || isStandaloneNoSpeechOutput(cleanedForDisplay)) {
-                if (this.hasSpeechOrTextInTurn) {
+                if (this.emittedCaptionInTurn) {
+                    this.emittedCaptionInTurn = false;
                     this.config.onModelText?.("");
                 }
                 return;
@@ -1341,6 +1463,7 @@ Do this NOW before doing anything else.`;
             ) {
                 this.suppressDuplicateTurn = true;
                 this.clearPendingFaceUpdate();
+                this.emittedCaptionInTurn = false;
                 this.config.onModelText?.("");
                 this.config.onInterrupted();
                 console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
@@ -1348,6 +1471,7 @@ Do this NOW before doing anything else.`;
             }
 
             this.hasSpeechOrTextInTurn = true;
+            this.emittedCaptionInTurn = true;
             this.config.onModelText?.(cleanedForDisplay);
             return;
         }
@@ -1360,20 +1484,29 @@ Do this NOW before doing anything else.`;
             this.hasToolCallInTurn = false;
             this.isInThinkingState = false;
             this.suppressDuplicateTurn = false;
+            this.suppressNonSpeechTurn = false;
+            this.emittedCaptionInTurn = false;
             this.clearPendingFaceUpdate();
             this.config.onInterrupted();
             return;
         }
 
         if (data.type === "turnComplete") {
-            if (this.suppressDuplicateTurn) {
+            if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
                 this.suppressDuplicateTurn = false;
+                this.suppressNonSpeechTurn = false;
                 this.hasAudioStartedInTurn = false;
                 this.hasSpeechOrTextInTurn = false;
                 this.hasToolCallInTurn = false;
+                this.currentInputTranscript = "";
                 this.currentTurnTranscript = "";
+                this.lastUserInput = "";
                 this.lastAIResponse = "";
                 this.isProcessingInput = false;
+                if (this.emittedCaptionInTurn) {
+                    this.emittedCaptionInTurn = false;
+                    this.config.onModelText?.("");
+                }
                 this.config.onTurnComplete();
                 return;
             }
@@ -1400,8 +1533,10 @@ Do this NOW before doing anything else.`;
             if (spokenTranscript) {
                 if (!this.lastAIResponse || this.lastAIResponse.startsWith("[AI responded") || /^\[Changed face to:[^\]]+\]$/.test(this.lastAIResponse.trim())) {
                     this.lastAIResponse = spokenTranscript;
+                    this.emittedCaptionInTurn = false;
                     this.config.onModelText?.(this.lastAIResponse);
                 } else {
+                    this.emittedCaptionInTurn = false;
                     this.lastAIResponse = `${this.lastAIResponse.trim()} ${spokenTranscript}`;
                 }
                 this.lastCompletedAiTurn = {
@@ -1409,6 +1544,11 @@ Do this NOW before doing anything else.`;
                     at: Date.now(),
                     hadNewInputAfter: false,
                 };
+            } else {
+                if (this.emittedCaptionInTurn) {
+                    this.config.onModelText?.("");
+                }
+                this.emittedCaptionInTurn = false;
             }
             this.currentInputTranscript = "";
 
@@ -1416,10 +1556,10 @@ Do this NOW before doing anything else.`;
                 this.isInThinkingState = false;
             }
 
-            if (this.lastUserInput) {
+            if (this.lastUserInput && !isStandaloneNoSpeechOutput(this.lastUserInput)) {
                 this.updateConversationContext("user", this.lastUserInput);
             }
-            if (this.lastAIResponse) {
+            if (this.lastAIResponse && !isStandaloneNoSpeechOutput(this.lastAIResponse)) {
                 this.updateConversationContext("ai", this.lastAIResponse);
             }
 
