@@ -6,7 +6,9 @@ import {
   endsWithQuestionMark,
   extractLatestPhrase,
   getTrailingQuestionIndex,
+  isBackchannelOnlyTranscript,
   isExplicitEmotionCommand,
+  isImmediateInterruptTranscript,
   quickAffect,
 } from './affect';
 
@@ -163,4 +165,37 @@ test('extractLatestPhrase and countWords return the trailing sentence/phrase cle
   assert.equal(extractLatestPhrase('Are you okay?'), 'Are you okay?');
   assert.equal(countWords('one two three four'), 4);
   assert.equal(countWords('मलाई धेरै दुख छ'), 4);
+});
+
+test('isBackchannelOnlyTranscript distinguishes fillers/backchannels from real commands', () => {
+  assert.equal(isBackchannelOnlyTranscript('hmm'), true);
+  assert.equal(isBackchannelOnlyTranscript('Hmm...'), true);
+  assert.equal(isBackchannelOnlyTranscript('hmmmmmm'), true);
+  assert.equal(isBackchannelOnlyTranscript('hum'), true);
+  assert.equal(isBackchannelOnlyTranscript('uh-huh'), true);
+  assert.equal(isBackchannelOnlyTranscript('mm-hmm yeah'), true);
+  assert.equal(isBackchannelOnlyTranscript('okay'), true);
+  assert.equal(isBackchannelOnlyTranscript('i see'), true);
+  assert.equal(isBackchannelOnlyTranscript('हम्'), true);
+  assert.equal(isBackchannelOnlyTranscript('हाँ अच्छा'), true);
+
+  assert.equal(isBackchannelOnlyTranscript('stop'), false);
+  assert.equal(isBackchannelOnlyTranscript('no wait'), false);
+  assert.equal(isBackchannelOnlyTranscript('hmm what is that?'), false);
+  assert.equal(isBackchannelOnlyTranscript('okay play jazz'), false);
+  assert.equal(isBackchannelOnlyTranscript('yes'), false);
+});
+
+test('isImmediateInterruptTranscript immediately confirms explicit commands and multi-word speech while deferring fillers or ambiguous 1-2 word mutters', () => {
+  assert.equal(isImmediateInterruptTranscript('hmm'), false);
+  assert.equal(isImmediateInterruptTranscript('hum'), false);
+  assert.equal(isImmediateInterruptTranscript('yeah okay'), false);
+  assert.equal(isImmediateInterruptTranscript('yes'), false);
+
+  assert.equal(isImmediateInterruptTranscript('stop'), true);
+  assert.equal(isImmediateInterruptTranscript('wait'), true);
+  assert.equal(isImmediateInterruptTranscript('hey cattech'), true);
+  assert.equal(isImmediateInterruptTranscript('hmm what is that?'), true);
+  assert.equal(isImmediateInterruptTranscript('tell me a joke'), true);
+  assert.equal(isImmediateInterruptTranscript('play jazz music'), true);
 });

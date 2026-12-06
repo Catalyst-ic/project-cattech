@@ -138,6 +138,7 @@ interface ServiceConfig {
     ) => Promise<QueueControlResult | void> | QueueControlResult | void;
     onVideoControl?: (fullscreen: boolean) => void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
+    onCommandToolCall?: (toolName: string) => void;
 }
 
 export class GeminiLiveService {
@@ -988,6 +989,25 @@ Do this NOW before doing anything else.`;
                 const fc = data.functionCalls[fcIdx];
                 if (typeof fc?.id === "string" && this.cancelledToolCallIds.has(fc.id)) {
                     continue;
+                }
+                if (
+                    typeof fc?.name === "string" &&
+                    fc.name !== "update_face" &&
+                    [
+                        "enter_nap_mode",
+                        "remember",
+                        "control_robot",
+                        "mute_microphone",
+                        "toggle_camera",
+                        "find_song_timestamps",
+                        "start_music_performance",
+                        "music_queue_control",
+                        "music_video_control",
+                        "stop_music_performance",
+                        "check_edge_sensors",
+                    ].includes(fc.name)
+                ) {
+                    this.config.onCommandToolCall?.(fc.name);
                 }
                 try {
                     if (fc.name === 'update_face') {

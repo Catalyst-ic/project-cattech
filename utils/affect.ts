@@ -80,6 +80,49 @@ export function countWords(text: string): number {
   return matches ? matches.length : 0;
 }
 
+const BACKCHANNEL_TOKEN_RE =
+  /^(?:hm+|hum+|m+-?h+m*|mm+|uh+-?huh+|uh+-?uh+|uh+|um+|er+m*|ah+|oh+|oo+h+|hu+h+|hun+h+|haa+n*|ha+n+|yeah+|ye+p+|yu+p+|ok(?:ay)?|alright|right|sure|cool|nice|gotcha|achh?a+|acch?a+|ह(?:ं|ँ|म्+|म(?:्?म)+्?|ूँ+)|अं|उ(?:ं|म(?:्?म)*्?)|आह+|ओह+|हाँ+|अच्छा)$/iu;
+
+const BACKCHANNEL_PHRASE_RE = /^(?:i\s+see|got\s+it|all\s+good)$/i;
+
+const IMMEDIATE_INTERRUPT_KEYWORD_RE =
+  /\b(?:stop|wait|hold|pause|quiet|silence|shut|enough|cancel|no|nevermind|never\s+mind|hey|cattech|excuse|sorry|what|who|why|how|when|where|which|play|skip|next|previous|back|queue|mute|unmute|sleep|nap|move|turn|forward|backward|left|right|come|go|look|tell|explain|repeat|again)\b|(?:रुको|रोक|पर्ख|चुप|बन्द|गीत|बजाउ|अर्को|अगाडि|पछाडि|के|किन|कसरी|कहाँ)/iu;
+
+export function isBackchannelOnlyTranscript(text: string): boolean {
+  const stripped = text
+    .replace(/(?:<|\[|\{|\(|＜)[^>\}\)\]＞\n]{0,60}(?:>|\]|\}|\)|＞)/g, ' ')
+    .trim();
+  if (!stripped) return true;
+
+  const normalizedPhrase = stripped
+    .replace(/[.!?।,…~"'”’»›\)\]\}\s]+$/gu, '')
+    .replace(/^["'“‘«‹\(\[\{\s]+/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalizedPhrase) return true;
+  if (BACKCHANNEL_PHRASE_RE.test(normalizedPhrase)) return true;
+
+  const tokens = normalizedPhrase.match(/[\p{L}\p{M}\p{N}'’-]+/gu);
+  if (!tokens || tokens.length === 0) return true;
+  if (tokens.length > 3) return false;
+
+  return tokens.every(token => BACKCHANNEL_TOKEN_RE.test(token));
+}
+
+export function isImmediateInterruptTranscript(text: string): boolean {
+  if (isBackchannelOnlyTranscript(text)) return false;
+  if (IMMEDIATE_INTERRUPT_KEYWORD_RE.test(text)) return true;
+
+  const tokens = text
+    .replace(/(?:<|\[|\{|\(|＜)[^>\}\)\]＞\n]{0,60}(?:>|\]|\}|\)|＞)/g, ' ')
+    .trim()
+    .match(/[\p{L}\p{M}\p{N}'’-]+/gu);
+  if (!tokens) return false;
+
+  const nonBackchannelCount = tokens.filter(token => !BACKCHANNEL_TOKEN_RE.test(token)).length;
+  return nonBackchannelCount >= 3;
+}
+
 function normalizeExplicitEmotion(raw: string): string {
   const lower = raw.trim().toLowerCase();
   switch (lower) {

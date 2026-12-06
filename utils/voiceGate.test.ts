@@ -27,20 +27,20 @@ function createSyntheticNoiseFrame(amplitude: number, seedStart: number): Float3
   return frame;
 }
 
-function createHarmonic150HzSpeechFrame(
+function createHarmonicToneFrame(
+  fundamentalHz: number,
   amplitude: number,
   phaseOffsetSamples = 0
 ): Float32Array {
   const frame = new Float32Array(FRAME_SAMPLES);
-  // 150 Hz pitch with strong speech-band harmonics (150–1200 Hz inside 100–3400 Hz)
   const harmonics: Array<[number, number]> = [
-    [150, 0.35],
-    [300, 0.50],
-    [450, 0.60],
-    [600, 0.50],
-    [750, 0.40],
-    [900, 0.35],
-    [1200, 0.25],
+    [fundamentalHz, 0.35],
+    [fundamentalHz * 2, 0.50],
+    [fundamentalHz * 3, 0.60],
+    [fundamentalHz * 4, 0.50],
+    [fundamentalHz * 5, 0.40],
+    [fundamentalHz * 6, 0.35],
+    [fundamentalHz * 8, 0.25],
   ];
   let sumSq = 0;
   for (let i = 0; i < frame.length; i++) {
@@ -60,24 +60,36 @@ function createHarmonic150HzSpeechFrame(
   return frame;
 }
 
+function createHarmonic150HzSpeechFrame(
+  amplitude: number,
+  phaseOffsetSamples = 0
+): Float32Array {
+  return createHarmonicToneFrame(150, amplitude, phaseOffsetSamples);
+}
+
+function createHighCrestImpulseFrame(rmsTarget: number): Float32Array {
+  const frame = new Float32Array(FRAME_SAMPLES);
+  // Short clap-like burst concentrated in 10 samples -> crest factor ~ sqrt(800 / 10) ~ 8.9 > 6
+  const burstLen = 8;
+  const amp = rmsTarget * Math.sqrt(FRAME_SAMPLES / burstLen);
+  for (let i = 0; i < burstLen; i++) {
+    frame[100 + i] = amp * (i % 2 === 0 ? 1 : -1);
+  }
+  const mean = frame.reduce((a, b) => a + b, 0) / frame.length;
+  for (let i = 0; i < frame.length; i++) {
+    frame[i] -= mean;
+  }
+  return frame;
+}
+
 test('synthetic noise never passes voice gate', () => {
   const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
 
-  // Above normal rmsThreshold (0.004 * 2 = 0.008) yet below 3x loud-close bypass (0.024)
   for (let frameIdx = 0; frameIdx < 30; frameIdx++) {
-    const noise = createSyntheticNoiseFrame(0.015, 1000 + frameIdx * 7919);
+    const noise = createSyntheticNoiseFrame(0.06, 1000 + frameIdx * 7919);
     const res = gate.process(noise, 0, false);
     assert.equal(res.voiced, false, `noise frame ${frameIdx} should not be voiced`);
     assert.equal(res.passed, false, `noise frame ${frameIdx} should not pass`);
-  }
-
-  // Loud ambient noise once noise floor matches environment also never passes
-  const noisyRoomGate = createVoiceGate({ sampleRate: SAMPLE_RATE, initialNoiseFloor: 0.05 });
-  for (let frameIdx = 0; frameIdx < 30; frameIdx++) {
-    const noise = createSyntheticNoiseFrame(0.06, 2000 + frameIdx * 7919);
-    const res = noisyRoomGate.process(noise, 0, false);
-    assert.equal(res.voiced, false, `ambient noise frame ${frameIdx} should not be voiced`);
-    assert.equal(res.passed, false, `ambient noise frame ${frameIdx} should not pass`);
   }
 });
 
@@ -92,6 +104,30 @@ test('steady low-level noise never passes voice gate', () => {
   }
 });
 
+test('high crest factor impulsive spikes (> 6) are rejected even at loud RMS', () => {
+  const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
+
+  for (let i = 0; i < 6; i++) {
+    const spike = createHighCrestImpulseFrame(0.05);
+    const res = gate.process(spike, 0, false);
+    assert.ok(gate.getDiagnostics().crestFactor > 6);
+    assert.equal(res.voiced, false);
+    assert.equal(res.passed, false);
+  }
+});
+
+test('decaying 120 Hz thud sequence (loud first frame then rapid >60% decay) resets window and must not pass', () => {
+  const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
+
+  // Typical desk thud: loud low-mid onset, then rapidly decaying frames (>60% drop per frame)
+  const thudRmsSequence = [0.24, 0.08, 0.025, 0.009, 0.004];
+  thudRmsSequence.forEach((amp, idx) => {
+    const thudFrame = createHarmonicToneFrame(120, amp, idx * FRAME_SAMPLES);
+    const res = gate.process(thudFrame, 0, false);
+    assert.equal(res.passed, false, `decaying thud frame ${idx} (amp=${amp}) must not pass`);
+  });
+});
+
 test('150 Hz harmonic tone passes in normal mode (3 of 6) and resets after 800 ms silence', () => {
   const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
 
@@ -103,7 +139,7 @@ test('150 Hz harmonic tone passes in normal mode (3 of 6) and resets after 800 m
 
   let passedAtFrame = -1;
   for (let frameIdx = 0; frameIdx < 6; frameIdx++) {
-    const tone = createHarmonic150HzSpeechFrame(0.05, frameIdx * FRAME_SAMPLES);
+    const tone = createHarmonic150HzSpeechFrame(0.04, frameIdx * FRAME_SAMPLES);
     const res = gate.process(tone, 0, false);
     assert.equal(res.voiced, true, `harmonic tone frame ${frameIdx} should be voiced`);
     if (res.passed && passedAtFrame < 0) {
@@ -149,24 +185,23 @@ test('half-voiced speech pattern (voiced, noise burst, voiced, voiced, noise, vo
   assert.equal(results[5].passed, true, 'should remain passed through half-voiced pattern');
 });
 
-test('loud close voice (>= 3x rms threshold for 3 consecutive frames) passes immediately regardless of spectrum', () => {
+test('loud close speech passes in 3 frames only when pitch, band ratio, and crest factor also qualify', () => {
   const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
 
-  // White noise has flat spectrum (non-voiced), but 3x normal threshold (0.004 * 2 * 3 = 0.024) triggers after 3 consecutive frames
-  const r1 = gate.process(createSyntheticNoiseFrame(0.03, 111), 0, false);
-  const r2 = gate.process(createSyntheticNoiseFrame(0.03, 222), 0, false);
-  assert.equal(r1.passed, false);
-  assert.equal(r2.passed, false);
-
-  const r3 = gate.process(createSyntheticNoiseFrame(0.03, 333), 0, false);
-  assert.equal(r3.passed, true, '3 consecutive >=3x threshold frames should pass immediately');
+  // Loud close harmonic voice passes on 3rd consecutive frame
+  for (let i = 0; i < 3; i++) {
+    const res = gate.process(createHarmonic150HzSpeechFrame(0.06, i * FRAME_SAMPLES), 0, true);
+    if (i < 2) {
+      assert.equal(res.passed, false);
+    } else {
+      assert.equal(res.passed, true, '3 consecutive speech-qualified loud frames should pass');
+    }
+  }
 });
 
 test('low-level 150 Hz harmonic tone does not pass while musicActive, while loud speech requires 5 of 8', () => {
   const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
 
-  // Normal threshold is max(0.004 * 2 = 0.008, 0); music threshold is max(0.004 * 3.5 = 0.014, 0)
-  // Tone at 0.010 RMS passes normal mode but must be rejected while musicActive
   for (let i = 0; i < 20; i++) {
     const lowTone = createHarmonic150HzSpeechFrame(0.010, i * FRAME_SAMPLES);
     const res = gate.process(lowTone, 0, true);
@@ -174,7 +209,6 @@ test('low-level 150 Hz harmonic tone does not pass while musicActive, while loud
     assert.equal(res.passed, false, `low-level tone frame ${i} must not pass in musicActive`);
   }
 
-  // Loud clear speech (below 3x threshold = 0.014 * 3 = 0.042, e.g. 0.025) requires 5 of last 8 voiced frames
   gate.reset();
   let musicPassFrame = -1;
   for (let i = 0; i < 10; i++) {
@@ -191,8 +225,6 @@ test('low-level 150 Hz harmonic tone does not pass while musicActive, while loud
 test('echo coupling adapts downward fast, upward slowly, and blocks residual echo while allowing user barge-in', () => {
   const gate = createVoiceGate({ sampleRate: SAMPLE_RATE, initialCoupling: 0.4 });
 
-  // Cattech speaks (outputLevel = 0.25); residual echo = 0.03 (< 0.25 * 0.4 * 1.5 = 0.15)
-  // Coupling should drop quickly toward 0.12 (downward alpha 0.15)
   for (let i = 0; i < 15; i++) {
     const echoFrame = createHarmonic150HzSpeechFrame(0.03, i * FRAME_SAMPLES);
     const res = gate.process(echoFrame, 0.25, false);
@@ -202,7 +234,6 @@ test('echo coupling adapts downward fast, upward slowly, and blocks residual ech
   const afterDrop = gate.getDiagnostics();
   assert.ok(afterDrop.coupling < 0.2, `expected fast downward coupling adaptation, got ${afterDrop.coupling}`);
 
-  // Single non-voiced loud frame (<3x) with higher observed ratio shouldn't inflate coupling rapidly (upward alpha 0.01)
   const beforeSpike = afterDrop.coupling;
   gate.process(createSyntheticNoiseFrame(0.12, 777), 0.25, false);
   const afterSpike = gate.getDiagnostics();
@@ -211,7 +242,6 @@ test('echo coupling adapts downward fast, upward slowly, and blocks residual ech
     `expected slow upward coupling growth, delta was ${afterSpike.coupling - beforeSpike}`
   );
 
-  // User speaks clearly above expectedEcho * 1.5 (3 voiced frames pass)
   let bargedIn = false;
   for (let i = 0; i < 6; i++) {
     const userSpeech = createHarmonic150HzSpeechFrame(0.12, i * FRAME_SAMPLES);

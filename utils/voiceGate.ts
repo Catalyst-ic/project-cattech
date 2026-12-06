@@ -14,6 +14,8 @@ export interface VoiceGateDiagnostics {
   passed: boolean;
   rms: number;
   rmsThreshold: number;
+  peak: number;
+  crestFactor: number;
   noiseFloor: number;
   expectedEcho: number;
   coupling: number;
@@ -47,6 +49,7 @@ const TOTAL_BAND_MIN_HZ = 80;
 const TOTAL_BAND_MAX_HZ = 8000;
 const PITCH_MIN_HZ = 80;
 const PITCH_MAX_HZ = 400;
+const MAX_VOICED_CREST_FACTOR = 6;
 const PASS_HANGOVER_RESET_MS = 800;
 const DIAGNOSTIC_LOG_INTERVAL_MS = 400;
 
@@ -155,8 +158,10 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
   let coupling = initialCoupling;
   let passed = false;
   let recentVoiced: boolean[] = [];
-  let consecutiveLoudFrames = 0;
+  let consecutiveQualifiedLoudFrames = 0;
   let lastVoicedAtMs: number | null = null;
+  let prevRms = 0;
+  let prevLoudOnset = false;
   let virtualTimeMs = 0;
   let lastDiagnosticLogAtMs = -Infinity;
 
@@ -165,6 +170,8 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
     passed: false,
     rms: 0,
     rmsThreshold: initialNoiseFloor * 2,
+    peak: 0,
+    crestFactor: 0,
     noiseFloor,
     expectedEcho: 0,
     coupling,
@@ -176,13 +183,15 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
   const resetWindow = () => {
     passed = false;
     recentVoiced = [];
-    consecutiveLoudFrames = 0;
+    consecutiveQualifiedLoudFrames = 0;
     lastVoicedAtMs = null;
   };
 
   const reset = () => {
     noiseFloor = initialNoiseFloor;
     coupling = initialCoupling;
+    prevRms = 0;
+    prevLoudOnset = false;
     virtualTimeMs = 0;
     lastDiagnosticLogAtMs = -Infinity;
     resetWindow();
@@ -191,6 +200,8 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       passed: false,
       rms: 0,
       rmsThreshold: initialNoiseFloor * 2,
+      peak: 0,
+      crestFactor: 0,
       noiseFloor,
       expectedEcho: 0,
       coupling,
@@ -221,7 +232,9 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
     if (n === 0) {
       recentVoiced.push(false);
       if (recentVoiced.length > 8) recentVoiced.shift();
-      consecutiveLoudFrames = 0;
+      consecutiveQualifiedLoudFrames = 0;
+      prevRms = 0;
+      prevLoudOnset = false;
       if (passed && lastVoicedAtMs !== null && currentMs - lastVoicedAtMs >= PASS_HANGOVER_RESET_MS) {
         resetWindow();
       }
@@ -236,12 +249,19 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
 
     const centered = new Float64Array(n);
     let sumSq = 0;
+    let peak = 0;
     for (let i = 0; i < n; i++) {
       const v = frame[i] - mean;
       centered[i] = v;
       sumSq += v * v;
+      const absV = Math.abs(v);
+      if (absV > peak) peak = absV;
     }
     const rms = Math.sqrt(sumSq / n);
+    const crestFactor = rms > 1e-8 ? peak / rms : 0;
+
+    const isImpulseDecay =
+      prevLoudOnset && prevRms > 1e-5 && rms < prevRms * 0.4;
 
     const isSpeakingOrMusic = safeOutputLevel > 0.01 || musicActive;
     const shouldInspectDiagnostics = isSpeakingOrMusic && rms > noiseFloor * 1.5;
@@ -293,12 +313,15 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
         spectralFlatness = Math.min(1, geomMean / (arithMean + eps));
       }
 
-      if ((speechBandRatio >= 0.5 && spectralFlatness <= 0.5) || shouldInspectDiagnostics) {
+      if ((speechBandRatio >= 0.5 && crestFactor <= MAX_VOICED_CREST_FACTOR) || shouldInspectDiagnostics) {
         pitchCorrelation = computeNormalizedAutocorrelationPeak(centered, sampleRate);
       }
 
       if (
+        !isImpulseDecay &&
         rms >= rmsThreshold &&
+        crestFactor > 0 &&
+        crestFactor <= MAX_VOICED_CREST_FACTOR &&
         speechBandRatio >= 0.5 &&
         spectralFlatness <= 0.5 &&
         pitchCorrelation >= 0.3
@@ -307,44 +330,56 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       }
     }
 
-    const isLoudCloseVoice = rms > 1e-5 && rms >= rmsThreshold * 3;
-    if (isLoudCloseVoice) {
-      consecutiveLoudFrames++;
-    } else {
-      consecutiveLoudFrames = 0;
-    }
+    const isQualifiedLoudVoice =
+      !isImpulseDecay &&
+      rms > 1e-5 &&
+      rms >= rmsThreshold * 3 &&
+      crestFactor > 0 &&
+      crestFactor <= MAX_VOICED_CREST_FACTOR &&
+      speechBandRatio >= 0.5 &&
+      pitchCorrelation >= 0.3;
 
-    recentVoiced.push(voiced);
-    if (recentVoiced.length > 8) {
-      recentVoiced.shift();
-    }
-
-    if (voiced || consecutiveLoudFrames >= 3) {
-      lastVoicedAtMs = currentMs;
-    }
-
-    if (consecutiveLoudFrames >= 3) {
-      passed = true;
-    } else if (voiced) {
-      const windowSize = musicActive ? 8 : 6;
-      const requiredVoiced = musicActive ? 5 : 3;
-      const slice = recentVoiced.slice(-windowSize);
-      let count = 0;
-      for (let i = 0; i < slice.length; i++) {
-        if (slice[i]) count++;
-      }
-      if (count >= requiredVoiced) {
-        passed = true;
-      }
-    } else if (
-      passed &&
-      lastVoicedAtMs !== null &&
-      currentMs - lastVoicedAtMs >= PASS_HANGOVER_RESET_MS
-    ) {
+    if (isImpulseDecay) {
       resetWindow();
+    } else {
+      if (isQualifiedLoudVoice) {
+        consecutiveQualifiedLoudFrames++;
+      } else {
+        consecutiveQualifiedLoudFrames = 0;
+      }
+
+      recentVoiced.push(voiced);
+      if (recentVoiced.length > 8) {
+        recentVoiced.shift();
+      }
+
+      if (voiced || consecutiveQualifiedLoudFrames >= 3) {
+        lastVoicedAtMs = currentMs;
+      }
+
+      if (consecutiveQualifiedLoudFrames >= 3) {
+        passed = true;
+      } else if (voiced) {
+        const windowSize = musicActive ? 8 : 6;
+        const requiredVoiced = musicActive ? 5 : 3;
+        const slice = recentVoiced.slice(-windowSize);
+        let count = 0;
+        for (let i = 0; i < slice.length; i++) {
+          if (slice[i]) count++;
+        }
+        if (count >= requiredVoiced) {
+          passed = true;
+        }
+      } else if (
+        passed &&
+        lastVoicedAtMs !== null &&
+        currentMs - lastVoicedAtMs >= PASS_HANGOVER_RESET_MS
+      ) {
+        resetWindow();
+      }
     }
 
-    if (!passed && !voiced && !isLoudCloseVoice) {
+    if (!passed && !voiced && !isQualifiedLoudVoice) {
       if (safeOutputLevel > 0.02) {
         const observedCoupling = Math.min(
           MAX_COUPLING,
@@ -361,6 +396,9 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       }
     }
 
+    prevLoudOnset = rms >= Math.max(rmsThreshold * 3, 0.05);
+    prevRms = rms;
+
     if (
       shouldInspectDiagnostics &&
       currentMs - lastDiagnosticLogAtMs >= DIAGNOSTIC_LOG_INTERVAL_MS
@@ -369,6 +407,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       console.log('[voiceGate]', {
         rms,
         rmsThreshold,
+        crestFactor,
         speechBandRatio,
         spectralFlatness,
         pitchCorrelation,
@@ -385,6 +424,8 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       passed,
       rms,
       rmsThreshold,
+      peak,
+      crestFactor,
       noiseFloor,
       expectedEcho,
       coupling,
