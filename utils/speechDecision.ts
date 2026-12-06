@@ -11,12 +11,12 @@ export const PROB_ONSET_NORMAL = 0.60;
 export const PROB_ONSET_GATED = 0.75; // when musicActive || cattechSpeaking
 export const PROB_SUSTAIN = 0.35;
 
-export const TURN_START_WINDOW_FRAMES = 12;
+export const TURN_START_WINDOW_FRAMES = 14;
 export const TURN_START_MIN_VOICED_FRAMES = 8;
 export const TURN_START_MIN_SPEECH_MS = 300;
 export const SHORT_EXCEPTION_MIN_VOICED_FRAMES = 6;
 export const SHORT_EXCEPTION_MIN_SPEECH_MS = 200;
-export const PRE_TURN_SILENCE_RESET_FRAMES = 5;
+export const PRE_TURN_SILENCE_RESET_FRAMES = 8;
 export const PRE_ROLL_MAX_MS = 1000;
 
 export const MIN_REAL_TURN_MS = 350;
@@ -26,16 +26,18 @@ export const TURN_HANGOVER_MS = 1200;
 
 export const NOISE_FLOOR_PROB_CUTOFF = 0.30;
 export const NOISE_FLOOR_INITIAL = 0.004;
-export const NOISE_FLOOR_ALPHA = 0.05;
+export const NOISE_FLOOR_ALPHA_UP = 0.015;
+export const NOISE_FLOOR_ALPHA_DOWN = 0.06;
 export const NOISE_FLOOR_MIN = 0.002;
-export const NOISE_FLOOR_MAX = 0.15;
+export const NOISE_FLOOR_MAX = 0.04;
 
 export const BG_SPEECH_INITIAL = 0;
-export const BG_SPEECH_ATTACK_ALPHA = 0.45;
+export const BG_SPEECH_ATTACK_ALPHA = 0.25;
+export const BG_SPEECH_MAX = 0.05;
 export const BG_SPEECH_DECAY_TAU_MS = 6000;
 
-export const MARGIN_MIN_ABS_RMS = 0.02;
-export const MARGIN_NOISE_FLOOR_MULT = 3.0;
+export const MARGIN_MIN_ABS_RMS = 0.014;
+export const MARGIN_NOISE_FLOOR_MULT = 2.5;
 export const MARGIN_BG_SPEECH_MULT = 2.2;
 export const MARGIN_HYSTERESIS_RATIO = 0.60;
 export const MARGIN_MUSIC_MULT = 1.6;
@@ -292,9 +294,12 @@ export function createSpeechDecision(
     }
 
     // 3. Foreground margin calculation (Rule d).
-    const baseMargin = Math.max(
+    const staticMargin = Math.max(
       MARGIN_MIN_ABS_RMS,
-      MARGIN_NOISE_FLOOR_MULT * noiseFloor,
+      MARGIN_NOISE_FLOOR_MULT * noiseFloor
+    );
+    const baseMargin = Math.max(
+      staticMargin,
       MARGIN_BG_SPEECH_MULT * backgroundSpeechLevel
     );
     const requiredMargin = ctx.musicActive ? baseMargin * MARGIN_MUSIC_MULT : baseMargin;
@@ -305,32 +310,36 @@ export function createSpeechDecision(
 
     const passesMargin = frameRms >= effectiveMargin;
 
-    // 4. Update adaptive noiseFloor when model says non-speech (< 0.3).
+    // 4. Update adaptive noiseFloor when model says non-speech (< 0.3), ignoring loud transients.
     if (
       (speechProb !== null && speechProb < NOISE_FLOOR_PROB_CUTOFF) ||
       (speechProb === null && !isModelSpeech)
     ) {
-      if (!turnAccepted || frameRms < noiseFloor * 4) {
-        const nextFloor =
-          noiseFloor * (1 - NOISE_FLOOR_ALPHA) + frameRms * NOISE_FLOOR_ALPHA;
+      if (!turnAccepted && frameRms <= noiseFloor * 6) {
+        const alpha = frameRms < noiseFloor ? NOISE_FLOOR_ALPHA_DOWN : NOISE_FLOOR_ALPHA_UP;
+        const nextFloor = noiseFloor * (1 - alpha) + frameRms * alpha;
         noiseFloor = Math.max(NOISE_FLOOR_MIN, Math.min(NOISE_FLOOR_MAX, nextFloor));
       }
     }
 
-    // 5. Update backgroundSpeechLevel when model calls it speech but it fails margin before turn start.
-    if (!turnAccepted && isModelSpeech && !passesMargin) {
-      if (frameRms > backgroundSpeechLevel) {
-        backgroundSpeechLevel =
-          backgroundSpeechLevel * (1 - BG_SPEECH_ATTACK_ALPHA) +
-          frameRms * BG_SPEECH_ATTACK_ALPHA;
-      } else {
-        backgroundSpeechLevel = Math.max(backgroundSpeechLevel, frameRms);
-      }
-    }
-
-    // 6. Echo-coupling requirement when Cattech speaks or music plays (Rule f).
+    // 5. Echo-coupling check from voiceGate.ts when Cattech speaks or music plays (Rule f).
     const gatedMode = Boolean(ctx.cattechSpeaking || ctx.musicActive);
     const echoAllowed = gatedMode ? ctx.echoAllowed !== false : true;
+
+    // 6. Update backgroundSpeechLevel only from steady low-level background speech
+    //    (below staticMargin or within 1.25x of current backgroundSpeechLevel) so normal/louder
+    //    foreground speech cannot trigger a self-amplifying 2.2x lockout ratchet.
+    if (
+      !turnAccepted &&
+      isModelSpeech &&
+      echoAllowed &&
+      !passesMargin &&
+      (frameRms < staticMargin || frameRms <= backgroundSpeechLevel * 1.25)
+    ) {
+      const alpha = frameRms > backgroundSpeechLevel ? BG_SPEECH_ATTACK_ALPHA : 0.15;
+      const nextBg = backgroundSpeechLevel * (1 - alpha) + frameRms * alpha;
+      backgroundSpeechLevel = Math.min(BG_SPEECH_MAX, Math.max(0, nextBg));
+    }
 
     // 7. Determine frame qualification & reject reason.
     let frameQualified = false;

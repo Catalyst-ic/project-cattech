@@ -2939,8 +2939,15 @@ const App: React.FC = () => {
                     (spectrumSnapshot.voiceDominanceRatio < 0.30 &&
                       spectrumSnapshot.speechPeakContrast < 1.30));
 
-                // Echo-coupling check from voiceGate.ts stays active whenever Cattech speaks or music plays.
+                // Echo-coupling check from voiceGate.ts stays active while Cattech audio/music is actively outputting.
                 let echoAllowed = true;
+                const echoRiskActive =
+                  isAISpeakingRef.current ||
+                  audioSourcesRef.current.length > 0 ||
+                  pendingOutputBuffersRef.current.length > 0 ||
+                  musicActiveRef.current ||
+                  outputLevelRef.current > 0.01 ||
+                  now < echoCooldownUntilRef.current - 500;
                 if (gateActive) {
                   const gateResult = voiceGateRef.current.process(
                     frame512,
@@ -2948,7 +2955,7 @@ const App: React.FC = () => {
                     musicActiveRef.current,
                     now
                   );
-                  echoAllowed = gateResult.voiced;
+                  echoAllowed = !echoRiskActive || gateResult.voiced || gateResult.passed;
                   if (gateResult.voiced) {
                     lastGateVoicedAtRef.current = now;
                   }

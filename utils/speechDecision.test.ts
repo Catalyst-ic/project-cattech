@@ -196,41 +196,73 @@ test('steady background speech raises backgroundSpeechLevel and never starts a t
   let prob = 0.85;
   const dec = createSpeechDecision({ getSpeechProb: () => prob });
 
-  // Phase 1: background TV/talker starts below 0.02 (rms 0.016), then drifts up to 0.028
+  // Phase 1: background TV/talker stays below 0.014 static margin (rms 0.012), then drifts up to 0.014
   for (let i = 0; i < 20; i++) {
     const res = dec.processFrame(
-      makeFrame(0.016),
-      makeCtx(i * FRAME_MS, { rms: 0.016 })
+      makeFrame(0.012),
+      makeCtx(i * FRAME_MS, { rms: 0.012 })
     );
     assert.equal(res.isSpeech, false);
     assert.equal(res.passed, false);
     assert.equal(res.reason, 'below_margin');
   }
   const bgDiag = dec.getDiagnostics();
-  assert.ok(bgDiag.backgroundSpeechLevel > 0.012);
-  assert.ok(bgDiag.requiredMargin > 0.028);
+  assert.ok(bgDiag.backgroundSpeechLevel > 0.009);
+  assert.ok(bgDiag.requiredMargin > 0.02);
 
-  // Fluctuation of same background talker up to 0.026 still fails margin (2.2 * backgroundSpeechLevel)
+  // Fluctuation of same background talker up to 0.019 still fails margin (2.2 * backgroundSpeechLevel)
   for (let i = 20; i < 35; i++) {
     const res = dec.processFrame(
-      makeFrame(0.026),
-      makeCtx(i * FRAME_MS, { rms: 0.026 })
+      makeFrame(0.019),
+      makeCtx(i * FRAME_MS, { rms: 0.019 })
     );
     assert.equal(res.isSpeech, false);
     assert.equal(res.passed, false);
     assert.equal(res.reason, 'below_margin');
   }
 
-  // Phase 2: louder foreground speaker (rms 0.09) easily beats 2.2x margin and starts turn
+  // Phase 2: louder foreground speaker (rms 0.06) easily beats 2.2x margin and starts turn
   let accepted = false;
   for (let i = 35; i < 55; i++) {
     const res = dec.processFrame(
-      makeFrame(0.09),
-      makeCtx(i * FRAME_MS, { rms: 0.09 })
+      makeFrame(0.06),
+      makeCtx(i * FRAME_MS, { rms: 0.06 })
     );
     if (res.justAcceptedTurn) accepted = true;
   }
   assert.equal(accepted, true, 'foreground voice louder than 2.2x backgroundSpeechLevel must be accepted');
+});
+
+test('rejected soft/rising speech syllables never ratchet backgroundSpeechLevel into permanent lockout', () => {
+  const prob = 0.85;
+  const dec = createSpeechDecision({ getSpeechProb: () => prob });
+
+  // First, background speech at 0.012 pushes margin to ~0.026
+  let t = 0;
+  for (let i = 0; i < 20; i++) {
+    dec.processFrame(makeFrame(0.012), makeCtx(t, { rms: 0.012 }));
+    t += FRAME_MS;
+  }
+  // Then repeated speech attempts around 0.024 (above static margin) must NOT ratchet
+  // backgroundSpeechLevel up to 0.055 -> 0.12!
+  let accepted = false;
+  for (let i = 0; i < 30; i++) {
+    const r = dec.processFrame(makeFrame(0.024), makeCtx(t, { rms: 0.024 }));
+    if (r.justAcceptedTurn) accepted = true;
+    t += FRAME_MS;
+  }
+  assert.ok(dec.getDiagnostics().requiredMargin < 0.035, 'margin must not runaway-ratchet on rejected attempts');
+
+  // Normal foreground voice at 0.045 must be accepted/passing cleanly
+  let passedInPhase3 = false;
+  for (let i = 0; i < 15; i++) {
+    const r = dec.processFrame(makeFrame(0.045), makeCtx(t, { rms: 0.045 }));
+    if (r.justAcceptedTurn) accepted = true;
+    if (r.passed) passedInPhase3 = true;
+    t += FRAME_MS;
+  }
+  assert.equal(accepted, true, 'user voice must never be locked out after soft/rejected attempts');
+  assert.equal(passedInPhase3, true, 'foreground voice at 0.045 must pass');
 });
 
 test('hysteresis keeps an active turn alive through quieter words and lower probability', () => {
@@ -238,10 +270,10 @@ test('hysteresis keeps an active turn alive through quieter words and lower prob
   let rms = 0.04;
   const dec = createSpeechDecision({ getSpeechProb: () => prob });
 
-  // Raise noiseFloor slightly via non-speech noise so requiredMargin ~ 0.030 (3 * 0.010)
+  // Raise noiseFloor slightly via non-speech noise (rms 0.018) so requiredMargin >= 0.028 (2.5 * noiseFloor)
   prob = 0.1;
-  rms = 0.015;
-  for (let i = 0; i < 40; i++) {
+  rms = 0.018;
+  for (let i = 0; i < 100; i++) {
     dec.processFrame(makeFrame(rms), makeCtx(i * FRAME_MS, { rms }));
   }
   const preDiag = dec.getDiagnostics();
@@ -251,7 +283,7 @@ test('hysteresis keeps an active turn alive through quieter words and lower prob
   prob = 0.85;
   rms = 0.06;
   let accepted = false;
-  let t = 40 * FRAME_MS;
+  let t = 100 * FRAME_MS;
   for (let i = 0; i < 12; i++) {
     const res = dec.processFrame(makeFrame(rms), makeCtx(t, { rms }));
     if (res.justAcceptedTurn) accepted = true;
@@ -259,10 +291,10 @@ test('hysteresis keeps an active turn alive through quieter words and lower prob
   }
   assert.equal(accepted, true);
 
-  // Drop to quieter words inside the sentence (rms = 0.028 < requiredMargin ~0.0408, >= 0.6 * requiredMargin ~0.0245)
+  // Drop to quieter words inside the sentence (rms = 0.025 < requiredMargin ~0.034, >= 0.6 * requiredMargin ~0.020)
   // and prob = 0.42 (below onset 0.60, >= sustain 0.35)
   prob = 0.42;
-  rms = 0.028;
+  rms = 0.025;
   for (let i = 0; i < 20; i++) {
     const res = dec.processFrame(makeFrame(rms), makeCtx(t, { rms }));
     assert.ok(rms < res.diagnostics.requiredMargin);
@@ -357,10 +389,10 @@ test('short-turn exceptions drop <350 ms turns in silence but allow >=200 ms tur
 test('musicActive enforces 1.6x margin & 0.75 prob, echoAllowed=false rejects with echo', () => {
   const dec = createSpeechDecision({ getSpeechProb: () => 0.82 });
 
-  // Normal margin ~0.02 -> in musicActive requires 0.032. RMS 0.025 fails with 'music_strict'
+  // Normal margin 0.014 -> in musicActive requires 0.0224. RMS 0.019 fails with 'music_strict'
   const musicRes = dec.processFrame(
-    makeFrame(0.025),
-    makeCtx(0, { rms: 0.025, musicActive: true, echoAllowed: true })
+    makeFrame(0.019),
+    makeCtx(0, { rms: 0.019, musicActive: true, echoAllowed: true })
   );
   assert.equal(musicRes.isSpeech, false);
   assert.equal(musicRes.reason, 'music_strict');

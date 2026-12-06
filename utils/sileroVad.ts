@@ -6,9 +6,12 @@ export const SILERO_MAX_FRAME_MS = 5;
 export const SILERO_LOCAL_MODEL_URL = '/silero_vad_v5.onnx';
 export const SILERO_CDN_MODEL_URL =
   'https://cdn.jsdelivr.net/npm/@ricky0123/vad-web@0.0.22/dist/silero_vad_v5.onnx';
+export const SILERO_WASM_FILENAME = 'ort-wasm-simd-threaded.wasm';
+export const SILERO_LOCAL_WASM_URL = `/ort/${SILERO_WASM_FILENAME}`;
+export const SILERO_CDN_WASM_URL = `https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/${SILERO_WASM_FILENAME}`;
 export const SILERO_LOCAL_WASM_PATHS = '/ort/';
 export const SILERO_CDN_WASM_PATHS =
-  'https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/';
+  'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.31.1/dist/';
 
 export interface FrameChunker {
   push: (chunk: Float32Array) => Float32Array[];
@@ -190,16 +193,60 @@ export interface SileroVad {
 export interface CreateSileroVadOptions {
   modelUrl?: string;
   cdnModelUrl?: string;
+  wasmUrl?: string;
+  cdnWasmUrl?: string;
   wasmPaths?: string;
   cdnWasmPaths?: string;
   modelBytes?: Uint8Array;
+  wasmBytes?: Uint8Array;
+}
+
+function isValidWasmBinary(bytes: Uint8Array): boolean {
+  return (
+    bytes.byteLength >= 8 &&
+    bytes[0] === 0x00 &&
+    bytes[1] === 0x61 &&
+    bytes[2] === 0x73 &&
+    bytes[3] === 0x6d
+  );
+}
+
+async function fetchBinaryWithFallback(
+  primaryUrl: string,
+  fallbackUrl: string,
+  validate: (bytes: Uint8Array, contentType: string | null) => boolean
+): Promise<Uint8Array> {
+  const tryFetch = async (url: string): Promise<Uint8Array> => {
+    const resp = await fetch(url);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
+    const contentType = resp.headers?.get?.('content-type') ?? null;
+    const bytes = new Uint8Array(await resp.arrayBuffer());
+    if (!validate(bytes, contentType)) {
+      throw new Error(`Invalid binary payload from ${url} (${contentType || 'unknown'})`);
+    }
+    return bytes;
+  };
+
+  try {
+    return await tryFetch(primaryUrl);
+  } catch {
+    return await tryFetch(fallbackUrl);
+  }
 }
 
 export function createSileroVad(options: CreateSileroVadOptions = {}): SileroVad {
   const modelUrl = options.modelUrl ?? SILERO_LOCAL_MODEL_URL;
   const cdnModelUrl = options.cdnModelUrl ?? SILERO_CDN_MODEL_URL;
-  const localWasmPaths = options.wasmPaths ?? SILERO_LOCAL_WASM_PATHS;
-  const cdnWasmPaths = options.cdnWasmPaths ?? SILERO_CDN_WASM_PATHS;
+  const localWasmUrl =
+    options.wasmUrl ??
+    (options.wasmPaths
+      ? `${options.wasmPaths.replace(/\/?$/, '/')}${SILERO_WASM_FILENAME}`
+      : SILERO_LOCAL_WASM_URL);
+  const cdnWasmUrl =
+    options.cdnWasmUrl ??
+    (options.cdnWasmPaths
+      ? `${options.cdnWasmPaths.replace(/\/?$/, '/')}${SILERO_WASM_FILENAME}`
+      : SILERO_CDN_WASM_URL);
 
   let ortModule: any = null;
   let session: SileroSessionLike | null = null;
@@ -235,8 +282,11 @@ export function createSileroVad(options: CreateSileroVadOptions = {}): SileroVad
     }
   };
 
-  const runSingleFrame = async (frame512: Float32Array): Promise<number | null> => {
-    if (!available || !session || !spec || !ortModule) return null;
+  const runSingleFrame = async (
+    frame512: Float32Array,
+    bypassAvailableCheck = false
+  ): Promise<number | null> => {
+    if ((!available && !bypassAvailableCheck) || !session || !spec || !ortModule) return null;
     try {
       const exactFrame =
         frame512.length === SILERO_FRAME_SAMPLES
@@ -314,38 +364,39 @@ export function createSileroVad(options: CreateSileroVadOptions = {}): SileroVad
         }
         ortModule = ort;
 
+        const wasmSource =
+          options.wasmBytes ??
+          (await fetchBinaryWithFallback(
+            localWasmUrl,
+            cdnWasmUrl,
+            (bytes) => isValidWasmBinary(bytes)
+          ));
+
         if (ort?.env?.wasm) {
           ort.env.wasm.numThreads = 1;
           ort.env.wasm.proxy = false;
-          ort.env.wasm.wasmPaths = localWasmPaths;
+          // Use the bundled inline Emscripten JS glue with pre-fetched wasmBinary
+          // so Vite never tries to ES-import .mjs files from /public.
+          ort.env.wasm.wasmPaths = undefined;
+          ort.env.wasm.wasmBinary = wasmSource;
         }
 
-        let modelSource: Uint8Array | null = options.modelBytes ?? null;
-        if (!modelSource) {
-          try {
-            const localResp = await fetch(modelUrl);
-            if (!localResp.ok) throw new Error(`HTTP ${localResp.status}`);
-            modelSource = new Uint8Array(await localResp.arrayBuffer());
-          } catch {
-            const cdnResp = await fetch(cdnModelUrl);
-            if (!cdnResp.ok) throw new Error(`CDN HTTP ${cdnResp.status}`);
-            modelSource = new Uint8Array(await cdnResp.arrayBuffer());
-          }
-        }
+        const modelSource =
+          options.modelBytes ??
+          (await fetchBinaryWithFallback(
+            modelUrl,
+            cdnModelUrl,
+            (bytes, contentType) =>
+              bytes.byteLength > 10000 &&
+              (!contentType || !contentType.toLowerCase().includes('text/html'))
+          ));
 
-        let createdSession: SileroSessionLike | null = null;
-        try {
-          createdSession = await ort.InferenceSession.create(modelSource, {
+        const createdSession: SileroSessionLike | null = await ort.InferenceSession.create(
+          modelSource,
+          {
             executionProviders: ['wasm'],
-          });
-        } catch {
-          if (ort?.env?.wasm) {
-            ort.env.wasm.wasmPaths = cdnWasmPaths;
           }
-          createdSession = await ort.InferenceSession.create(modelSource, {
-            executionProviders: ['wasm'],
-          });
-        }
+        );
 
         if (!createdSession) {
           throw new Error('InferenceSession.create returned null');
@@ -365,12 +416,12 @@ export function createSileroVad(options: CreateSileroVadOptions = {}): SileroVad
         }
 
         initStateTensors();
-        available = true;
 
-        // Warm up JIT/WASM allocator on a silent frame, then reset recurrent state.
-        await runSingleFrame(new Float32Array(SILERO_FRAME_SAMPLES));
+        // Warm up JIT/WASM allocator on a silent frame before exposing `available = true`, then reset recurrent state.
+        await runSingleFrame(new Float32Array(SILERO_FRAME_SAMPLES), true);
         slowFrameLoggedCount = 0;
         initStateTensors();
+        available = true;
 
         if (SILERO_VOICE_DEBUG) {
           console.log('[sileroVad] Loaded ONNX model', {
