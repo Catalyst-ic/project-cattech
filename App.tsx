@@ -15,6 +15,16 @@ import { MusicStage } from './components/MusicStage';
 import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack } from './services/musicSearchService';
 import { clampStartOffset, normalizeMusicQuery } from './utils/musicSearchUtils';
 import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex, resolveMoveDestinationIndex, resolveQueueIndex } from './utils/musicQueueUtils';
+import {
+  computeQuestionOffAt,
+  countWords,
+  extractLatestPhrase,
+  getTrailingQuestionIndex,
+  isExplicitEmotionCommand,
+  quickAffect,
+  type AffectResult,
+} from './utils/affect';
+import { mapDynamicLabelToEngineEmotion, mapEmoStateToEngineEmotion } from './utils/emotionMapper';
 import { EdgeDetectionService } from './services/edgeDetection';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -228,6 +238,20 @@ const App: React.FC = () => {
   const lastAccentAtRef = useRef<number>(0);
   const accentRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const obstacleActiveRef = useRef<boolean>(false);
+  const isStandbyRef = useRef<boolean>(false);
+  const questionActiveRef = useRef<{
+    qIndex: number;
+    startedAt: number;
+    moreTextAt: number | null;
+    stoppedSpeakingAt: number | null;
+  } | null>(null);
+  const lastHandledQuestionIndexRef = useRef<number>(-1);
+  const questionOffTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const affectDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const affectInFlightRef = useRef<boolean>(false);
+  const userAffectEpochRef = useRef<number>(0);
+  const lastUserAffectPhraseRef = useRef<string>('');
+  const explicitAffectActiveRef = useRef<boolean>(false);
   const aiTurnCompletedRef = useRef<boolean>(false);
   const turnAudioCompletedRef = useRef<boolean>(false);
   const turnAudioStartCtxTimeRef = useRef<number | null>(null);
@@ -405,7 +429,21 @@ const App: React.FC = () => {
         }
 
         if (nextTarget > current) {
-          const next = Math.min(nextTarget, current + 2);
+          let next = Math.min(nextTarget, current + 2);
+          if (chunk && current < chunk.end && next > chunk.end) {
+            next = chunk.end;
+          }
+          if (chunk) {
+            const localStart = Math.max(0, current - chunk.start);
+            const localEnd = Math.max(localStart, next - chunk.start);
+            for (let i = localStart; i < localEnd - 1; i++) {
+              const ch = chunk.text[i];
+              if (ch === '?' || ch === '？') {
+                next = chunk.start + i + 1;
+                break;
+              }
+            }
+          }
           typedCountRef.current = next;
           setTypedCount(next);
         }
@@ -446,6 +484,16 @@ const App: React.FC = () => {
     }, 3500);
     return () => clearTimeout(timer);
   }, [liveAIResponse, emoState.isSpeaking, typedCount, totalCaptionChars]);
+
+  const cumulativeShownCaption = React.useMemo(() => {
+    if (!liveAIResponse || typedCount <= 0 || captionChunks.length === 0) return '';
+    const parts: string[] = [];
+    for (const chunk of captionChunks) {
+      if (typedCount <= chunk.start) break;
+      parts.push(chunk.text.slice(0, Math.min(chunk.text.length, typedCount - chunk.start)));
+    }
+    return parts.join(' ');
+  }, [liveAIResponse, captionChunks, typedCount]);
 
   const activeCaptionChunk = captionChunks.find(c => typedCount <= c.end) ?? captionChunks[captionChunks.length - 1];
   const visibleCaption = activeCaptionChunk
@@ -675,6 +723,174 @@ const App: React.FC = () => {
     }, delayMs);
   }, [clearEmotionSettleTimer, swapEmotion]);
 
+  const applyFaceUpdateSmoothly = useCallback((emotion: EmoEmotion, config: DynamicFaceConfig) => {
+    const now = Date.now();
+    const elapsed = now - lastFaceUpdateAtRef.current;
+    const MIN_FACE_UPDATE_GAP_MS = 150;
+
+    clearEmotionSettleTimer();
+
+    if (pendingFaceUpdateTimerRef.current) {
+      clearTimeout(pendingFaceUpdateTimerRef.current);
+      pendingFaceUpdateTimerRef.current = null;
+    }
+
+    const commit = () => {
+      if (musicActiveRef.current) {
+        return;
+      }
+      swapEmotion(emotion, config, {
+        afterSwap: () => {
+          lastFaceUpdateAtRef.current = Date.now();
+          if (!musicActiveRef.current && !isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
+            scheduleEmotionSettle(emotion);
+          }
+        }
+      });
+    };
+
+    if (elapsed >= MIN_FACE_UPDATE_GAP_MS) {
+      commit();
+      return;
+    }
+
+    pendingFaceUpdateTimerRef.current = setTimeout(commit, MIN_FACE_UPDATE_GAP_MS - elapsed);
+  }, [clearEmotionSettleTimer, scheduleEmotionSettle, swapEmotion]);
+
+  const clearQuestionOffTimer = useCallback(() => {
+    if (questionOffTimerRef.current) {
+      clearTimeout(questionOffTimerRef.current);
+      questionOffTimerRef.current = null;
+    }
+  }, []);
+
+  const resetQuestionFace = useCallback(() => {
+    clearQuestionOffTimer();
+    questionActiveRef.current = null;
+    lastHandledQuestionIndexRef.current = -1;
+    setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
+  }, [clearQuestionOffTimer]);
+
+  useEffect(() => {
+    const disallowed =
+      !emoState.isConnected ||
+      Boolean(emoState.musicState?.isActive) ||
+      Boolean(emoState.obstacleDetected) ||
+      emoState.emotion === EmoEmotion.NAP ||
+      emoState.emotion === EmoEmotion.SLEEPY ||
+      emoState.emotion === EmoEmotion.CURIOUS;
+
+    if (disallowed) {
+      clearQuestionOffTimer();
+      questionActiveRef.current = null;
+      setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
+      return;
+    }
+
+    const now = Date.now();
+    const qIndex = getTrailingQuestionIndex(cumulativeShownCaption);
+
+    if (!questionActiveRef.current) {
+      if (qIndex >= 0 && qIndex > lastHandledQuestionIndexRef.current) {
+        lastHandledQuestionIndexRef.current = qIndex;
+        questionActiveRef.current = {
+          qIndex,
+          startedAt: now,
+          moreTextAt: null,
+          stoppedSpeakingAt: emoState.isSpeaking ? null : now,
+        };
+        setEmoState(prev => (prev.isQuestioning ? prev : { ...prev, isQuestioning: true }));
+      }
+    } else {
+      const active = questionActiveRef.current;
+      if (qIndex >= 0 && qIndex > active.qIndex) {
+        lastHandledQuestionIndexRef.current = qIndex;
+        questionActiveRef.current = {
+          qIndex,
+          startedAt: now,
+          moreTextAt: null,
+          stoppedSpeakingAt: emoState.isSpeaking ? null : now,
+        };
+      } else {
+        if (cumulativeShownCaption && qIndex !== active.qIndex && active.moreTextAt === null) {
+          active.moreTextAt = now;
+        }
+        if (!emoState.isSpeaking && active.stoppedSpeakingAt === null) {
+          active.stoppedSpeakingAt = now;
+        } else if (emoState.isSpeaking && active.stoppedSpeakingAt !== null) {
+          active.stoppedSpeakingAt = null;
+        }
+      }
+    }
+
+    if (questionActiveRef.current) {
+      const offAt = computeQuestionOffAt(questionActiveRef.current);
+      const delay = offAt - now;
+      clearQuestionOffTimer();
+      if (delay <= 0) {
+        questionActiveRef.current = null;
+        setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
+      } else {
+        questionOffTimerRef.current = setTimeout(() => {
+          questionOffTimerRef.current = null;
+          questionActiveRef.current = null;
+          setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
+        }, delay);
+      }
+    }
+  }, [
+    clearQuestionOffTimer,
+    cumulativeShownCaption,
+    emoState.emotion,
+    emoState.isConnected,
+    emoState.isSpeaking,
+    emoState.musicState?.isActive,
+    emoState.obstacleDetected,
+  ]);
+
+  const canReactToUserAffect = useCallback(() => {
+    if (!isSessionStartingOrActiveRef.current) return false;
+    if (isAISpeakingRef.current || audioSourcesRef.current.length > 0) return false;
+    if (musicActiveRef.current) return false;
+    if (latestFaceRef.current.emotion === EmoEmotion.NAP) return false;
+    if (isStandbyRef.current) return false;
+    if (obstacleActiveRef.current) return false;
+    return true;
+  }, []);
+
+  const applyUserAffectResult = useCallback((result: AffectResult, options: { isExplicit: boolean }) => {
+    if (!canReactToUserAffect()) return;
+    if (result.conf < 0.6) return;
+    if (!options.isExplicit && explicitAffectActiveRef.current) return;
+
+    const intensity: DynamicFaceConfig['intensity'] =
+      result.level === 0 ? 'soft' : result.level === 2 ? 'strong' : 'normal';
+    const nextMapped = mapDynamicLabelToEngineEmotion(result.emotion, intensity);
+    const currentMapped = mapEmoStateToEngineEmotion(
+      latestFaceRef.current.emotion,
+      latestFaceRef.current.dynamicConfig
+    );
+
+    if (currentMapped.name === nextMapped.name && currentMapped.level === nextMapped.level) {
+      return;
+    }
+
+    if (options.isExplicit) {
+      explicitAffectActiveRef.current = true;
+    }
+    const nextConfig: DynamicFaceConfig = {
+      label: result.emotion,
+      intensity,
+    };
+    lastGeminiFaceRef.current = { emotion: EmoEmotion.DYNAMIC, dynamicConfig: nextConfig };
+    geminiFaceEpochRef.current += 1;
+    if (accentRestoreTimerRef.current) {
+      clearTimeout(accentRestoreTimerRef.current);
+      accentRestoreTimerRef.current = null;
+    }
+    applyFaceUpdateSmoothly(EmoEmotion.DYNAMIC, nextConfig);
+  }, [applyFaceUpdateSmoothly, canReactToUserAffect]);
+
   const ensureOutputAudioContext = useCallback((): AudioContext => {
     const existing = outputAudioContextRef.current;
     if (existing && existing.state !== 'closed') {
@@ -775,7 +991,7 @@ const App: React.FC = () => {
           ...prev,
           isSpeaking: false,
           isThinking: false,
-          isQuestioning: false,
+          isQuestioning: reason === 'stop' || reason === 'interrupt' ? false : prev.isQuestioning,
           isListening: options?.resumeListening ?? isUserSpeakingRef.current
         };
       });
@@ -941,6 +1157,12 @@ const App: React.FC = () => {
 
     if (!isNearSilent) {
       logSpeakingChange(true, 'chunk');
+      userAffectEpochRef.current += 1;
+      explicitAffectActiveRef.current = false;
+      if (affectDebounceTimerRef.current) {
+        clearTimeout(affectDebounceTimerRef.current);
+        affectDebounceTimerRef.current = null;
+      }
       setEmoState(prev => {
         if (prev.isSpeaking && !prev.isListening && !prev.isThinking) {
           return prev;
@@ -1815,12 +2037,12 @@ const App: React.FC = () => {
 
               if (!wasUserSpeaking) {
                 justStartedSpeaking = true;
-                setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
                 const currentEmotion = latestFaceRef.current.emotion;
                 if (
                   currentEmotion !== EmoEmotion.NEUTRAL &&
                   currentEmotion !== EmoEmotion.SLEEPY &&
                   !musicActiveRef.current &&
+                  !explicitAffectActiveRef.current &&
                   (currentEmotion === EmoEmotion.NAP || now - lastFaceUpdateAtRef.current > 2500)
                 ) {
                   if (accentRestoreTimerRef.current) {
@@ -1985,40 +2207,6 @@ const App: React.FC = () => {
 
       const edgeDetection = new EdgeDetectionService(true);
 
-      const applyFaceUpdateSmoothly = (emotion: EmoEmotion, config: DynamicFaceConfig) => {
-        const now = Date.now();
-        const elapsed = now - lastFaceUpdateAtRef.current;
-        const MIN_FACE_UPDATE_GAP_MS = 150;
-
-        clearEmotionSettleTimer();
-
-        if (pendingFaceUpdateTimerRef.current) {
-          clearTimeout(pendingFaceUpdateTimerRef.current);
-          pendingFaceUpdateTimerRef.current = null;
-        }
-
-        const commit = () => {
-          if (musicActiveRef.current) {
-            return;
-          }
-          swapEmotion(emotion, config, {
-            afterSwap: () => {
-              lastFaceUpdateAtRef.current = Date.now();
-              if (!musicActiveRef.current && !isAISpeakingRef.current && audioSourcesRef.current.length === 0) {
-                scheduleEmotionSettle(emotion);
-              }
-            }
-          });
-        };
-
-        if (elapsed >= MIN_FACE_UPDATE_GAP_MS) {
-          commit();
-          return;
-        }
-
-        pendingFaceUpdateTimerRef.current = setTimeout(commit, MIN_FACE_UPDATE_GAP_MS - elapsed);
-      };
-
       const gemini = new GeminiLiveService(outCtx, {
         onAudioData: (buffer) => {
           if (musicActiveRef.current && musicModeRef.current === 'original') {
@@ -2026,6 +2214,69 @@ const App: React.FC = () => {
           }
 
           playAudioBuffer(buffer);
+        },
+        onInputTranscript: (transcript) => {
+          if (!canReactToUserAffect()) {
+            return;
+          }
+
+          const latestPhrase = extractLatestPhrase(transcript);
+          if (!latestPhrase) return;
+
+          if (affectDebounceTimerRef.current) {
+            clearTimeout(affectDebounceTimerRef.current);
+          }
+
+          const scheduledEpoch = userAffectEpochRef.current;
+          affectDebounceTimerRef.current = setTimeout(() => {
+            affectDebounceTimerRef.current = null;
+            if (scheduledEpoch !== userAffectEpochRef.current || !canReactToUserAffect()) {
+              return;
+            }
+
+            const normalizedPhrase = latestPhrase.trim().toLowerCase().replace(/\s+/g, ' ');
+            if (!normalizedPhrase || normalizedPhrase === lastUserAffectPhraseRef.current) {
+              return;
+            }
+            lastUserAffectPhraseRef.current = normalizedPhrase;
+
+            const isExplicit = isExplicitEmotionCommand(latestPhrase);
+            const fast = quickAffect(latestPhrase, 'user');
+            if (fast) {
+              applyUserAffectResult(fast, { isExplicit });
+              return;
+            }
+
+            if (explicitAffectActiveRef.current) {
+              return;
+            }
+
+            if (countWords(latestPhrase) < 4 || affectInFlightRef.current) {
+              return;
+            }
+
+            affectInFlightRef.current = true;
+            void fetch('/api/affect', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ text: latestPhrase, speaker: 'user' }),
+            })
+              .then(async (res) => {
+                if (res.status === 204 || !res.ok) return null;
+                return (await res.json()) as AffectResult;
+              })
+              .then((remote) => {
+                if (!remote) return;
+                if (scheduledEpoch !== userAffectEpochRef.current || !canReactToUserAffect()) {
+                  return;
+                }
+                applyUserAffectResult(remote, { isExplicit: false });
+              })
+              .catch(() => {})
+              .finally(() => {
+                affectInFlightRef.current = false;
+              });
+          }, 300);
         },
         onModelText: (text) => {
           const cleanText = sanitizeTranscriptChunk(text).trim();
@@ -2038,33 +2289,27 @@ const App: React.FC = () => {
           if (aiTurnCompletedRef.current) {
             aiTurnCompletedRef.current = false;
             turnAudioCompletedRef.current = false;
+            userAffectEpochRef.current += 1;
+            explicitAffectActiveRef.current = false;
+            lastUserAffectPhraseRef.current = '';
+            if (affectDebounceTimerRef.current) {
+              clearTimeout(affectDebounceTimerRef.current);
+              affectDebounceTimerRef.current = null;
+            }
+            resetQuestionFace();
             setTypedCount(0);
           }
           setLiveAIResponse(cleanText);
-
-          if (
-            latestFaceRef.current.emotion === EmoEmotion.NAP ||
-            latestFaceRef.current.emotion === EmoEmotion.SLEEPY ||
-            latestFaceRef.current.emotion === EmoEmotion.CURIOUS ||
-            musicActiveRef.current ||
-            obstacleActiveRef.current
-          ) {
-            setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
-            return;
-          }
-
-          const trimmed = cleanText.trimEnd();
-          const lastQ = trimmed.lastIndexOf('?');
-          const hasActiveQuestionAtTail = lastQ >= 0 && trimmed.slice(lastQ + 1).trim().length === 0;
-          if (hasActiveQuestionAtTail) {
-            setEmoState(prev => (prev.isQuestioning ? prev : { ...prev, isQuestioning: true }));
-          } else {
-            setEmoState(prev => (prev.isQuestioning ? { ...prev, isQuestioning: false } : prev));
-          }
         },
         onFaceUpdate: (emotion, config) => {
           if (musicActiveRef.current) {
             return;
+          }
+          userAffectEpochRef.current += 1;
+          explicitAffectActiveRef.current = false;
+          if (affectDebounceTimerRef.current) {
+            clearTimeout(affectDebounceTimerRef.current);
+            affectDebounceTimerRef.current = null;
           }
           lastGeminiFaceRef.current = { emotion, dynamicConfig: config };
           geminiFaceEpochRef.current += 1;
@@ -2080,6 +2325,14 @@ const App: React.FC = () => {
         onInterrupted: () => {
           stopAudioPlayback('interrupt');
           clearEmotionSettleTimer();
+          resetQuestionFace();
+          userAffectEpochRef.current += 1;
+          explicitAffectActiveRef.current = false;
+          lastUserAffectPhraseRef.current = '';
+          if (affectDebounceTimerRef.current) {
+            clearTimeout(affectDebounceTimerRef.current);
+            affectDebounceTimerRef.current = null;
+          }
           aiTurnCompletedRef.current = true;
           setLiveAIResponse('');
           setTypedCount(0);
@@ -2105,12 +2358,13 @@ const App: React.FC = () => {
         },
         onTurnComplete: () => {
           aiTurnCompletedRef.current = true;
+          lastUserAffectPhraseRef.current = '';
           if (audioSourcesRef.current.length === 0 && isAISpeakingRef.current) {
             clearActivePlaybackState('onended', { keepCooldownMs: ECHO_TAIL_GUARD_MS });
           } else if (audioSourcesRef.current.length === 0 && !isAISpeakingRef.current) {
             setEmoState(prev => {
-              if (!prev.isQuestioning && !prev.isThinking) return prev;
-              return { ...prev, isQuestioning: false, isThinking: false };
+              if (!prev.isThinking) return prev;
+              return { ...prev, isThinking: false };
             });
           } else if (audioSourcesRef.current.length > 0) {
             const curOutCtx = outputAudioContextRef.current;
@@ -2395,6 +2649,17 @@ const App: React.FC = () => {
       speakingWatchdogTimerRef.current = null;
     }
     clearEmotionSettleTimer();
+    clearQuestionOffTimer();
+    questionActiveRef.current = null;
+    lastHandledQuestionIndexRef.current = -1;
+    if (affectDebounceTimerRef.current) {
+      clearTimeout(affectDebounceTimerRef.current);
+      affectDebounceTimerRef.current = null;
+    }
+    affectInFlightRef.current = false;
+    userAffectEpochRef.current += 1;
+    lastUserAffectPhraseRef.current = '';
+    explicitAffectActiveRef.current = false;
     pendingOutputBuffersRef.current = [];
     logSpeakingChange(false, 'stop');
     setIsAudioBlocked(false);
@@ -2510,7 +2775,14 @@ const App: React.FC = () => {
             : `${emoState.isConnected ? 'opacity-100' : 'opacity-40'} ${emoState.emotion === EmoEmotion.NAP ? 'opacity-40 grayscale-[0.5]' : ''}`
         }`}
       >
-        <CatTechFace state={emoState} blinkTrigger={blinkTrigger} outputLevelRef={outputLevelRef} />
+        <CatTechFace
+          state={emoState}
+          blinkTrigger={blinkTrigger}
+          outputLevelRef={outputLevelRef}
+          onStandbyChange={(asleep) => {
+            isStandbyRef.current = asleep;
+          }}
+        />
       </div>
 
       <MusicStage

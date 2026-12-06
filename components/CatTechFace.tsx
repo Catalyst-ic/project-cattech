@@ -7,6 +7,7 @@ interface CatTechFaceProps {
   state: EmoState;
   blinkTrigger: number;
   outputLevelRef: React.RefObject<number>;
+  onStandbyChange?: (isStandby: boolean) => void;
 }
 
 type CatFaceInstance = ReturnType<typeof createCatFace>;
@@ -14,7 +15,7 @@ type CatFaceInstance = ReturnType<typeof createCatFace>;
 const USER_VOICE_THRESHOLD = 0.1;
 const THINK_GRACE_MS = 1500;
 
-export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef }) => {
+export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef, onStandbyChange }) => {
   const svgRef = useRef<SVGSVGElement | null>(null);
   const faceRef = useRef<CatFaceInstance | null>(null);
   const lastEmotionRef = useRef<{ name: string; level: number; dynKey: string } | null>(null);
@@ -23,6 +24,8 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
   const thinkDelayTimerRef = useRef<number | null>(null);
   const thinkGraceTimerRef = useRef<number | null>(null);
   const thinkingActiveRef = useRef<boolean>(false);
+  const onStandbyChangeRef = useRef(onStandbyChange);
+  onStandbyChangeRef.current = onStandbyChange;
   const [isStandby, setIsStandby] = useState(false);
 
   const mappedEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
@@ -47,7 +50,10 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
     faceRef.current = face;
     face.setIdle(true);
 
-    const unsubPower = face.onPowerChange(setIsStandby);
+    const unsubPower = face.onPowerChange((asleep: boolean) => {
+      setIsStandby(asleep);
+      onStandbyChangeRef.current?.(asleep);
+    });
     const initialEmotion = mapEmoStateToEngineEmotion(state.emotion, state.dynamicConfig);
     const initialDynamic = mapDynamicFaceOverrides(state.emotion, state.dynamicConfig);
     lastEmotionRef.current = { ...initialEmotion, dynKey: initialDynamic?.key ?? '' };
@@ -79,6 +85,7 @@ export const CatTechFace: React.FC<CatTechFaceProps> = ({ state, outputLevelRef 
       prevObstacleRef.current = false;
       prevEdgeRef.current = false;
       setIsStandby(false);
+      onStandbyChangeRef.current?.(false);
     };
   }, []);
 

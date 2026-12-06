@@ -16,10 +16,12 @@ import {
   type LrclibSearchRecord,
   type MusicSearchCandidate,
 } from "./utils/musicSearchUtils.ts";
+import { endsWithQuestionMark, type AffectLevel, type AffectResult } from "./utils/affect.ts";
 
 const PORT = 3000;
 const HOST = "0.0.0.0";
 const LIVE_MODEL = "gemini-3.8-live";
+const DEFAULT_AFFECT_MODEL = "gemini-flash-lite-latest";
 
 const isDev =
   process.env.NODE_ENV === "development" ||
@@ -674,12 +676,160 @@ async function startServer() {
     console.error("[Server] HTTP server error:", err);
   });
 
+  app.use("/api/affect", express.json({ limit: "16kb" }));
+
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
   });
 
   const lrclibCache = new Map<string, LrclibSearchRecord[]>();
   const musicSearchCache = new Map<string, CachedMusicSearchEntry>();
+  const affectCache = new Map<string, AffectResult>();
+  const affectCallTimestamps: number[] = [];
+  let cachedAffectAi: GoogleGenAI | null = null;
+  let cachedAffectApiKey = "";
+
+  const ALLOWED_AFFECT_EMOTIONS = new Set([
+    "neutral",
+    "happy",
+    "playful",
+    "sad",
+    "angry",
+    "surprised",
+    "scared",
+    "worried",
+    "curious",
+    "confused",
+    "thinking",
+    "shy",
+    "affection",
+    "sleepy",
+  ]);
+
+  app.post("/api/affect", async (req, res) => {
+    const rawText = typeof req.body?.text === "string" ? req.body.text.trim() : "";
+    const speaker = req.body?.speaker === "model" ? "model" : "user";
+    if (!rawText || rawText.length > 500 || endsWithQuestionMark(rawText)) {
+      return res.status(204).end();
+    }
+
+    const normalizedText = rawText.toLowerCase().replace(/\s+/g, " ");
+    const cacheKey = `${speaker}:${normalizedText}`;
+    const cached = affectCache.get(cacheKey);
+    if (cached) {
+      return res.json(cached);
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(204).end();
+    }
+
+    const now = Date.now();
+    while (affectCallTimestamps.length > 0 && now - affectCallTimestamps[0] >= 60_000) {
+      affectCallTimestamps.shift();
+    }
+    if (affectCallTimestamps.length >= 20) {
+      return res.status(204).end();
+    }
+    affectCallTimestamps.push(now);
+
+    if (!cachedAffectAi || cachedAffectApiKey !== apiKey) {
+      cachedAffectAi = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      });
+      cachedAffectApiKey = apiKey;
+    }
+
+    const affectModel = process.env.AFFECT_MODEL?.trim() || DEFAULT_AFFECT_MODEL;
+    const controller = new AbortController();
+    let timeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timeoutId = setTimeout(() => {
+          controller.abort();
+          reject(new Error("Affect classification timed out"));
+        }, 1500);
+      });
+
+      const response = await Promise.race([
+        cachedAffectAi.models.generateContent({
+          model: affectModel,
+          contents: `Speaker: ${speaker}\nText: ${rawText}`,
+          config: {
+            abortSignal: controller.signal,
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                emotion: {
+                  type: Type.STRING,
+                  enum: Array.from(ALLOWED_AFFECT_EMOTIONS),
+                },
+                level: {
+                  type: Type.INTEGER,
+                },
+                conf: {
+                  type: Type.NUMBER,
+                },
+              },
+              required: ["emotion", "level", "conf"],
+            },
+            systemInstruction:
+              "Classify the emotional affect for Cattech, a caring companion robot face, across English, Hindi, and Nepali (Devanagari or Romanized). " +
+              "When speaker is 'user': if the user explicitly asks Cattech to act/look/be a specific emotion (e.g. 'be sad', 'look angry'), return that emotion with level 2 and conf 1. " +
+              "Otherwise return the caring companion face Cattech should show in reaction (worried level 1 for sad/upset/tired/lonely/angry/frustrated user, worried level 2 for scared/anxious/grief, happy level 2 for great news/excitement, playful for laughter/jokes, affection for love/thanks, surprised for shock/wonder, neutral with conf < 0.6 for ordinary statements). " +
+              "When speaker is 'model': return the speaker's own expressed emotion. " +
+              "level must be 0 (soft), 1 (normal), or 2 (strong). conf must be between 0 and 1.",
+          },
+        }),
+        timeoutPromise,
+      ]);
+
+      const rawJson = (response.text ?? "").trim();
+      if (!rawJson) {
+        return res.status(204).end();
+      }
+      const parsed = JSON.parse(rawJson) as {
+        emotion?: unknown;
+        level?: unknown;
+        conf?: unknown;
+      };
+      const emotion =
+        typeof parsed.emotion === "string" ? parsed.emotion.trim().toLowerCase() : "";
+      if (!ALLOWED_AFFECT_EMOTIONS.has(emotion)) {
+        return res.status(204).end();
+      }
+      const rawLevel = Number(parsed.level);
+      const level = (
+        Number.isFinite(rawLevel) ? Math.max(0, Math.min(2, Math.round(rawLevel))) : 1
+      ) as AffectLevel;
+      const rawConf = Number(parsed.conf);
+      const conf = Number.isFinite(rawConf) ? Math.max(0, Math.min(1, rawConf)) : 0;
+
+      const result: AffectResult = { emotion, level, conf };
+      if (affectCache.size >= 500) {
+        const firstKey = affectCache.keys().next().value;
+        if (firstKey !== undefined) {
+          affectCache.delete(firstKey);
+        }
+      }
+      affectCache.set(cacheKey, result);
+      return res.json(result);
+    } catch {
+      return res.status(204).end();
+    } finally {
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+      }
+    }
+  });
 
   const fetchLrclibRecords = async (query: string): Promise<LrclibSearchRecord[]> => {
     const cacheKey = query.trim().toLowerCase();
