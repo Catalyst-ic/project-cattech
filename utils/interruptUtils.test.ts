@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { countWords, isImmediateInterruptTranscript } from './affect';
 import {
   buildFalseInterruptContinueInstruction,
+  buildInterruptedRetryInstruction,
   getLastPlayedWords,
+  INTERRUPT_RETRY_WINDOW_MS,
   isSuppressFailsafeExpired,
   shouldClearSuppressOnTranscript,
+  shouldRetryConfirmedInterrupt,
   SUPPRESS_FAILSAFE_MS,
 } from './interruptUtils';
 
@@ -156,5 +160,89 @@ test('isSuppressFailsafeExpired expires after 2.5 seconds', () => {
       20_000
     ),
     false
+  );
+});
+
+test('shouldRetryConfirmedInterrupt enforces 8s window, once-only guard, >=2 words, and immediate interrupt check', () => {
+  const baseAt = 50_000;
+  assert.equal(
+    shouldRetryConfirmedInterrupt(
+      { at: baseAt, transcript: 'tell me about mars', retried: false },
+      baseAt + 2000,
+      isImmediateInterruptTranscript,
+      countWords
+    ),
+    true
+  );
+
+  // Stop keyword with 2+ words is immediate interrupt
+  assert.equal(
+    shouldRetryConfirmedInterrupt(
+      { at: baseAt, transcript: 'stop talking', retried: false },
+      baseAt + 2000,
+      isImmediateInterruptTranscript,
+      countWords
+    ),
+    true
+  );
+
+  // Single word even if keyword -> fails >= 2 words check
+  assert.equal(
+    shouldRetryConfirmedInterrupt(
+      { at: baseAt, transcript: 'stop', retried: false },
+      baseAt + 2000,
+      isImmediateInterruptTranscript,
+      countWords
+    ),
+    false
+  );
+
+  // Filler / empty -> false
+  assert.equal(
+    shouldRetryConfirmedInterrupt(
+      { at: baseAt, transcript: 'mm-hmm yeah', retried: false },
+      baseAt + 2000,
+      isImmediateInterruptTranscript,
+      countWords
+    ),
+    false
+  );
+  assert.equal(
+    shouldRetryConfirmedInterrupt(
+      { at: baseAt, transcript: '', retried: false },
+      baseAt + 2000,
+      isImmediateInterruptTranscript,
+      countWords
+    ),
+    false
+  );
+
+  // Already retried -> false
+  assert.equal(
+    shouldRetryConfirmedInterrupt(
+      { at: baseAt, transcript: 'tell me a joke', retried: true },
+      baseAt + 2000,
+      isImmediateInterruptTranscript,
+      countWords
+    ),
+    false
+  );
+
+  // After 8 seconds -> false
+  assert.equal(
+    shouldRetryConfirmedInterrupt(
+      { at: baseAt, transcript: 'tell me a joke', retried: false },
+      baseAt + INTERRUPT_RETRY_WINDOW_MS + 1,
+      isImmediateInterruptTranscript,
+      countWords
+    ),
+    false
+  );
+});
+
+test('buildInterruptedRetryInstruction formats the exact retry system prompt', () => {
+  assert.equal(
+    buildInterruptedRetryInstruction('play "starboy" please'),
+    '(System: The user interrupted you and said: "play \'starboy\' please". Reply to that now, briefly and naturally. Never output <no speech>.)'
   );
 });

@@ -128,7 +128,7 @@ test('decaying 120 Hz thud sequence (loud first frame then rapid >60% decay) res
   });
 });
 
-test('150 Hz harmonic tone passes in normal mode (3 of 6) and resets after 800 ms silence', () => {
+test('150 Hz harmonic tone passes in normal mode (3 of 6) and resets after 1200 ms silence', () => {
   const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
 
   for (let i = 0; i < 5; i++) {
@@ -149,13 +149,13 @@ test('150 Hz harmonic tone passes in normal mode (3 of 6) and resets after 800 m
 
   assert.equal(passedAtFrame, 3, 'normal mode should pass on 3rd voiced frame (3 of 6)');
 
-  for (let i = 0; i < 15; i++) {
+  for (let i = 0; i < 23; i++) {
     const silent = new Float32Array(FRAME_SAMPLES);
     const res = gate.process(silent, 0, false);
-    assert.equal(res.passed, true, `should stay passed during <800 ms gap (step ${i})`);
+    assert.equal(res.passed, true, `should stay passed during <1200 ms gap (step ${i})`);
   }
-  const after800Ms = gate.process(new Float32Array(FRAME_SAMPLES), 0, false);
-  assert.equal(after800Ms.passed, false, 'should reset after 800 ms of non-voiced frames');
+  const after1200Ms = gate.process(new Float32Array(FRAME_SAMPLES), 0, false);
+  assert.equal(after1200Ms.passed, false, 'should reset after 1200 ms of non-voiced frames');
 });
 
 test('half-voiced speech pattern (voiced, noise burst, voiced, voiced, noise, voiced) passes in normal mode', () => {

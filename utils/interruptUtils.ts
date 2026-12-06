@@ -1,10 +1,17 @@
 export const SUPPRESS_FAILSAFE_MS = 2500;
 export const CONTINUE_DEDUPE_WINDOW_MS = 5000;
+export const INTERRUPT_RETRY_WINDOW_MS = 8000;
 
 export interface SuppressState {
   suppressed: boolean;
   suppressedAtMs: number | null;
   confirmingTranscript: string;
+}
+
+export interface ConfirmedInterruptState {
+  at: number;
+  transcript: string;
+  retried: boolean;
 }
 
 export interface AudioTimelineSnapshot {
@@ -127,4 +134,22 @@ export function getLastPlayedWords({
 export function buildFalseInterruptContinueInstruction(lastWords: string): string {
   const sanitized = lastWords.replace(/\s+/g, ' ').replace(/"/g, "'").trim();
   return `(System: The user only made a non-speech or filler sound. Continue exactly where you stopped, starting right after: "${sanitized}". Do not greet, apologize, repeat anything or mention the interruption.)`;
+}
+
+export function shouldRetryConfirmedInterrupt(
+  state: ConfirmedInterruptState | null,
+  nowMs: number,
+  isImmediateTranscriptFn: (text: string) => boolean,
+  countWordsFn: (text: string) => number
+): boolean {
+  if (!state || state.retried) return false;
+  if (nowMs - state.at > INTERRUPT_RETRY_WINDOW_MS) return false;
+  const clean = state.transcript.trim();
+  if (!clean) return false;
+  return countWordsFn(clean) >= 2 && isImmediateTranscriptFn(clean);
+}
+
+export function buildInterruptedRetryInstruction(transcript: string): string {
+  const sanitized = transcript.replace(/\s+/g, ' ').replace(/"/g, "'").trim();
+  return `(System: The user interrupted you and said: "${sanitized}". Reply to that now, briefly and naturally. Never output <no speech>.)`;
 }

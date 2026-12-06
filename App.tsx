@@ -30,11 +30,15 @@ import { mapDynamicLabelToEngineEmotion, mapEmoStateToEngineEmotion } from './ut
 import { createVoiceGate } from './utils/voiceGate';
 import {
   buildFalseInterruptContinueInstruction,
+  buildInterruptedRetryInstruction,
   CONTINUE_DEDUPE_WINDOW_MS,
   getLastPlayedWords,
+  INTERRUPT_RETRY_WINDOW_MS,
   shouldClearSuppressOnTranscript,
+  shouldRetryConfirmedInterrupt,
   SUPPRESS_FAILSAFE_MS,
   type AudioTimelineSnapshot,
+  type ConfirmedInterruptState,
 } from './utils/interruptUtils';
 import { EdgeDetectionService } from './services/edgeDetection';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
@@ -285,7 +289,7 @@ const App: React.FC = () => {
   const isUserSpeakingRef = useRef<boolean>(false);
   const wasUserSpeakingRef = useRef<boolean>(false);
   const SILENCE_TIMEOUT = 3000;
-  const TURN_END_SILENCE_MS = 1100;
+  const TURN_END_SILENCE_MS = 1200;
   const ECHO_TAIL_GUARD_MS = 900;
   const SPEECH_START_DEBOUNCE = 40;
   const speechStartTimeRef = useRef<number>(0);
@@ -319,9 +323,12 @@ const App: React.FC = () => {
   const interruptConfirmTranscriptRef = useRef<string>('');
   const pendingContinueAfterPlaybackRef = useRef<{ allowed: boolean } | null>(null);
   const lastContinueSentRef = useRef<{ instruction: string; sentAt: number } | null>(null);
+  const latestUtteranceTranscriptRef = useRef<string>('');
+  const lastConfirmedInterruptRef = useRef<ConfirmedInterruptState | null>(null);
+  const hasRealAiReplyAfterConfirmRef = useRef<boolean>(false);
   const gateRingBufferRef = useRef<Array<{ data: Float32Array; durationMs: number }>>([]);
   const gateRingDurationMsRef = useRef<number>(0);
-  const GATE_RING_MAX_MS = 400;
+  const GATE_RING_MAX_MS = 800;
 
   const pushGateRingFrame = useCallback((data: Float32Array, durationMs: number) => {
     gateRingBufferRef.current.push({ data, durationMs });
@@ -1615,6 +1622,17 @@ const App: React.FC = () => {
               ? 'transcript'
               : 'voice';
         console.log(`[softInterrupt] Confirmed (${confirmReason}) elapsed=${elapsedMs}ms`);
+        const initialTranscript = (
+          options?.confirmingTranscript ||
+          latestUtteranceTranscriptRef.current ||
+          ''
+        ).trim();
+        hasRealAiReplyAfterConfirmRef.current = Boolean(options?.fromServerReply);
+        lastConfirmedInterruptRef.current = {
+          at: Date.now(),
+          transcript: initialTranscript,
+          retried: Boolean(options?.fromServerReply),
+        };
       }
 
       if (options?.fromServerInterrupted || options?.fromServerReply || hadServerInterrupted) {
@@ -1800,6 +1818,7 @@ const App: React.FC = () => {
 
     clearSoftInterruptTimers();
     resetPauseTrackingFlags();
+    latestUtteranceTranscriptRef.current = '';
     pendingContinueAfterPlaybackRef.current = null;
     if (speakingWatchdogTimerRef.current) {
       clearTimeout(speakingWatchdogTimerRef.current);
@@ -2378,6 +2397,9 @@ const App: React.FC = () => {
       outputSuspendPromiseRef.current = null;
       lastGateVoicedAtRef.current = 0;
       resetPauseTrackingFlags();
+      latestUtteranceTranscriptRef.current = '';
+      lastConfirmedInterruptRef.current = null;
+      hasRealAiReplyAfterConfirmRef.current = false;
       pendingContinueAfterPlaybackRef.current = null;
       lastContinueSentRef.current = null;
       clearSuppressInterruptedTurn('session_reset');
@@ -2928,17 +2950,38 @@ const App: React.FC = () => {
             return;
           }
 
+          {
+            const channelData = buffer.getChannelData(0);
+            for (let i = 0; i < channelData.length; i++) {
+              if (Math.abs(channelData[i]) >= 0.01) {
+                hasRealAiReplyAfterConfirmRef.current = true;
+                break;
+              }
+            }
+          }
+
           playAudioBuffer(buffer);
         },
         onInputTranscript: (transcript) => {
-          const normalizedTranscript = transcript.trim().toLowerCase();
+          const trimmedTranscript = transcript.trim();
+          if (trimmedTranscript) {
+            latestUtteranceTranscriptRef.current = trimmedTranscript;
+            if (
+              lastConfirmedInterruptRef.current &&
+              !lastConfirmedInterruptRef.current.retried &&
+              !hasRealAiReplyAfterConfirmRef.current &&
+              Date.now() - lastConfirmedInterruptRef.current.at <= INTERRUPT_RETRY_WINDOW_MS
+            ) {
+              lastConfirmedInterruptRef.current.transcript = trimmedTranscript;
+            }
+          }
           if (countWords(transcript) >= 1) {
             if (pendingInterruptRef.current) {
               if (isImmediateInterruptTranscript(transcript)) {
                 console.log('[softInterrupt] Confirming via command/multi-word transcript:', transcript);
                 hasNonBackchannelTranscriptInPauseRef.current = true;
                 sawRealUserTranscriptInPauseRef.current = true;
-                confirmSoftInterrupt({ confirmingTranscript: normalizedTranscript });
+                confirmSoftInterrupt({ confirmingTranscript: trimmedTranscript });
               } else {
                 if (!isBackchannelOnlyTranscript(transcript)) {
                   sawRealUserTranscriptInPauseRef.current = true;
@@ -3067,6 +3110,7 @@ const App: React.FC = () => {
             resetQuestionFace();
             setTypedCount(0);
           }
+          hasRealAiReplyAfterConfirmRef.current = true;
           liveAIResponseRef.current = cleanText;
           setLiveAIResponse(cleanText);
         },
@@ -3096,6 +3140,29 @@ const App: React.FC = () => {
             serverSentReplyOrToolDuringPauseRef.current = true;
             confirmSoftInterrupt({ fromServerReply: true });
           }
+        },
+        onEmptyOrNoSpeechModelTurn: () => {
+          if (pendingInterruptRef.current) {
+            return;
+          }
+          const confirmed = lastConfirmedInterruptRef.current;
+          if (
+            !confirmed ||
+            !shouldRetryConfirmedInterrupt(
+              confirmed,
+              Date.now(),
+              isImmediateInterruptTranscript,
+              countWords
+            )
+          ) {
+            return;
+          }
+          const transcriptToRetry = confirmed.transcript.trim();
+          confirmed.retried = true;
+          console.log('[retry]', transcriptToRetry);
+          geminiServiceRef.current?.sendText(
+            buildInterruptedRetryInstruction(transcriptToRetry)
+          );
         },
         onInterrupted: (source) => {
           const now = Date.now();
@@ -3146,6 +3213,9 @@ const App: React.FC = () => {
           aiTurnCompletedRef.current = true;
           clearSuppressInterruptedTurn('turn_complete');
           lastUserAffectPhraseRef.current = '';
+          if (!pendingInterruptRef.current) {
+            latestUtteranceTranscriptRef.current = '';
+          }
           if (pendingInterruptRef.current) {
             if (
               (serverSentInterruptedDuringPauseRef.current ||
@@ -3526,6 +3596,9 @@ const App: React.FC = () => {
     outputSuspendPromiseRef.current = null;
     lastGateVoicedAtRef.current = 0;
     resetPauseTrackingFlags();
+    latestUtteranceTranscriptRef.current = '';
+    lastConfirmedInterruptRef.current = null;
+    hasRealAiReplyAfterConfirmRef.current = false;
     pendingContinueAfterPlaybackRef.current = null;
     lastContinueSentRef.current = null;
     clearSuppressInterruptedTurn('session_reset');

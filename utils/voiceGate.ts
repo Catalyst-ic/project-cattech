@@ -50,7 +50,7 @@ const TOTAL_BAND_MAX_HZ = 8000;
 const PITCH_MIN_HZ = 80;
 const PITCH_MAX_HZ = 400;
 const MAX_VOICED_CREST_FACTOR = 6;
-const PASS_HANGOVER_RESET_MS = 800;
+const PASS_HANGOVER_RESET_MS = 1200;
 const DIAGNOSTIC_LOG_INTERVAL_MS = 400;
 
 function nextPowerOfTwo(n: number): number {

@@ -139,6 +139,7 @@ interface ServiceConfig {
     onVideoControl?: (fullscreen: boolean) => void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
     onCommandToolCall?: (toolName: string) => void;
+    onEmptyOrNoSpeechModelTurn?: (reason: 'suppressed_non_speech' | 'empty_turn') => void;
 }
 
 export class GeminiLiveService {
@@ -186,6 +187,8 @@ export class GeminiLiveService {
     private suppressDuplicateTurn: boolean = false;
     private suppressNonSpeechTurn: boolean = false;
     private emittedCaptionInTurn: boolean = false;
+    private reportedEmptyOrNoSpeechInTurn: boolean = false;
+    private lastLoggedUserTranscript: string = "";
     private lastCompletedAiTurn: { normalized: string; at: number; hadNewInputAfter: boolean } | null = null;
     private cancelledToolCallIds: Set<string> = new Set();
     private pendingFaceUpdate: {
@@ -222,6 +225,8 @@ export class GeminiLiveService {
         this.suppressDuplicateTurn = false;
         this.suppressNonSpeechTurn = false;
         this.emittedCaptionInTurn = false;
+        this.reportedEmptyOrNoSpeechInTurn = false;
+        this.lastLoggedUserTranscript = "";
         this.lastCompletedAiTurn = null;
 
         if (this.reconnectTimeoutId) {
@@ -408,6 +413,7 @@ export class GeminiLiveService {
     }
 
     completeAudioTurn() {
+        this.flushUserChatLog();
         const msg = {
             type: "audioStreamEnd",
         };
@@ -460,6 +466,8 @@ export class GeminiLiveService {
         this.suppressDuplicateTurn = false;
         this.suppressNonSpeechTurn = false;
         this.emittedCaptionInTurn = false;
+        this.reportedEmptyOrNoSpeechInTurn = false;
+        this.lastLoggedUserTranscript = "";
         this.lastCompletedAiTurn = null;
 
         if (this.websocket) {
@@ -589,6 +597,39 @@ export class GeminiLiveService {
         console.log(`[GeminiWebSocket] Session ready (${source})`);
         this.flushPendingOutboundMessages();
         this.config.onConnected?.();
+    }
+
+    private logChatLine(speaker: "user" | "cattech", text: string, interrupted = false) {
+        const clean = text.replace(/\s+/g, " ").trim();
+        if (!clean) return;
+        const timestamp = new Date().toLocaleTimeString();
+        const suffix = interrupted ? " (interrupted)" : "";
+        console.log(`[${timestamp}] [chat] ${speaker}: "${clean}"${suffix}`);
+    }
+
+    private flushUserChatLog() {
+        const candidate = (this.currentInputTranscript || this.lastUserInput || "").trim();
+        if (!candidate || isStandaloneNoSpeechOutput(candidate) || isPendingNonSpeechPrefix(candidate)) {
+            return;
+        }
+        const clean = candidate.replace(/\s+/g, " ").trim();
+        if (!clean || clean === this.lastLoggedUserTranscript) {
+            return;
+        }
+        this.lastLoggedUserTranscript = clean;
+        this.logChatLine("user", clean);
+    }
+
+    private resolveModelChatText(): string {
+        const sanitizedTurn = sanitizeTranscriptChunk(this.currentTurnTranscript).trim();
+        if (sanitizedTurn) return sanitizedTurn;
+        const rawTurn = this.currentTurnTranscript.trim();
+        if (rawTurn) return rawTurn;
+        const lastAi = this.lastAIResponse.trim();
+        if (lastAi && lastAi !== "[AI responded - audio output generated]") {
+            return lastAi;
+        }
+        return "";
     }
 
     private updateConversationContext(speaker: "user" | "ai", content: string) {
@@ -819,6 +860,13 @@ Do this NOW before doing anything else.`;
                     const hadUserInput = !!this.lastUserInput;
                     const hadAIResponse = !!this.lastAIResponse;
 
+                    this.flushUserChatLog();
+                    const closingAiText = this.resolveModelChatText();
+                    if (closingAiText) {
+                        this.logChatLine("cattech", closingAiText, true);
+                    }
+                    this.lastLoggedUserTranscript = "";
+
                     if (hadUserInput) {
                         this.updateConversationContext("user", this.lastUserInput);
                     }
@@ -847,6 +895,8 @@ Do this NOW before doing anything else.`;
                     this.hasToolCallInTurn = false;
                     this.isInThinkingState = false;
                     this.suppressDuplicateTurn = false;
+                    this.suppressNonSpeechTurn = false;
+                    this.reportedEmptyOrNoSpeechInTurn = false;
                     this.lastCompletedAiTurn = null;
                     this.websocket = null;
 
@@ -1403,6 +1453,9 @@ Do this NOW before doing anything else.`;
         if (data.type === "text" && typeof data.text === "string") {
             if (isConfirmedNoSpeechTurnText(data.text)) {
                 const hadAudioOrText = this.hasAudioStartedInTurn || this.hasSpeechOrTextInTurn;
+                if (!this.currentTurnTranscript.trim()) {
+                    this.currentTurnTranscript = data.text;
+                }
                 this.suppressNonSpeechTurn = true;
                 this.clearPendingFaceUpdate();
                 if (this.emittedCaptionInTurn) {
@@ -1411,6 +1464,10 @@ Do this NOW before doing anything else.`;
                 }
                 if (hadAudioOrText) {
                     this.config.onInterrupted('suppressed');
+                }
+                if (!this.reportedEmptyOrNoSpeechInTurn) {
+                    this.reportedEmptyOrNoSpeechInTurn = true;
+                    this.config.onEmptyOrNoSpeechModelTurn?.('suppressed_non_speech');
                 }
                 return;
             }
@@ -1458,6 +1515,10 @@ Do this NOW before doing anything else.`;
                     this.config.onInterrupted('suppressed');
                 }
                 console.warn("[GeminiService] Suppressed non-speech output turn:", this.currentTurnTranscript.trim());
+                if (!this.reportedEmptyOrNoSpeechInTurn) {
+                    this.reportedEmptyOrNoSpeechInTurn = true;
+                    this.config.onEmptyOrNoSpeechModelTurn?.('suppressed_non_speech');
+                }
                 return;
             }
             const cleanedForDisplay = stripIncompleteStreamingMarker(this.currentTurnTranscript).trim();
@@ -1497,8 +1558,17 @@ Do this NOW before doing anything else.`;
         }
 
         if (data.type === "interrupted") {
+            this.flushUserChatLog();
+            const interruptedAiText = this.resolveModelChatText();
+            if (interruptedAiText) {
+                this.logChatLine("cattech", interruptedAiText, true);
+            }
+            this.lastLoggedUserTranscript = "";
+            this.reportedEmptyOrNoSpeechInTurn = false;
             this.currentInputTranscript = "";
             this.currentTurnTranscript = "";
+            this.lastUserInput = "";
+            this.lastAIResponse = "";
             this.hasAudioStartedInTurn = false;
             this.hasSpeechOrTextInTurn = false;
             this.hasToolCallInTurn = false;
@@ -1513,6 +1583,16 @@ Do this NOW before doing anything else.`;
 
         if (data.type === "turnComplete") {
             if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
+                const wasSuppressedNonSpeech = this.suppressNonSpeechTurn;
+                const hadAudioOrText = this.hasAudioStartedInTurn || this.hasSpeechOrTextInTurn;
+                const suppressedAiText = this.resolveModelChatText();
+                this.flushUserChatLog();
+                if (suppressedAiText) {
+                    this.logChatLine("cattech", suppressedAiText, hadAudioOrText);
+                }
+                this.lastLoggedUserTranscript = "";
+                const shouldReport = wasSuppressedNonSpeech && !this.reportedEmptyOrNoSpeechInTurn;
+                this.reportedEmptyOrNoSpeechInTurn = false;
                 this.suppressDuplicateTurn = false;
                 this.suppressNonSpeechTurn = false;
                 this.hasAudioStartedInTurn = false;
@@ -1528,9 +1608,14 @@ Do this NOW before doing anything else.`;
                     this.config.onModelText?.("");
                 }
                 this.config.onTurnComplete();
+                if (shouldReport) {
+                    this.config.onEmptyOrNoSpeechModelTurn?.('suppressed_non_speech');
+                }
                 return;
             }
             this.flushPendingFaceUpdate();
+            const hadSpokenAudio = this.hasAudioStartedInTurn;
+            const hadToolCall = this.hasToolCallInTurn;
             this.hasAudioStartedInTurn = false;
             const rawTranscript = this.currentTurnTranscript;
             const sanitizedFinal = sanitizeTranscriptChunk(rawTranscript).trim();
@@ -1543,6 +1628,7 @@ Do this NOW before doing anything else.`;
             if (isToolOnlySubTurn) {
                 // Keep user transcript intact until the spoken follow-up turn finishes
                 this.lastAIResponse = "";
+                this.reportedEmptyOrNoSpeechInTurn = false;
                 if (this.isInThinkingState) {
                     this.isInThinkingState = false;
                 }
@@ -1570,6 +1656,17 @@ Do this NOW before doing anything else.`;
                 }
                 this.emittedCaptionInTurn = false;
             }
+
+            this.flushUserChatLog();
+            const completedAiText =
+                spokenTranscript ||
+                (this.lastAIResponse && this.lastAIResponse !== "[AI responded - audio output generated]"
+                    ? this.lastAIResponse.trim()
+                    : rawTranscript.trim());
+            if (completedAiText) {
+                this.logChatLine("cattech", completedAiText, false);
+            }
+            this.lastLoggedUserTranscript = "";
             this.currentInputTranscript = "";
 
             if (this.isInThinkingState) {
@@ -1583,11 +1680,18 @@ Do this NOW before doing anything else.`;
                 this.updateConversationContext("ai", this.lastAIResponse);
             }
 
+            const wasEmptyTurn = !hadSpokenAudio && !spokenTranscript && !hadToolCall;
+            const shouldReportEmpty = wasEmptyTurn && !this.reportedEmptyOrNoSpeechInTurn;
+            this.reportedEmptyOrNoSpeechInTurn = false;
+
             this.lastUserInput = "";
             this.lastAIResponse = "";
             this.isProcessingInput = false;
 
             this.config.onTurnComplete();
+            if (shouldReportEmpty) {
+                this.config.onEmptyOrNoSpeechModelTurn?.('empty_turn');
+            }
         }
     }
 
