@@ -2,7 +2,7 @@ import express from "express";
 import http from "node:http";
 import path from "node:path";
 import { WebSocketServer, WebSocket } from "ws";
-import { GoogleGenAI, Modality, Type } from "@google/genai";
+import { EndSensitivity, GoogleGenAI, Modality, StartSensitivity, Type } from "@google/genai";
 import type { FunctionDeclaration, LiveServerMessage, Session } from "@google/genai";
 import {
   buildLyricsResult,
@@ -1184,6 +1184,14 @@ async function startServer() {
                   prebuiltVoiceConfig: {
                     voiceName: "Aoede",
                   },
+                },
+              },
+              realtimeInputConfig: {
+                automaticActivityDetection: {
+                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                  prefixPaddingMs: 100,
+                  silenceDurationMs: 700,
                 },
               },
               systemInstruction,

@@ -25,6 +25,7 @@ import {
   type AffectResult,
 } from './utils/affect';
 import { mapDynamicLabelToEngineEmotion, mapEmoStateToEngineEmotion } from './utils/emotionMapper';
+import { createVoiceGate } from './utils/voiceGate';
 import { EdgeDetectionService } from './services/edgeDetection';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -282,6 +283,36 @@ const App: React.FC = () => {
   const preRollAudioRef = useRef<Float32Array[]>([]);
   const isStreamingAudioTurnRef = useRef<boolean>(false);
   const voicedMsInTurnRef = useRef<number>(0);
+  const voiceGateRef = useRef(createVoiceGate({ sampleRate: 16000 }));
+  const gateActivePrevRef = useRef<boolean>(false);
+  const gatePassedPrevRef = useRef<boolean>(false);
+  const lastGatePassedAtRef = useRef<number>(0);
+  const manualInterruptAtRef = useRef<number>(0);
+  const gateRingBufferRef = useRef<Array<{ data: Float32Array; durationMs: number }>>([]);
+  const gateRingDurationMsRef = useRef<number>(0);
+  const GATE_RING_MAX_MS = 400;
+
+  const pushGateRingFrame = useCallback((data: Float32Array, durationMs: number) => {
+    gateRingBufferRef.current.push({ data, durationMs });
+    gateRingDurationMsRef.current += durationMs;
+    while (
+      gateRingBufferRef.current.length > 1 &&
+      gateRingDurationMsRef.current > GATE_RING_MAX_MS
+    ) {
+      const removed = gateRingBufferRef.current.shift();
+      if (removed) {
+        gateRingDurationMsRef.current = Math.max(
+          0,
+          gateRingDurationMsRef.current - removed.durationMs
+        );
+      }
+    }
+  }, []);
+
+  const clearGateRingBuffer = useCallback(() => {
+    gateRingBufferRef.current = [];
+    gateRingDurationMsRef.current = 0;
+  }, []);
 
   // Autonomous Motion Ref
   const autoMoveTimeoutRef = useRef<any>(null);
@@ -296,12 +327,16 @@ const App: React.FC = () => {
       speechStartTimeRef.current = 0;
       isUserSpeakingRef.current = false;
       wasUserSpeakingRef.current = false;
+      gateActivePrevRef.current = false;
+      gatePassedPrevRef.current = false;
+      clearGateRingBuffer();
+      voiceGateRef.current.resetWindow();
       setEmoState(prev => {
         if (!prev.isListening && !prev.isThinking && prev.volumeLevel === 0) return prev;
         return { ...prev, isListening: false, isThinking: false, volumeLevel: 0 };
       });
     }
-  }, [isMicMuted]);
+  }, [clearGateRingBuffer, isMicMuted]);
 
   useEffect(() => {
     if (!error) return;
@@ -1318,6 +1353,42 @@ const App: React.FC = () => {
     });
   }, [clearActivePlaybackState, clearEmotionSettleTimer]);
 
+  const performPlaybackInterrupt = useCallback(() => {
+    stopAudioPlayback('interrupt');
+    echoCooldownUntilRef.current = 0;
+    clearEmotionSettleTimer();
+    resetQuestionFace();
+    userAffectEpochRef.current += 1;
+    explicitAffectActiveRef.current = false;
+    lastUserAffectPhraseRef.current = '';
+    if (affectDebounceTimerRef.current) {
+      clearTimeout(affectDebounceTimerRef.current);
+      affectDebounceTimerRef.current = null;
+    }
+    aiTurnCompletedRef.current = true;
+    setLiveAIResponse('');
+    setTypedCount(0);
+    if (accentRestoreTimerRef.current) {
+      clearTimeout(accentRestoreTimerRef.current);
+      accentRestoreTimerRef.current = null;
+    }
+    geminiFaceEpochRef.current += 1;
+    setEmoState(prev => {
+      if (prev.emotion !== EmoEmotion.NAP) {
+        lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+      }
+      return {
+        ...prev,
+        isSpeaking: false,
+        isThinking: false,
+        isQuestioning: false,
+        isListening: isUserSpeakingRef.current,
+        emotion: prev.emotion === EmoEmotion.NAP ? EmoEmotion.NAP : EmoEmotion.NEUTRAL,
+        dynamicConfig: prev.emotion === EmoEmotion.NAP ? prev.dynamicConfig : { label: 'NEUTRAL' }
+      };
+    });
+  }, [clearEmotionSettleTimer, resetQuestionFace, stopAudioPlayback]);
+
   const handleToggleCamera = useCallback(async (active: boolean) => {
     if (active && !enableCameraRef.current) {
       console.warn("[App] Camera enablement blocked by user setting");
@@ -1832,6 +1903,13 @@ const App: React.FC = () => {
       audioSourcesRef.current = [];
       pendingOutputBuffersRef.current = [];
 
+      voiceGateRef.current.reset();
+      gateActivePrevRef.current = false;
+      gatePassedPrevRef.current = false;
+      lastGatePassedAtRef.current = 0;
+      manualInterruptAtRef.current = 0;
+      clearGateRingBuffer();
+
       // Start microphone request synchronously inside user click before any await preserves user gesture activation
       const micAvailable = Boolean(navigator.mediaDevices?.getUserMedia);
       const initialMicPromise: Promise<MediaStream> | null = micAvailable
@@ -1841,7 +1919,6 @@ const App: React.FC = () => {
               noiseSuppression: true,
               autoGainControl: true,
               channelCount: 1,
-              sampleRate: 48000
             }
           })
         : null;
@@ -1882,7 +1959,8 @@ const App: React.FC = () => {
               audio: {
                 echoCancellation: true,
                 noiseSuppression: true,
-                autoGainControl: true
+                autoGainControl: true,
+                channelCount: 1,
               }
             });
           } catch (basicErr: any) {
@@ -1962,6 +2040,10 @@ const App: React.FC = () => {
 
           if (isMicMutedRef.current) {
             preRollAudioRef.current = [];
+            clearGateRingBuffer();
+            voiceGateRef.current.resetWindow();
+            gateActivePrevRef.current = false;
+            gatePassedPrevRef.current = false;
             voicedMsInTurnRef.current = 0;
             if (isStreamingAudioTurnRef.current) {
               isStreamingAudioTurnRef.current = false;
@@ -1982,6 +2064,8 @@ const App: React.FC = () => {
           const frameDurationMs = (inputData.length / Math.max(1, inputSampleRate)) * 1000;
           const targetRate = 16000;
           const downsampledData = downsampleBuffer(inputData, inputSampleRate, targetRate);
+          const frameCopy =
+            inputSampleRate === targetRate ? new Float32Array(downsampledData) : downsampledData;
           const now = Date.now();
           let sum = 0;
           for (let i = 0; i < inputData.length; i += 4) sum += inputData[i] * inputData[i];
@@ -1994,24 +2078,127 @@ const App: React.FC = () => {
             clearActivePlaybackState('watchdog', { keepCooldownMs: 0 });
           }
 
-          // Half-duplex + echo-tail guard: prevent AI playback & speaker tail from feeding back into mic ASR.
-          if (
+          const isInWarmup = now < micWarmupUntilRef.current;
+          const cattechSpeakingOrQueued =
             isAISpeakingRef.current ||
             audioSourcesRef.current.length > 0 ||
-            now < echoCooldownUntilRef.current
-          ) {
+            pendingOutputBuffersRef.current.length > 0 ||
+            now < echoCooldownUntilRef.current;
+          const gateActive = cattechSpeakingOrQueued || musicActiveRef.current;
+
+          if (gateActive && !gateActivePrevRef.current) {
+            voiceGateRef.current.resetWindow();
+            gatePassedPrevRef.current = false;
+            clearGateRingBuffer();
+          }
+          gateActivePrevRef.current = gateActive;
+
+          if (gateActive) {
             preRollAudioRef.current = [];
-            voicedMsInTurnRef.current = 0;
-            isStreamingAudioTurnRef.current = false;
             speechStartTimeRef.current = 0;
+
+            if (isInWarmup) {
+              clearGateRingBuffer();
+              voicedMsInTurnRef.current = 0;
+              isStreamingAudioTurnRef.current = false;
+              isUserSpeakingRef.current = false;
+              wasUserSpeakingRef.current = false;
+              return;
+            }
+
+            pushGateRingFrame(frameCopy, frameDurationMs);
+            const gateResult = voiceGateRef.current.process(
+              frameCopy,
+              outputLevelRef.current,
+              musicActiveRef.current,
+              now
+            );
+
+            if (gateResult.passed) {
+              lastGatePassedAtRef.current = now;
+              const justPassed = !gatePassedPrevRef.current;
+              gatePassedPrevRef.current = true;
+
+              if (justPassed) {
+                if (geminiServiceRef.current && ctx.state === 'running') {
+                  for (const buffered of gateRingBufferRef.current) {
+                    geminiServiceRef.current.sendAudioChunk(buffered.data);
+                  }
+                }
+                clearGateRingBuffer();
+
+                if (cattechSpeakingOrQueued) {
+                  performPlaybackInterrupt();
+                }
+
+                isStreamingAudioTurnRef.current = true;
+                isUserSpeakingRef.current = true;
+                wasUserSpeakingRef.current = true;
+                lastVoiceActivityTimeRef.current = now;
+                lastInteractionTimeRef.current = now;
+                voicedMsInTurnRef.current = Math.max(voicedMsInTurnRef.current, GATE_RING_MAX_MS);
+              } else {
+                clearGateRingBuffer();
+                if (geminiServiceRef.current && ctx.state === 'running') {
+                  geminiServiceRef.current.sendAudioChunk(frameCopy);
+                }
+                isStreamingAudioTurnRef.current = true;
+                isUserSpeakingRef.current = true;
+                wasUserSpeakingRef.current = true;
+                lastVoiceActivityTimeRef.current = now;
+                lastInteractionTimeRef.current = now;
+                if (gateResult.voiced) {
+                  voicedMsInTurnRef.current += frameDurationMs;
+                }
+              }
+
+              if (justPassed || now - lastVolumeUpdateRef.current >= 55) {
+                lastVolumeUpdateRef.current = now;
+                const measuredRms = Math.max(rms, peakRmsSinceUpdateRef.current);
+                peakRmsSinceUpdateRef.current = 0;
+                const nextVolume = Math.min(1, Math.max(0.18, measuredRms * 14));
+                setEmoState(prev => {
+                  if (prev.isSpeaking) return prev;
+                  if (
+                    prev.isListening &&
+                    !prev.isThinking &&
+                    Math.abs(prev.volumeLevel - nextVolume) < 0.03
+                  ) {
+                    return prev;
+                  }
+                  return { ...prev, isListening: true, isThinking: false, volumeLevel: nextVolume };
+                });
+              }
+              return;
+            }
+
+            gatePassedPrevRef.current = false;
+            if (isStreamingAudioTurnRef.current) {
+              isStreamingAudioTurnRef.current = false;
+              if (voicedMsInTurnRef.current >= 120) {
+                geminiServiceRef.current?.completeAudioTurn();
+              }
+            }
+            voicedMsInTurnRef.current = 0;
             isUserSpeakingRef.current = false;
             wasUserSpeakingRef.current = false;
+            if (!cattechSpeakingOrQueued) {
+              setEmoState(prev => {
+                if (!prev.isListening && prev.volumeLevel === 0) return prev;
+                return { ...prev, isListening: false, volumeLevel: 0 };
+              });
+            }
             return;
+          }
+
+          gatePassedPrevRef.current = false;
+          clearGateRingBuffer();
+          if (!isInWarmup && !isUserSpeakingRef.current) {
+            voiceGateRef.current.process(frameCopy, outputLevelRef.current, false, now);
           }
 
           analyzer.getByteFrequencyData(freqBins);
           const spectrum = analyzeVoiceBand(freqBins, inputSampleRate, analyzer.fftSize);
-          const isInWarmup = now < micWarmupUntilRef.current;
           const vad = evaluateVoiceActivity({
             rms,
             noiseFloor: noiseFloorRef.current,
@@ -2322,39 +2509,17 @@ const App: React.FC = () => {
           }
           applyFaceUpdateSmoothly(emotion, config);
         },
-        onInterrupted: () => {
-          stopAudioPlayback('interrupt');
-          clearEmotionSettleTimer();
-          resetQuestionFace();
-          userAffectEpochRef.current += 1;
-          explicitAffectActiveRef.current = false;
-          lastUserAffectPhraseRef.current = '';
-          if (affectDebounceTimerRef.current) {
-            clearTimeout(affectDebounceTimerRef.current);
-            affectDebounceTimerRef.current = null;
-          }
-          aiTurnCompletedRef.current = true;
-          setLiveAIResponse('');
-          setTypedCount(0);
-          if (accentRestoreTimerRef.current) {
-            clearTimeout(accentRestoreTimerRef.current);
-            accentRestoreTimerRef.current = null;
-          }
-          geminiFaceEpochRef.current += 1;
-          setEmoState(prev => {
-            if (prev.emotion !== EmoEmotion.NAP) {
-              lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+        onInterrupted: (source) => {
+          const now = Date.now();
+          if (source !== 'suppressed') {
+            const gatePassedRecently = now - lastGatePassedAtRef.current <= 1500;
+            const manualTapRecently = now - manualInterruptAtRef.current <= 1500;
+            if (!gatePassedRecently && !manualTapRecently) {
+              console.log('[App] Ignored Live API interrupted (voice gate did not pass in last 1.5s)');
+              return;
             }
-            return {
-              ...prev,
-              isSpeaking: false,
-              isThinking: false,
-              isQuestioning: false,
-              isListening: isUserSpeakingRef.current,
-              emotion: prev.emotion === EmoEmotion.NAP ? EmoEmotion.NAP : EmoEmotion.NEUTRAL,
-              dynamicConfig: prev.emotion === EmoEmotion.NAP ? prev.dynamicConfig : { label: 'NEUTRAL' }
-            };
-          });
+          }
+          performPlaybackInterrupt();
         },
         onTurnComplete: () => {
           aiTurnCompletedRef.current = true;
@@ -2714,6 +2879,12 @@ const App: React.FC = () => {
     resetVadState(vadStateRef.current);
     speechStartTimeRef.current = 0;
     preRollAudioRef.current = [];
+    clearGateRingBuffer();
+    voiceGateRef.current.reset();
+    gateActivePrevRef.current = false;
+    gatePassedPrevRef.current = false;
+    lastGatePassedAtRef.current = 0;
+    manualInterruptAtRef.current = 0;
     isStreamingAudioTurnRef.current = false;
     setLiveAIResponse('');
     setTypedCount(0);
@@ -2760,6 +2931,17 @@ const App: React.FC = () => {
       void unlockOutputAudio(outCtx).then((ok) => {
         if (ok) flushPendingOutputBuffers();
       });
+      return;
+    }
+    if (emoState.isConnected && !showSettings) {
+      manualInterruptAtRef.current = Date.now();
+      if (
+        isAISpeakingRef.current ||
+        audioSourcesRef.current.length > 0 ||
+        pendingOutputBuffersRef.current.length > 0
+      ) {
+        performPlaybackInterrupt();
+      }
     }
   };
 
@@ -2852,7 +3034,18 @@ const App: React.FC = () => {
         {emoState.isConnected && (
           <>
             <button
-              onClick={(e) => { e.stopPropagation(); setIsMicMuted(prev => !prev); }}
+              onClick={(e) => {
+                e.stopPropagation();
+                manualInterruptAtRef.current = Date.now();
+                if (
+                  isAISpeakingRef.current ||
+                  audioSourcesRef.current.length > 0 ||
+                  pendingOutputBuffersRef.current.length > 0
+                ) {
+                  performPlaybackInterrupt();
+                }
+                setIsMicMuted(prev => !prev);
+              }}
               className={`p-3 rounded-full transition-all duration-300 backdrop-blur-md border border-transparent hover:border-white/20 ${isMicMuted ? 'bg-red-500/80 text-white border-red-500' : 'bg-white/5 text-white/50 hover:bg-white/10'}`}
             >
               {isMicMuted ? <MicOff size={24} /> : <Mic size={24} />}

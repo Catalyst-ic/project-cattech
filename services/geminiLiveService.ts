@@ -114,7 +114,7 @@ interface ServiceConfig {
     onInputTranscript?: (text: string) => void;
     onModelText?: (text: string) => void;
     onFaceUpdate: (emotion: EmoEmotion, config: DynamicFaceConfig) => void;
-    onInterrupted: () => void;
+    onInterrupted: (source?: 'server' | 'suppressed') => void;
     onTurnComplete: () => void;
     onConnected?: () => void;
     onDisconnected?: (reason?: string) => void;
@@ -1390,7 +1390,7 @@ Do this NOW before doing anything else.`;
                     this.config.onModelText?.("");
                 }
                 if (hadAudioOrText) {
-                    this.config.onInterrupted();
+                    this.config.onInterrupted('suppressed');
                 }
                 return;
             }
@@ -1435,7 +1435,7 @@ Do this NOW before doing anything else.`;
                     this.config.onModelText?.("");
                 }
                 if (hadAudioOrText) {
-                    this.config.onInterrupted();
+                    this.config.onInterrupted('suppressed');
                 }
                 console.warn("[GeminiService] Suppressed non-speech output turn:", this.currentTurnTranscript.trim());
                 return;
@@ -1465,7 +1465,7 @@ Do this NOW before doing anything else.`;
                 this.clearPendingFaceUpdate();
                 this.emittedCaptionInTurn = false;
                 this.config.onModelText?.("");
-                this.config.onInterrupted();
+                this.config.onInterrupted('suppressed');
                 console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
                 return;
             }
@@ -1487,7 +1487,7 @@ Do this NOW before doing anything else.`;
             this.suppressNonSpeechTurn = false;
             this.emittedCaptionInTurn = false;
             this.clearPendingFaceUpdate();
-            this.config.onInterrupted();
+            this.config.onInterrupted('server');
             return;
         }
 
