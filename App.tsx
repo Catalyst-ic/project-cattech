@@ -20,6 +20,7 @@ import {
   countWords,
   extractLatestPhrase,
   getTrailingQuestionIndex,
+  isBackchannelOnlyTranscript,
   isExplicitEmotionCommand,
   isImmediateInterruptTranscript,
   quickAffect,
@@ -27,6 +28,14 @@ import {
 } from './utils/affect';
 import { mapDynamicLabelToEngineEmotion, mapEmoStateToEngineEmotion } from './utils/emotionMapper';
 import { createVoiceGate } from './utils/voiceGate';
+import {
+  buildFalseInterruptContinueInstruction,
+  CONTINUE_DEDUPE_WINDOW_MS,
+  getLastPlayedWords,
+  shouldClearSuppressOnTranscript,
+  SUPPRESS_FAILSAFE_MS,
+  type AudioTimelineSnapshot,
+} from './utils/interruptUtils';
 import { EdgeDetectionService } from './services/edgeDetection';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
 import { AnimatePresence, motion } from 'framer-motion';
@@ -184,6 +193,8 @@ const App: React.FC = () => {
   const [enableCamera, setEnableCamera] = useState(true);
   const [isCameraStreaming, setIsCameraStreaming] = useState(false);
   const [liveAIResponse, setLiveAIResponse] = useState('');
+  const liveAIResponseRef = useRef<string>('');
+  liveAIResponseRef.current = liveAIResponse;
   const [typedCount, setTypedCount] = useState(0);
   const [isAudioBlocked, setIsAudioBlocked] = useState(false);
   const [blinkTrigger, setBlinkTrigger] = useState(0);
@@ -300,9 +311,14 @@ const App: React.FC = () => {
   const serverSentReplyOrToolDuringPauseRef = useRef<boolean>(false);
   const hasNonBackchannelTranscriptInPauseRef = useRef<boolean>(false);
   const backchannelTranscriptDuringPauseRef = useRef<boolean>(false);
+  const sawRealUserTranscriptInPauseRef = useRef<boolean>(false);
+  const turnCompletedBeforeServerInterruptRef = useRef<boolean>(false);
   const suppressInterruptedTurnRef = useRef<boolean>(false);
   const suppressedAtRef = useRef<number>(0);
+  const suppressFailsafeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const interruptConfirmTranscriptRef = useRef<string>('');
+  const pendingContinueAfterPlaybackRef = useRef<{ allowed: boolean } | null>(null);
+  const lastContinueSentRef = useRef<{ instruction: string; sentAt: number } | null>(null);
   const gateRingBufferRef = useRef<Array<{ data: Float32Array; durationMs: number }>>([]);
   const gateRingDurationMsRef = useRef<number>(0);
   const GATE_RING_MAX_MS = 400;
@@ -329,6 +345,38 @@ const App: React.FC = () => {
     gateRingDurationMsRef.current = 0;
   }, []);
 
+  const clearSuppressInterruptedTurn = useCallback((reason: string) => {
+    if (suppressFailsafeTimerRef.current) {
+      clearTimeout(suppressFailsafeTimerRef.current);
+      suppressFailsafeTimerRef.current = null;
+    }
+    const wasSuppressed = suppressInterruptedTurnRef.current;
+    suppressInterruptedTurnRef.current = false;
+    suppressedAtRef.current = 0;
+    interruptConfirmTranscriptRef.current = '';
+    if (wasSuppressed) {
+      console.log('[suppress]', 'cleared', reason);
+    }
+  }, []);
+
+  const setSuppressInterruptedTurn = useCallback(
+    (reason: string, confirmingTranscript: string = '') => {
+      if (suppressFailsafeTimerRef.current) {
+        clearTimeout(suppressFailsafeTimerRef.current);
+        suppressFailsafeTimerRef.current = null;
+      }
+      suppressInterruptedTurnRef.current = true;
+      suppressedAtRef.current = Date.now();
+      interruptConfirmTranscriptRef.current = confirmingTranscript.trim().toLowerCase();
+      console.log('[suppress]', 'set', reason);
+      suppressFailsafeTimerRef.current = setTimeout(() => {
+        suppressFailsafeTimerRef.current = null;
+        clearSuppressInterruptedTurn('failsafe_2.5s');
+      }, SUPPRESS_FAILSAFE_MS);
+    },
+    [clearSuppressInterruptedTurn]
+  );
+
   // Autonomous Motion Ref
   const autoMoveTimeoutRef = useRef<any>(null);
 
@@ -346,12 +394,13 @@ const App: React.FC = () => {
       gatePassedPrevRef.current = false;
       clearGateRingBuffer();
       voiceGateRef.current.resetWindow();
+      clearSuppressInterruptedTurn('voice_gate_reset');
       setEmoState(prev => {
         if (!prev.isListening && !prev.isThinking && prev.volumeLevel === 0) return prev;
         return { ...prev, isListening: false, isThinking: false, volumeLevel: 0 };
       });
     }
-  }, [clearGateRingBuffer, isMicMuted]);
+  }, [clearGateRingBuffer, clearSuppressInterruptedTurn, isMicMuted]);
 
   useEffect(() => {
     if (!error) return;
@@ -534,6 +583,7 @@ const App: React.FC = () => {
       return;
     }
     const timer = setTimeout(() => {
+      liveAIResponseRef.current = '';
       setLiveAIResponse('');
       setTypedCount(0);
     }, 3500);
@@ -1009,11 +1059,73 @@ const App: React.FC = () => {
     return false;
   }, [ensureOutputAudioContext]);
 
+  const getShownCaptionCharCount = useCallback((rawText: string, typedChars: number): number => {
+    const clean = rawText.replace(/\s+/g, ' ').trim();
+    if (!clean || typedChars <= 0) return 0;
+    const chunks = splitCaptionChunks(clean);
+    if (chunks.length === 0) return Math.min(clean.length, Math.max(0, Math.floor(typedChars)));
+    const parts: string[] = [];
+    for (const chunk of chunks) {
+      if (typedChars <= chunk.start) break;
+      parts.push(chunk.text.slice(0, Math.min(chunk.text.length, typedChars - chunk.start)));
+    }
+    return parts.join(' ').length;
+  }, []);
+
+  const capturePlaybackSnapshot = useCallback((): {
+    cumulativeText: string;
+    typedCount: number;
+    timeline: AudioTimelineSnapshot;
+  } => {
+    const cumulativeText = liveAIResponseRef.current;
+    const captionCharOffset = getShownCaptionCharCount(cumulativeText, typedCountRef.current);
+    const curCtx = outputAudioContextRef.current;
+    return {
+      cumulativeText,
+      typedCount: captionCharOffset,
+      timeline: {
+        startCtxTimeSec: turnAudioStartCtxTimeRef.current,
+        endCtxTimeSec: turnAudioScheduledEndCtxTimeRef.current,
+        currentCtxTimeSec: curCtx ? curCtx.currentTime : 0,
+        hasAudio: turnHasAudioRef.current,
+      },
+    };
+  }, [getShownCaptionCharCount]);
+
+  const maybeSendFalseInterruptContinue = useCallback(
+    (snapshot: { cumulativeText: string; typedCount: number; timeline: AudioTimelineSnapshot }) => {
+      const pending = pendingContinueAfterPlaybackRef.current;
+      pendingContinueAfterPlaybackRef.current = null;
+      if (!pending?.allowed) return;
+      const words = getLastPlayedWords({
+        cumulativeText: snapshot.cumulativeText,
+        typedCount: snapshot.typedCount,
+        timeline: snapshot.timeline,
+        maxWords: 12,
+      });
+      if (!words) return;
+      const instruction = buildFalseInterruptContinueInstruction(words);
+      const nowMs = Date.now();
+      const prev = lastContinueSentRef.current;
+      if (prev && prev.instruction === instruction && nowMs - prev.sentAt < CONTINUE_DEDUPE_WINDOW_MS) {
+        return;
+      }
+      lastContinueSentRef.current = { instruction, sentAt: nowMs };
+      console.log('[continue]', words);
+      geminiServiceRef.current?.sendText(instruction);
+    },
+    []
+  );
+
   const clearActivePlaybackState = useCallback(
     (
       reason: 'onended' | 'watchdog' | 'interrupt' | 'stop',
       options?: { stopSources?: boolean; keepCooldownMs?: number; resumeListening?: boolean }
     ) => {
+      if (reason === 'interrupt' || reason === 'stop') {
+        pendingContinueAfterPlaybackRef.current = null;
+      }
+      const playbackSnapshot = capturePlaybackSnapshot();
       if (speakingWatchdogTimerRef.current) {
         clearTimeout(speakingWatchdogTimerRef.current);
         speakingWatchdogTimerRef.current = null;
@@ -1050,8 +1162,11 @@ const App: React.FC = () => {
           isListening: options?.resumeListening ?? isUserSpeakingRef.current
         };
       });
+      if (reason === 'onended' || reason === 'watchdog') {
+        maybeSendFalseInterruptContinue(playbackSnapshot);
+      }
     },
-    [logSpeakingChange, scheduleEmotionSettle]
+    [capturePlaybackSnapshot, logSpeakingChange, maybeSendFalseInterruptContinue, scheduleEmotionSettle]
   );
 
   const armSpeakingWatchdog = useCallback(
@@ -1406,6 +1521,7 @@ const App: React.FC = () => {
       affectDebounceTimerRef.current = null;
     }
     aiTurnCompletedRef.current = true;
+    liveAIResponseRef.current = '';
     setLiveAIResponse('');
     setTypedCount(0);
     if (accentRestoreTimerRef.current) {
@@ -1445,6 +1561,8 @@ const App: React.FC = () => {
     serverSentReplyOrToolDuringPauseRef.current = false;
     hasNonBackchannelTranscriptInPauseRef.current = false;
     backchannelTranscriptDuringPauseRef.current = false;
+    sawRealUserTranscriptInPauseRef.current = false;
+    turnCompletedBeforeServerInterruptRef.current = false;
   }, []);
 
   const resumeOutputCtxAfterPause = useCallback((onRunning?: () => void) => {
@@ -1476,21 +1594,35 @@ const App: React.FC = () => {
   const confirmSoftInterrupt = useCallback(
     (options?: { fromServerInterrupted?: boolean; fromServerReply?: boolean; confirmingTranscript?: string }) => {
       clearSoftInterruptTimers();
+      pendingContinueAfterPlaybackRef.current = null;
       const wasPending = pendingInterruptRef.current;
       const hadServerInterrupted = serverSentInterruptedDuringPauseRef.current;
+      const elapsedMs =
+        pendingInterruptStartedAtRef.current > 0
+          ? Math.max(0, Date.now() - pendingInterruptStartedAtRef.current)
+          : 0;
       pendingInterruptRef.current = false;
+      pendingInterruptStartedAtRef.current = 0;
       softPauseWallStartMsRef.current = null;
       resetPauseTrackingFlags();
 
+      if (wasPending) {
+        const confirmReason = options?.fromServerReply
+          ? 'server_reply'
+          : options?.fromServerInterrupted
+            ? 'server_interrupted'
+            : options?.confirmingTranscript
+              ? 'transcript'
+              : 'voice';
+        console.log(`[softInterrupt] Confirmed (${confirmReason}) elapsed=${elapsedMs}ms`);
+      }
+
       if (options?.fromServerInterrupted || options?.fromServerReply || hadServerInterrupted) {
-        suppressInterruptedTurnRef.current = false;
-        suppressedAtRef.current = 0;
-        interruptConfirmTranscriptRef.current = '';
+        clearSuppressInterruptedTurn(
+          options?.fromServerReply ? 'server_reply' : 'server_interrupted'
+        );
       } else if (!aiTurnCompletedRef.current) {
-        suppressInterruptedTurnRef.current = true;
-        suppressedAtRef.current = Date.now();
-        interruptConfirmTranscriptRef.current =
-          options?.confirmingTranscript?.trim().toLowerCase() || '';
+        setSuppressInterruptedTurn('confirm_interrupt', options?.confirmingTranscript || '');
       }
 
       const keepUserSpeaking = gatePassedPrevRef.current;
@@ -1516,14 +1648,32 @@ const App: React.FC = () => {
         }
       }
     },
-    [clearSoftInterruptTimers, flushPendingOutputBuffers, performPlaybackInterrupt, resetPauseTrackingFlags, resumeOutputCtxAfterPause]
+    [
+      clearSoftInterruptTimers,
+      clearSuppressInterruptedTurn,
+      flushPendingOutputBuffers,
+      performPlaybackInterrupt,
+      resetPauseTrackingFlags,
+      resumeOutputCtxAfterPause,
+      setSuppressInterruptedTurn,
+    ]
   );
 
   const cancelSoftInterrupt = useCallback(() => {
     clearSoftInterruptTimers();
     if (!pendingInterruptRef.current) return;
 
-    console.log('[softInterrupt] Resuming paused playback from exact point');
+    const hadServerInterrupted = serverSentInterruptedDuringPauseRef.current;
+    const hadRealUserTranscript =
+      sawRealUserTranscriptInPauseRef.current || hasNonBackchannelTranscriptInPauseRef.current;
+    const turnAlreadyCompleted = turnCompletedBeforeServerInterruptRef.current;
+    const elapsedMs =
+      pendingInterruptStartedAtRef.current > 0
+        ? Math.max(0, Date.now() - pendingInterruptStartedAtRef.current)
+        : 0;
+    pendingInterruptStartedAtRef.current = 0;
+
+    console.log(`[softInterrupt] Resuming paused playback from exact point elapsed=${elapsedMs}ms`);
     pendingInterruptRef.current = false;
     resetPauseTrackingFlags();
     if (softPauseWallStartMsRef.current !== null) {
@@ -1535,17 +1685,27 @@ const App: React.FC = () => {
     }
 
     voiceGateRef.current.resetWindow();
+    clearSuppressInterruptedTurn('voice_gate_reset');
     gatePassedPrevRef.current = false;
     clearGateRingBuffer();
     if (isStreamingAudioTurnRef.current) {
       isStreamingAudioTurnRef.current = false;
       if (voicedMsInTurnRef.current >= 120) {
         geminiServiceRef.current?.completeAudioTurn();
+        clearSuppressInterruptedTurn('complete_audio_turn');
       }
     }
     voicedMsInTurnRef.current = 0;
     isUserSpeakingRef.current = false;
     wasUserSpeakingRef.current = false;
+
+    const canContinueAfterFalseInterrupt =
+      hadServerInterrupted && !hadRealUserTranscript && !turnAlreadyCompleted;
+    if (canContinueAfterFalseInterrupt) {
+      pendingContinueAfterPlaybackRef.current = { allowed: true };
+    } else {
+      pendingContinueAfterPlaybackRef.current = null;
+    }
 
     const resumePlaying = () => {
       if (pendingInterruptRef.current) return;
@@ -1560,19 +1720,32 @@ const App: React.FC = () => {
             Date.now() + remainingMs + ECHO_TAIL_GUARD_MS
           );
           armSpeakingWatchdog(curCtx, curCtx.currentTime, remainingMs + 700);
-        } else if (isAISpeakingRef.current && pendingOutputBuffersRef.current.length === 0) {
-          clearActivePlaybackState('onended', { keepCooldownMs: ECHO_TAIL_GUARD_MS });
+          return;
         }
+        if (isAISpeakingRef.current && pendingOutputBuffersRef.current.length === 0) {
+          clearActivePlaybackState('onended', { keepCooldownMs: ECHO_TAIL_GUARD_MS });
+          return;
+        }
+      }
+      if (
+        pendingContinueAfterPlaybackRef.current?.allowed &&
+        audioSourcesRef.current.length === 0 &&
+        pendingOutputBuffersRef.current.length === 0
+      ) {
+        maybeSendFalseInterruptContinue(capturePlaybackSnapshot());
       }
     };
 
     resumeOutputCtxAfterPause(resumePlaying);
   }, [
     armSpeakingWatchdog,
+    capturePlaybackSnapshot,
     clearActivePlaybackState,
     clearGateRingBuffer,
     clearSoftInterruptTimers,
+    clearSuppressInterruptedTurn,
     flushPendingOutputBuffers,
+    maybeSendFalseInterruptContinue,
     resetPauseTrackingFlags,
     resumeOutputCtxAfterPause
   ]);
@@ -1627,6 +1800,7 @@ const App: React.FC = () => {
 
     clearSoftInterruptTimers();
     resetPauseTrackingFlags();
+    pendingContinueAfterPlaybackRef.current = null;
     if (speakingWatchdogTimerRef.current) {
       clearTimeout(speakingWatchdogTimerRef.current);
       speakingWatchdogTimerRef.current = null;
@@ -1656,8 +1830,10 @@ const App: React.FC = () => {
 
   const triggerManualInterrupt = useCallback(() => {
     clearSoftInterruptTimers();
+    pendingContinueAfterPlaybackRef.current = null;
     const wasPending = pendingInterruptRef.current;
     pendingInterruptRef.current = false;
+    pendingInterruptStartedAtRef.current = 0;
     softPauseWallStartMsRef.current = null;
     resetPauseTrackingFlags();
     manualInterruptAtRef.current = Date.now();
@@ -1667,16 +1843,14 @@ const App: React.FC = () => {
       pendingOutputBuffersRef.current.length > 0;
     if (hasActiveOrPendingAudio || wasPending) {
       if (!aiTurnCompletedRef.current) {
-        suppressInterruptedTurnRef.current = true;
-        suppressedAtRef.current = Date.now();
-        interruptConfirmTranscriptRef.current = '';
+        setSuppressInterruptedTurn('manual_interrupt');
       }
       performPlaybackInterrupt();
       resumeOutputCtxAfterPause(() => {
         setIsAudioBlocked(false);
       });
     }
-  }, [clearSoftInterruptTimers, performPlaybackInterrupt, resetPauseTrackingFlags, resumeOutputCtxAfterPause]);
+  }, [clearSoftInterruptTimers, performPlaybackInterrupt, resetPauseTrackingFlags, resumeOutputCtxAfterPause, setSuppressInterruptedTurn]);
 
   const handleToggleCamera = useCallback(async (active: boolean) => {
     if (active && !enableCameraRef.current) {
@@ -2204,9 +2378,9 @@ const App: React.FC = () => {
       outputSuspendPromiseRef.current = null;
       lastGateVoicedAtRef.current = 0;
       resetPauseTrackingFlags();
-      suppressInterruptedTurnRef.current = false;
-      suppressedAtRef.current = 0;
-      interruptConfirmTranscriptRef.current = '';
+      pendingContinueAfterPlaybackRef.current = null;
+      lastContinueSentRef.current = null;
+      clearSuppressInterruptedTurn('session_reset');
       clearGateRingBuffer();
 
       // Start microphone request synchronously inside user click before any await preserves user gesture activation
@@ -2341,12 +2515,14 @@ const App: React.FC = () => {
             preRollAudioRef.current = [];
             clearGateRingBuffer();
             voiceGateRef.current.resetWindow();
+            clearSuppressInterruptedTurn('voice_gate_reset');
             gateActivePrevRef.current = false;
             gatePassedPrevRef.current = false;
             voicedMsInTurnRef.current = 0;
             if (isStreamingAudioTurnRef.current) {
               isStreamingAudioTurnRef.current = false;
               geminiServiceRef.current?.completeAudioTurn();
+              clearSuppressInterruptedTurn('complete_audio_turn');
             }
             speechStartTimeRef.current = 0;
             isUserSpeakingRef.current = false;
@@ -2392,6 +2568,7 @@ const App: React.FC = () => {
 
           if (gateActive && !gateActivePrevRef.current) {
             voiceGateRef.current.resetWindow();
+            clearSuppressInterruptedTurn('voice_gate_reset');
             gatePassedPrevRef.current = false;
             clearGateRingBuffer();
           }
@@ -2485,7 +2662,11 @@ const App: React.FC = () => {
               return;
             }
 
+            const wasGatePassed = gatePassedPrevRef.current;
             gatePassedPrevRef.current = false;
+            if (wasGatePassed) {
+              clearSuppressInterruptedTurn('voice_gate_reset');
+            }
             if (pendingInterruptRef.current && pendingInterruptGateStayTimerRef.current) {
               clearTimeout(pendingInterruptGateStayTimerRef.current);
               pendingInterruptGateStayTimerRef.current = null;
@@ -2494,6 +2675,7 @@ const App: React.FC = () => {
               isStreamingAudioTurnRef.current = false;
               if (voicedMsInTurnRef.current >= 120) {
                 geminiServiceRef.current?.completeAudioTurn();
+                clearSuppressInterruptedTurn('complete_audio_turn');
               }
             }
             voicedMsInTurnRef.current = 0;
@@ -2583,7 +2765,11 @@ const App: React.FC = () => {
                 isStreamingAudioTurnRef.current = false;
                 if (voicedMsInTurnRef.current >= 120) {
                   geminiServiceRef.current.completeAudioTurn();
+                  clearSuppressInterruptedTurn('complete_audio_turn');
                 }
+              }
+              if (wasUserSpeakingRef.current) {
+                clearSuppressInterruptedTurn('speech_end');
               }
               voicedMsInTurnRef.current = 0;
               preRollAudioRef.current.push(downsampledData);
@@ -2732,7 +2918,11 @@ const App: React.FC = () => {
             confirmSoftInterrupt({ fromServerReply: true });
           }
           if (suppressInterruptedTurnRef.current) {
-            return;
+            if (Date.now() - suppressedAtRef.current >= SUPPRESS_FAILSAFE_MS) {
+              clearSuppressInterruptedTurn('failsafe_2.5s');
+            } else {
+              return;
+            }
           }
           if (musicActiveRef.current && musicModeRef.current === 'original') {
             return;
@@ -2747,8 +2937,12 @@ const App: React.FC = () => {
               if (isImmediateInterruptTranscript(transcript)) {
                 console.log('[softInterrupt] Confirming via command/multi-word transcript:', transcript);
                 hasNonBackchannelTranscriptInPauseRef.current = true;
+                sawRealUserTranscriptInPauseRef.current = true;
                 confirmSoftInterrupt({ confirmingTranscript: normalizedTranscript });
               } else {
+                if (!isBackchannelOnlyTranscript(transcript)) {
+                  sawRealUserTranscriptInPauseRef.current = true;
+                }
                 console.log('[softInterrupt] Deferring confirm for backchannel/ambiguous transcript:', transcript);
                 backchannelTranscriptDuringPauseRef.current = true;
                 if (pendingInterruptGateStayTimerRef.current) {
@@ -2759,17 +2953,17 @@ const App: React.FC = () => {
                   rescheduleSoftInterruptTimeout(1200);
                 }
               }
-            } else if (suppressInterruptedTurnRef.current) {
-              const confirmPrefix = interruptConfirmTranscriptRef.current;
-              const sameUtterancePrefix =
-                Boolean(confirmPrefix) &&
-                normalizedTranscript.startsWith(confirmPrefix) &&
-                Date.now() - suppressedAtRef.current <= 2000;
-              if (!sameUtterancePrefix) {
-                suppressInterruptedTurnRef.current = false;
-                suppressedAtRef.current = 0;
-                interruptConfirmTranscriptRef.current = '';
-              }
+            } else if (
+              shouldClearSuppressOnTranscript(
+                {
+                  suppressed: suppressInterruptedTurnRef.current,
+                  suppressedAtMs: suppressedAtRef.current || null,
+                  confirmingTranscript: interruptConfirmTranscriptRef.current,
+                },
+                transcript
+              )
+            ) {
+              clearSuppressInterruptedTurn('longer_transcript');
             }
           }
 
@@ -2847,9 +3041,14 @@ const App: React.FC = () => {
             confirmSoftInterrupt({ fromServerReply: true });
           }
           if (suppressInterruptedTurnRef.current) {
-            return;
+            if (Date.now() - suppressedAtRef.current >= SUPPRESS_FAILSAFE_MS) {
+              clearSuppressInterruptedTurn('failsafe_2.5s');
+            } else {
+              return;
+            }
           }
           if (!isRealSpeechText) {
+            liveAIResponseRef.current = '';
             setLiveAIResponse('');
             setTypedCount(0);
             return;
@@ -2868,6 +3067,7 @@ const App: React.FC = () => {
             resetQuestionFace();
             setTypedCount(0);
           }
+          liveAIResponseRef.current = cleanText;
           setLiveAIResponse(cleanText);
         },
         onFaceUpdate: (emotion, config) => {
@@ -2914,6 +3114,9 @@ const App: React.FC = () => {
               return;
             }
             console.log('[softInterrupt] Server interrupted while paused; waiting for command or reply');
+            if (!serverSentInterruptedDuringPauseRef.current) {
+              turnCompletedBeforeServerInterruptRef.current = aiTurnCompletedRef.current;
+            }
             serverSentInterruptedDuringPauseRef.current = true;
             if (pendingInterruptGateStayTimerRef.current) {
               clearTimeout(pendingInterruptGateStayTimerRef.current);
@@ -2924,9 +3127,7 @@ const App: React.FC = () => {
           }
           if (source !== 'suppressed') {
             if (suppressInterruptedTurnRef.current) {
-              suppressInterruptedTurnRef.current = false;
-              suppressedAtRef.current = 0;
-              interruptConfirmTranscriptRef.current = '';
+              clearSuppressInterruptedTurn('server_interrupted');
               performPlaybackInterrupt();
               return;
             }
@@ -2937,17 +3138,13 @@ const App: React.FC = () => {
               return;
             }
           }
-          suppressInterruptedTurnRef.current = false;
-          suppressedAtRef.current = 0;
-          interruptConfirmTranscriptRef.current = '';
+          clearSuppressInterruptedTurn(source === 'suppressed' ? 'suppressed' : 'server_interrupted');
           performPlaybackInterrupt();
         },
         onTurnComplete: () => {
           const prevTurnAlreadyCompleted = aiTurnCompletedRef.current;
           aiTurnCompletedRef.current = true;
-          suppressInterruptedTurnRef.current = false;
-          suppressedAtRef.current = 0;
-          interruptConfirmTranscriptRef.current = '';
+          clearSuppressInterruptedTurn('turn_complete');
           lastUserAffectPhraseRef.current = '';
           if (pendingInterruptRef.current) {
             if (
@@ -3329,10 +3526,11 @@ const App: React.FC = () => {
     outputSuspendPromiseRef.current = null;
     lastGateVoicedAtRef.current = 0;
     resetPauseTrackingFlags();
-    suppressInterruptedTurnRef.current = false;
-    suppressedAtRef.current = 0;
-    interruptConfirmTranscriptRef.current = '';
+    pendingContinueAfterPlaybackRef.current = null;
+    lastContinueSentRef.current = null;
+    clearSuppressInterruptedTurn('session_reset');
     isStreamingAudioTurnRef.current = false;
+    liveAIResponseRef.current = '';
     setLiveAIResponse('');
     setTypedCount(0);
     setEmoState({

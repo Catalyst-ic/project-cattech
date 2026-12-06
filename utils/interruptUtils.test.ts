@@ -1,0 +1,160 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  buildFalseInterruptContinueInstruction,
+  getLastPlayedWords,
+  isSuppressFailsafeExpired,
+  shouldClearSuppressOnTranscript,
+  SUPPRESS_FAILSAFE_MS,
+} from './interruptUtils';
+
+test('getLastPlayedWords returns empty string when nothing has played', () => {
+  assert.equal(
+    getLastPlayedWords({
+      cumulativeText: 'Hello there, how can I help you today?',
+      typedCount: 0,
+      timeline: { hasAudio: false, startCtxTimeSec: null, endCtxTimeSec: 0, currentCtxTimeSec: 0 },
+    }),
+    ''
+  );
+  assert.equal(
+    getLastPlayedWords({
+      cumulativeText: '   ',
+      typedCount: 10,
+    }),
+    ''
+  );
+  assert.equal(
+    getLastPlayedWords({
+      cumulativeText: 'First sentence has not started playing yet.',
+      typedCount: 15,
+      timeline: { hasAudio: true, startCtxTimeSec: 12, endCtxTimeSec: 16, currentCtxTimeSec: 11.5 },
+    }),
+    ''
+  );
+});
+
+test('getLastPlayedWords uses caption position cleanly when audio timeline is absent and avoids mid-word cutoffs', () => {
+  const text = 'Alpha beta gamma delta epsilon';
+  // Cut mid-"gamma" ("Alpha beta gam") -> snaps to "Alpha beta"
+  assert.equal(
+    getLastPlayedWords({
+      cumulativeText: text,
+      typedCount: 14,
+      timeline: null,
+    }),
+    'Alpha beta'
+  );
+  // Cut cleanly after "gamma"
+  assert.equal(
+    getLastPlayedWords({
+      cumulativeText: text,
+      typedCount: 16,
+      timeline: null,
+    }),
+    'Alpha beta gamma'
+  );
+});
+
+test('getLastPlayedWords uses audio timeline when mid-playback or finished after pause resume', () => {
+  const text =
+    'One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen';
+  // Mid-playback: ~50% through 10s turn while caption raced ahead
+  const midWords = getLastPlayedWords({
+    cumulativeText: text,
+    typedCount: text.length,
+    timeline: {
+      hasAudio: true,
+      startCtxTimeSec: 10,
+      endCtxTimeSec: 20,
+      currentCtxTimeSec: 15,
+    },
+  });
+  assert.ok(midWords.length > 0);
+  assert.ok(!midWords.includes('fifteen'), `Should not include unplayed tail: ${midWords}`);
+
+  // Completed playback: outCtx reached scheduled end while typedCount lagged behind -> returns last 12 words
+  const endWords = getLastPlayedWords({
+    cumulativeText: text,
+    typedCount: 20,
+    timeline: {
+      hasAudio: true,
+      startCtxTimeSec: 10,
+      endCtxTimeSec: 20,
+      currentCtxTimeSec: 20.1,
+    },
+  });
+  assert.equal(
+    endWords,
+    'four five six seven eight nine ten eleven twelve thirteen fourteen fifteen'
+  );
+  assert.equal(endWords.split(' ').length, 12);
+});
+
+test('getLastPlayedWords caps to maxWords=12 and normalizes double quotes', () => {
+  const text =
+    'w1 w2 w3 w4 w5 w6 "quoted" w8 w9 w10 w11 w12 w13 w14 w15';
+  const result = getLastPlayedWords({
+    cumulativeText: text,
+    typedCount: text.length,
+    maxWords: 12,
+  });
+  assert.equal(
+    result,
+    "w4 w5 w6 'quoted' w8 w9 w10 w11 w12 w13 w14 w15"
+  );
+});
+
+test('buildFalseInterruptContinueInstruction embeds exact prompt wording', () => {
+  const prompt = buildFalseInterruptContinueInstruction('around the solar system');
+  assert.equal(
+    prompt,
+    '(System: The user only made a non-speech or filler sound. Continue exactly where you stopped, starting right after: "around the solar system". Do not greet, apologize, repeat anything or mention the interruption.)'
+  );
+});
+
+test('shouldClearSuppressOnTranscript clears on longer or new transcript and keeps on identical prefix', () => {
+  const state = {
+    suppressed: true,
+    suppressedAtMs: 1000,
+    confirmingTranscript: 'stop talking',
+  };
+
+  assert.equal(shouldClearSuppressOnTranscript(state, 'stop talking'), false);
+  assert.equal(shouldClearSuppressOnTranscript(state, 'stop'), false);
+  assert.equal(shouldClearSuppressOnTranscript(state, 'stop talking please'), true);
+  assert.equal(shouldClearSuppressOnTranscript(state, 'tell me a joke'), true);
+  assert.equal(shouldClearSuppressOnTranscript(state, '   '), false);
+
+  assert.equal(
+    shouldClearSuppressOnTranscript(
+      { suppressed: false, suppressedAtMs: null, confirmingTranscript: '' },
+      'hello world'
+    ),
+    false
+  );
+  assert.equal(
+    shouldClearSuppressOnTranscript(
+      { suppressed: true, suppressedAtMs: 1000, confirmingTranscript: '' },
+      'hello'
+    ),
+    true
+  );
+});
+
+test('isSuppressFailsafeExpired expires after 2.5 seconds', () => {
+  const state = {
+    suppressed: true,
+    suppressedAtMs: 10_000,
+    confirmingTranscript: 'wait',
+  };
+  assert.equal(isSuppressFailsafeExpired(state, 10_000 + SUPPRESS_FAILSAFE_MS - 1), false);
+  assert.equal(isSuppressFailsafeExpired(state, 10_000 + SUPPRESS_FAILSAFE_MS), true);
+  assert.equal(
+    isSuppressFailsafeExpired(
+      { suppressed: false, suppressedAtMs: 10_000, confirmingTranscript: '' },
+      20_000
+    ),
+    false
+  );
+});

@@ -1,0 +1,130 @@
+export const SUPPRESS_FAILSAFE_MS = 2500;
+export const CONTINUE_DEDUPE_WINDOW_MS = 5000;
+
+export interface SuppressState {
+  suppressed: boolean;
+  suppressedAtMs: number | null;
+  confirmingTranscript: string;
+}
+
+export interface AudioTimelineSnapshot {
+  startCtxTimeSec: number | null;
+  endCtxTimeSec: number;
+  currentCtxTimeSec: number;
+  hasAudio: boolean;
+}
+
+export interface PlayedWordsInput {
+  cumulativeText: string;
+  typedCount: number;
+  timeline?: AudioTimelineSnapshot | null;
+  maxWords?: number;
+}
+
+function normalizeTranscriptText(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+/**
+ * Determines whether an incoming user ASR transcript should immediately clear
+ * `suppressInterruptedTurnRef`. Clears when suppressed and the incoming transcript
+ * is longer than the confirming transcript or represents a new/reset utterance.
+ */
+export function shouldClearSuppressOnTranscript(
+  state: SuppressState,
+  incomingTranscript: string
+): boolean {
+  if (!state.suppressed) return false;
+  const incoming = normalizeTranscriptText(incomingTranscript);
+  if (!incoming) return false;
+
+  const confirming = normalizeTranscriptText(state.confirmingTranscript);
+  if (!confirming) return true;
+  if (incoming === confirming) return false;
+  if (incoming.length > confirming.length) return true;
+  if (!confirming.startsWith(incoming)) return true;
+
+  return false;
+}
+
+export function isSuppressFailsafeExpired(
+  state: SuppressState,
+  nowMs: number = Date.now(),
+  failsafeMs: number = SUPPRESS_FAILSAFE_MS
+): boolean {
+  if (!state.suppressed || state.suppressedAtMs === null) return false;
+  return nowMs - state.suppressedAtMs >= failsafeMs;
+}
+
+/**
+ * Works out up to the last `maxWords` whole words actually played out of
+ * `cumulativeText`, combining caption position (`typedCount`) and the audio
+ * playback timeline (`startCtxTimeSec`, `endCtxTimeSec`, `currentCtxTimeSec`).
+ */
+export function getLastPlayedWords({
+  cumulativeText,
+  typedCount,
+  timeline,
+  maxWords = 12,
+}: PlayedWordsInput): string {
+  const clean = cumulativeText.replace(/\s+/g, ' ').trim();
+  if (!clean || maxWords <= 0) return '';
+
+  const captionChars = Math.max(0, Math.min(clean.length, Math.floor(Number(typedCount) || 0)));
+
+  const hasValidTimeline = Boolean(
+    timeline &&
+      timeline.hasAudio &&
+      timeline.startCtxTimeSec !== null &&
+      Number.isFinite(timeline.startCtxTimeSec) &&
+      Number.isFinite(timeline.endCtxTimeSec) &&
+      Number.isFinite(timeline.currentCtxTimeSec) &&
+      timeline.endCtxTimeSec > timeline.startCtxTimeSec
+  );
+
+  let playedChars = captionChars;
+
+  if (hasValidTimeline && timeline && timeline.startCtxTimeSec !== null) {
+    const totalDur = timeline.endCtxTimeSec - timeline.startCtxTimeSec;
+    const elapsed = Math.max(0, Math.min(totalDur, timeline.currentCtxTimeSec - timeline.startCtxTimeSec));
+    const progress = elapsed / totalDur;
+    const timelineChars = Math.round(clean.length * progress);
+
+    if (progress <= 0) {
+      playedChars = 0;
+    } else if (progress >= 0.98) {
+      playedChars = Math.max(captionChars, timelineChars);
+    } else {
+      playedChars = timelineChars;
+    }
+  }
+
+  if (playedChars <= 0) return '';
+
+  const playedWords: string[] = [];
+  const wordRegex = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = wordRegex.exec(clean)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start >= playedChars) break;
+    if (end <= playedChars || /^[^\w\u0900-\u097F]+$/.test(clean.slice(playedChars, end))) {
+      playedWords.push(match[0]);
+    } else {
+      break;
+    }
+  }
+
+  if (playedWords.length === 0) return '';
+
+  return playedWords
+    .slice(-maxWords)
+    .join(' ')
+    .replace(/"/g, "'")
+    .trim();
+}
+
+export function buildFalseInterruptContinueInstruction(lastWords: string): string {
+  const sanitized = lastWords.replace(/\s+/g, ' ').replace(/"/g, "'").trim();
+  return `(System: The user only made a non-speech or filler sound. Continue exactly where you stopped, starting right after: "${sanitized}". Do not greet, apologize, repeat anything or mention the interruption.)`;
+}
