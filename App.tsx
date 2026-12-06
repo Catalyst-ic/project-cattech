@@ -18,6 +18,7 @@ import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex,
 import {
   computeQuestionOffAt,
   countWords,
+  endsWithQuestionMark,
   extractLatestPhrase,
   getTrailingQuestionIndex,
   hasLatinOrDevanagariLetters,
@@ -29,6 +30,18 @@ import {
 } from './utils/affect';
 import { mapDynamicLabelToEngineEmotion, mapEmoStateToEngineEmotion } from './utils/emotionMapper';
 import { createVoiceGate } from './utils/voiceGate';
+import {
+  createFrameChunker,
+  createSileroVad,
+  SILERO_FRAME_SAMPLES,
+} from './utils/sileroVad';
+import {
+  createSpeechDecision,
+  MIN_REAL_TURN_MS,
+  QUESTION_EXCEPTION_WINDOW_MS,
+  SHORT_TURN_EXCEPTION_MS,
+  TURN_HANGOVER_MS,
+} from './utils/speechDecision';
 import {
   buildFalseInterruptContinueInstruction,
   buildInterruptedRetryInstruction,
@@ -289,18 +302,27 @@ const App: React.FC = () => {
   const lastInteractionTimeRef = useRef<number>(Date.now());
   const isUserSpeakingRef = useRef<boolean>(false);
   const wasUserSpeakingRef = useRef<boolean>(false);
-  const SILENCE_TIMEOUT = 3000;
-  const TURN_END_SILENCE_MS = 1200;
   const ECHO_TAIL_GUARD_MS = 900;
-  const SPEECH_START_DEBOUNCE = 40;
-  const speechStartTimeRef = useRef<number>(0);
   const noiseFloorRef = useRef<number>(0.006);
   const peakRmsSinceUpdateRef = useRef<number>(0);
   const vadStateRef = useRef(createVadState());
-  const preRollAudioRef = useRef<Float32Array[]>([]);
   const isStreamingAudioTurnRef = useRef<boolean>(false);
   const voicedMsInTurnRef = useRef<number>(0);
+  const turnHadCattechSpeakingRef = useRef<boolean>(false);
+  const lastQuestionAskedAtRef = useRef<number | null>(null);
   const voiceGateRef = useRef(createVoiceGate({ sampleRate: 16000 }));
+  const sileroVadRef = useRef(createSileroVad());
+  const frameChunkerRef = useRef(createFrameChunker(SILERO_FRAME_SAMPLES));
+  const latestNeuralProbRef = useRef<number | null>(null);
+  const speechDecisionRef = useRef(
+    createSpeechDecision({
+      getSpeechProb: () => latestNeuralProbRef.current,
+      sampleRate: 16000,
+      hangoverMs: TURN_HANGOVER_MS,
+    })
+  );
+  const vadQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const vadQueuedFramesRef = useRef<number>(0);
   const gateActivePrevRef = useRef<boolean>(false);
   const gatePassedPrevRef = useRef<boolean>(false);
   const lastGatePassedAtRef = useRef<number>(0);
@@ -354,31 +376,6 @@ const App: React.FC = () => {
   const latestUtteranceTranscriptRef = useRef<string>('');
   const lastConfirmedInterruptRef = useRef<ConfirmedInterruptState | null>(null);
   const hasRealAiReplyAfterConfirmRef = useRef<boolean>(false);
-  const gateRingBufferRef = useRef<Array<{ data: Float32Array; durationMs: number }>>([]);
-  const gateRingDurationMsRef = useRef<number>(0);
-  const GATE_RING_MAX_MS = 800;
-
-  const pushGateRingFrame = useCallback((data: Float32Array, durationMs: number) => {
-    gateRingBufferRef.current.push({ data, durationMs });
-    gateRingDurationMsRef.current += durationMs;
-    while (
-      gateRingBufferRef.current.length > 1 &&
-      gateRingDurationMsRef.current > GATE_RING_MAX_MS
-    ) {
-      const removed = gateRingBufferRef.current.shift();
-      if (removed) {
-        gateRingDurationMsRef.current = Math.max(
-          0,
-          gateRingDurationMsRef.current - removed.durationMs
-        );
-      }
-    }
-  }, []);
-
-  const clearGateRingBuffer = useCallback(() => {
-    gateRingBufferRef.current = [];
-    gateRingDurationMsRef.current = 0;
-  }, []);
 
   const resetTurnAudioStats = useCallback(() => {
     audioDropStatsRef.current = {
@@ -567,12 +564,15 @@ const App: React.FC = () => {
   useEffect(() => {
     isMicMutedRef.current = isMicMuted;
     if (isMicMuted) {
-      speechStartTimeRef.current = 0;
       isUserSpeakingRef.current = false;
       wasUserSpeakingRef.current = false;
       gateActivePrevRef.current = false;
       gatePassedPrevRef.current = false;
-      clearGateRingBuffer();
+      turnHadCattechSpeakingRef.current = false;
+      frameChunkerRef.current.reset();
+      sileroVadRef.current.reset();
+      speechDecisionRef.current.resetWindow();
+      latestNeuralProbRef.current = null;
       voiceGateRef.current.resetWindow();
       clearSuppressInterruptedTurn('voice_gate_reset');
       setEmoState(prev => {
@@ -580,7 +580,7 @@ const App: React.FC = () => {
         return { ...prev, isListening: false, isThinking: false, volumeLevel: 0 };
       });
     }
-  }, [clearGateRingBuffer, clearSuppressInterruptedTurn, isMicMuted]);
+  }, [clearSuppressInterruptedTurn, isMicMuted]);
 
   useEffect(() => {
     if (!error) return;
@@ -1078,6 +1078,7 @@ const App: React.FC = () => {
     if (!questionActiveRef.current) {
       if (qIndex >= 0 && qIndex > lastHandledQuestionIndexRef.current) {
         lastHandledQuestionIndexRef.current = qIndex;
+        lastQuestionAskedAtRef.current = now;
         questionActiveRef.current = {
           qIndex,
           startedAt: now,
@@ -1090,6 +1091,7 @@ const App: React.FC = () => {
       const active = questionActiveRef.current;
       if (qIndex >= 0 && qIndex > active.qIndex) {
         lastHandledQuestionIndexRef.current = qIndex;
+        lastQuestionAskedAtRef.current = now;
         questionActiveRef.current = {
           qIndex,
           startedAt: now,
@@ -1335,6 +1337,9 @@ const App: React.FC = () => {
       turnAudioWallStartMsRef.current = null;
       turnHasAudioRef.current = false;
       turnAudioCompletedRef.current = true;
+      if (liveAIResponseRef.current && endsWithQuestionMark(liveAIResponseRef.current)) {
+        lastQuestionAskedAtRef.current = Date.now();
+      }
       logSpeakingChange(false, reason);
       const cooldownMs = options?.keepCooldownMs ?? ECHO_TAIL_GUARD_MS;
       echoCooldownUntilRef.current = cooldownMs > 0 ? Date.now() + cooldownMs : 0;
@@ -1945,17 +1950,25 @@ const App: React.FC = () => {
     }
 
     voiceGateRef.current.resetWindow();
+    speechDecisionRef.current.resetWindow();
     gatePassedPrevRef.current = false;
-    clearGateRingBuffer();
     if (isStreamingAudioTurnRef.current) {
       isStreamingAudioTurnRef.current = false;
-      if (voicedMsInTurnRef.current >= 120) {
+      const questionRecent =
+        lastQuestionAskedAtRef.current !== null &&
+        Date.now() - lastQuestionAskedAtRef.current <= QUESTION_EXCEPTION_WINDOW_MS;
+      const minRealTurnMs =
+        turnHadCattechSpeakingRef.current || questionRecent
+          ? SHORT_TURN_EXCEPTION_MS
+          : MIN_REAL_TURN_MS;
+      if (voicedMsInTurnRef.current >= minRealTurnMs) {
         geminiServiceRef.current?.completeAudioTurn();
         clearSuppressInterruptedTurn('complete_audio_turn');
       }
     }
     clearSuppressInterruptedTurn('voice_gate_reset');
     voicedMsInTurnRef.current = 0;
+    turnHadCattechSpeakingRef.current = false;
     isUserSpeakingRef.current = false;
     wasUserSpeakingRef.current = false;
 
@@ -2002,7 +2015,6 @@ const App: React.FC = () => {
     armSpeakingWatchdog,
     capturePlaybackSnapshot,
     clearActivePlaybackState,
-    clearGateRingBuffer,
     clearSoftInterruptTimers,
     clearSuppressInterruptedTurn,
     flushPendingOutputBuffers,
@@ -2621,6 +2633,15 @@ const App: React.FC = () => {
       pendingOutputBuffersRef.current = [];
 
       voiceGateRef.current.reset();
+      frameChunkerRef.current.reset();
+      sileroVadRef.current.reset();
+      speechDecisionRef.current.reset();
+      latestNeuralProbRef.current = null;
+      vadQueuedFramesRef.current = 0;
+      vadQueueRef.current = Promise.resolve();
+      void sileroVadRef.current.load();
+      lastQuestionAskedAtRef.current = null;
+      turnHadCattechSpeakingRef.current = false;
       gateActivePrevRef.current = false;
       gatePassedPrevRef.current = false;
       lastGatePassedAtRef.current = 0;
@@ -2642,7 +2663,6 @@ const App: React.FC = () => {
       lastContinueSentRef.current = null;
       resetTurnAudioStats();
       clearSuppressInterruptedTurn('session_reset');
-      clearGateRingBuffer();
 
       // Start microphone request synchronously inside user click before any await preserves user gesture activation
       const micAvailable = Boolean(navigator.mediaDevices?.getUserMedia);
@@ -2773,20 +2793,31 @@ const App: React.FC = () => {
           }
 
           if (isMicMutedRef.current) {
-            preRollAudioRef.current = [];
-            clearGateRingBuffer();
+            frameChunkerRef.current.reset();
+            sileroVadRef.current.reset();
+            speechDecisionRef.current.resetWindow();
+            latestNeuralProbRef.current = null;
             voiceGateRef.current.resetWindow();
             continuousVoicedStartAtRef.current = 0;
             gateActivePrevRef.current = false;
             gatePassedPrevRef.current = false;
-            voicedMsInTurnRef.current = 0;
             if (isStreamingAudioTurnRef.current) {
               isStreamingAudioTurnRef.current = false;
-              geminiServiceRef.current?.completeAudioTurn();
-              clearSuppressInterruptedTurn('complete_audio_turn');
+              const questionRecent =
+                lastQuestionAskedAtRef.current !== null &&
+                Date.now() - lastQuestionAskedAtRef.current <= QUESTION_EXCEPTION_WINDOW_MS;
+              const minRealTurnMs =
+                turnHadCattechSpeakingRef.current || questionRecent
+                  ? SHORT_TURN_EXCEPTION_MS
+                  : MIN_REAL_TURN_MS;
+              if (voicedMsInTurnRef.current >= minRealTurnMs) {
+                geminiServiceRef.current?.completeAudioTurn();
+                clearSuppressInterruptedTurn('complete_audio_turn');
+              }
             }
+            voicedMsInTurnRef.current = 0;
+            turnHadCattechSpeakingRef.current = false;
             clearSuppressInterruptedTurn('voice_gate_reset');
-            speechStartTimeRef.current = 0;
             isUserSpeakingRef.current = false;
             wasUserSpeakingRef.current = false;
             setEmoState(prev => {
@@ -2798,313 +2829,310 @@ const App: React.FC = () => {
 
           const inputData = e.inputBuffer.getChannelData(0);
           const inputSampleRate = ctx.sampleRate;
-          const frameDurationMs = (inputData.length / Math.max(1, inputSampleRate)) * 1000;
           const targetRate = 16000;
           const downsampledData = downsampleBuffer(inputData, inputSampleRate, targetRate);
-          const frameCopy =
+          const downsampledCopy =
             inputSampleRate === targetRate ? new Float32Array(downsampledData) : downsampledData;
-          const now = Date.now();
-          let sum = 0;
-          for (let i = 0; i < inputData.length; i += 4) sum += inputData[i] * inputData[i];
-          const rms = Math.sqrt(sum / (inputData.length / 4));
-          if (rms > peakRmsSinceUpdateRef.current) {
-            peakRmsSinceUpdateRef.current = rms;
-          }
-
-          if (
-            !pendingInterruptRef.current &&
-            isAISpeakingRef.current &&
-            audioSourcesRef.current.length === 0 &&
-            pendingOutputBuffersRef.current.length === 0
-          ) {
-            clearActivePlaybackState('watchdog', { keepCooldownMs: 0 });
-          }
-
-          const isInWarmup = now < micWarmupUntilRef.current;
-          const cattechSpeakingOrQueued =
-            isAISpeakingRef.current ||
-            audioSourcesRef.current.length > 0 ||
-            pendingOutputBuffersRef.current.length > 0 ||
-            now < echoCooldownUntilRef.current;
-          const gateActive = cattechSpeakingOrQueued || musicActiveRef.current;
-
-          if (gateActive && !gateActivePrevRef.current) {
-            voiceGateRef.current.resetWindow();
-            clearSuppressInterruptedTurn('voice_gate_reset');
-            gatePassedPrevRef.current = false;
-            clearGateRingBuffer();
-          }
-          gateActivePrevRef.current = gateActive;
-
-          if (gateActive) {
-            preRollAudioRef.current = [];
-            speechStartTimeRef.current = 0;
-
-            if (isInWarmup) {
-              clearGateRingBuffer();
-              voicedMsInTurnRef.current = 0;
-              isStreamingAudioTurnRef.current = false;
-              isUserSpeakingRef.current = false;
-              wasUserSpeakingRef.current = false;
-              return;
-            }
-
-            pushGateRingFrame(frameCopy, frameDurationMs);
-            const gateResult = voiceGateRef.current.process(
-              frameCopy,
-              outputLevelRef.current,
-              musicActiveRef.current,
-              now
-            );
-            if (gateResult.voiced) {
-              lastGateVoicedAtRef.current = now;
-            }
-
-            if (gateResult.passed) {
-              lastGatePassedAtRef.current = now;
-              const justPassed = !gatePassedPrevRef.current;
-              gatePassedPrevRef.current = true;
-
-              if (justPassed) {
-                if (geminiServiceRef.current && ctx.state === 'running') {
-                  for (const buffered of gateRingBufferRef.current) {
-                    geminiServiceRef.current.sendAudioChunk(buffered.data);
-                  }
-                }
-                clearGateRingBuffer();
-
-                if (
-                  isAISpeakingRef.current ||
-                  audioSourcesRef.current.length > 0 ||
-                  pendingOutputBuffersRef.current.length > 0
-                ) {
-                  startSoftInterrupt(now);
-                } else if (now < echoCooldownUntilRef.current) {
-                  echoCooldownUntilRef.current = 0;
-                }
-
-                isStreamingAudioTurnRef.current = true;
-                isUserSpeakingRef.current = true;
-                wasUserSpeakingRef.current = true;
-                lastVoiceActivityTimeRef.current = now;
-                lastInteractionTimeRef.current = now;
-                voicedMsInTurnRef.current = Math.max(voicedMsInTurnRef.current, GATE_RING_MAX_MS);
-              } else {
-                clearGateRingBuffer();
-                if (geminiServiceRef.current && ctx.state === 'running') {
-                  geminiServiceRef.current.sendAudioChunk(frameCopy);
-                }
-                isStreamingAudioTurnRef.current = true;
-                isUserSpeakingRef.current = true;
-                wasUserSpeakingRef.current = true;
-                lastVoiceActivityTimeRef.current = now;
-                lastInteractionTimeRef.current = now;
-                if (gateResult.voiced) {
-                  voicedMsInTurnRef.current += frameDurationMs;
-                }
-              }
-
-              const gateDiag = voiceGateRef.current.getDiagnostics();
-              if (gateResult.voiced && gateDiag.midBandRatio >= 0.12) {
-                if (continuousVoicedStartAtRef.current === 0) {
-                  continuousVoicedStartAtRef.current = now;
-                }
-                if (
-                  pendingInterruptRef.current &&
-                  !isSoftAudioSuspendedRef.current &&
-                  now - continuousVoicedStartAtRef.current >= 400
-                ) {
-                  suspendOutputCtxForConfirm();
-                }
-              } else {
-                continuousVoicedStartAtRef.current = 0;
-              }
-
-              if (justPassed || now - lastVolumeUpdateRef.current >= 55) {
-                lastVolumeUpdateRef.current = now;
-                const measuredRms = Math.max(rms, peakRmsSinceUpdateRef.current);
-                peakRmsSinceUpdateRef.current = 0;
-                const nextVolume = Math.min(1, Math.max(0.18, measuredRms * 14));
-                setEmoState(prev => {
-                  if (prev.isSpeaking) return prev;
-                  if (
-                    prev.isListening &&
-                    !prev.isThinking &&
-                    Math.abs(prev.volumeLevel - nextVolume) < 0.03
-                  ) {
-                    return prev;
-                  }
-                  return { ...prev, isListening: true, isThinking: false, volumeLevel: nextVolume };
-                });
-              }
-              return;
-            }
-
-            continuousVoicedStartAtRef.current = 0;
-            const wasGatePassed = gatePassedPrevRef.current;
-            gatePassedPrevRef.current = false;
-            if (pendingInterruptRef.current && pendingInterruptGateStayTimerRef.current) {
-              clearTimeout(pendingInterruptGateStayTimerRef.current);
-              pendingInterruptGateStayTimerRef.current = null;
-            }
-            if (isStreamingAudioTurnRef.current) {
-              isStreamingAudioTurnRef.current = false;
-              if (voicedMsInTurnRef.current >= 120) {
-                geminiServiceRef.current?.completeAudioTurn();
-                clearSuppressInterruptedTurn('complete_audio_turn');
-              }
-            }
-            if (wasGatePassed) {
-              clearSuppressInterruptedTurn('voice_gate_reset');
-            }
-            voicedMsInTurnRef.current = 0;
-            isUserSpeakingRef.current = false;
-            wasUserSpeakingRef.current = false;
-            if (!cattechSpeakingOrQueued) {
-              setEmoState(prev => {
-                if (!prev.isListening && prev.volumeLevel === 0) return prev;
-                return { ...prev, isListening: false, volumeLevel: 0 };
-              });
-            }
+          const frames512 = frameChunkerRef.current.push(downsampledCopy);
+          if (frames512.length === 0) {
             return;
           }
 
-          gatePassedPrevRef.current = false;
-          continuousVoicedStartAtRef.current = 0;
-          clearGateRingBuffer();
-          if (!isInWarmup && !isUserSpeakingRef.current) {
-            voiceGateRef.current.process(frameCopy, outputLevelRef.current, false, now);
-          }
-
           analyzer.getByteFrequencyData(freqBins);
-          const spectrum = analyzeVoiceBand(freqBins, inputSampleRate, analyzer.fftSize);
-          const vad = evaluateVoiceActivity({
-            rms,
-            noiseFloor: noiseFloorRef.current,
-            isCurrentlySpeaking: !isInWarmup && isUserSpeakingRef.current,
-            isMusicActive: musicActiveRef.current,
-            spectrum,
-            vadState: vadStateRef.current,
-          });
-          noiseFloorRef.current = vad.nextNoiseFloor;
-          const isSignalAboveNoise = !isInWarmup && vad.isVoiceDetected;
+          const spectrumSnapshot = analyzeVoiceBand(freqBins, inputSampleRate, analyzer.fftSize);
 
-          let justStartedSpeaking = false;
-          if (isSignalAboveNoise) {
-            if (speechStartTimeRef.current === 0) {
-              speechStartTimeRef.current = now;
-            }
-            if (now - speechStartTimeRef.current >= SPEECH_START_DEBOUNCE) {
-              const wasUserSpeaking = isUserSpeakingRef.current;
-              lastVoiceActivityTimeRef.current = now;
-              isUserSpeakingRef.current = true;
-              lastInteractionTimeRef.current = now;
-              voicedMsInTurnRef.current += frameDurationMs * (wasUserSpeaking ? 1 : 2);
+          // Drop oldest backlog if browser stalls so VAD stays real-time.
+          if (vadQueuedFramesRef.current > 16) {
+            return;
+          }
+          vadQueuedFramesRef.current += frames512.length;
 
-              if (!wasUserSpeaking) {
-                justStartedSpeaking = true;
-                const currentEmotion = latestFaceRef.current.emotion;
+          vadQueueRef.current = vadQueueRef.current
+            .then(async () => {
+              for (const frame512 of frames512) {
+                vadQueuedFramesRef.current = Math.max(0, vadQueuedFramesRef.current - 1);
                 if (
-                  currentEmotion !== EmoEmotion.NEUTRAL &&
-                  currentEmotion !== EmoEmotion.SLEEPY &&
-                  !musicActiveRef.current &&
-                  !explicitAffectActiveRef.current &&
-                  (currentEmotion === EmoEmotion.NAP || now - lastFaceUpdateAtRef.current > 2500)
+                  !isSessionStartingOrActiveRef.current ||
+                  audioContextRef.current !== ctx ||
+                  (ctx.state as AudioContextState) === 'closed' ||
+                  isMicMutedRef.current
                 ) {
-                  if (accentRestoreTimerRef.current) {
-                    clearTimeout(accentRestoreTimerRef.current);
-                    accentRestoreTimerRef.current = null;
+                  continue;
+                }
+
+                const neuralProb = await sileroVadRef.current.prob(frame512);
+                if (
+                  !isSessionStartingOrActiveRef.current ||
+                  audioContextRef.current !== ctx ||
+                  (ctx.state as AudioContextState) === 'closed' ||
+                  isMicMutedRef.current
+                ) {
+                  continue;
+                }
+                latestNeuralProbRef.current = neuralProb;
+
+                const now = Date.now();
+                let sumSq = 0;
+                for (let i = 0; i < frame512.length; i++) {
+                  sumSq += frame512[i] * frame512[i];
+                }
+                const frameRms = Math.sqrt(sumSq / frame512.length);
+                const frameDurationMs = (frame512.length / targetRate) * 1000;
+                if (frameRms > peakRmsSinceUpdateRef.current) {
+                  peakRmsSinceUpdateRef.current = frameRms;
+                }
+
+                if (
+                  !pendingInterruptRef.current &&
+                  isAISpeakingRef.current &&
+                  audioSourcesRef.current.length === 0 &&
+                  pendingOutputBuffersRef.current.length === 0
+                ) {
+                  clearActivePlaybackState('watchdog', { keepCooldownMs: 0 });
+                }
+
+                const isInWarmup = now < micWarmupUntilRef.current;
+                const cattechSpeakingOrQueued =
+                  isAISpeakingRef.current ||
+                  audioSourcesRef.current.length > 0 ||
+                  pendingOutputBuffersRef.current.length > 0 ||
+                  now < echoCooldownUntilRef.current;
+                const gateActive = cattechSpeakingOrQueued || musicActiveRef.current;
+
+                if (gateActive && !gateActivePrevRef.current) {
+                  voiceGateRef.current.resetWindow();
+                  clearSuppressInterruptedTurn('voice_gate_reset');
+                  gatePassedPrevRef.current = false;
+                }
+                gateActivePrevRef.current = gateActive;
+
+                if (isInWarmup) {
+                  speechDecisionRef.current.resetWindow();
+                  voicedMsInTurnRef.current = 0;
+                  turnHadCattechSpeakingRef.current = false;
+                  isStreamingAudioTurnRef.current = false;
+                  isUserSpeakingRef.current = false;
+                  wasUserSpeakingRef.current = false;
+                  continue;
+                }
+
+                // Legacy fallback VAD + spectrum (used ONLY as fallback when Silero probability is unavailable).
+                const fallbackVad = evaluateVoiceActivity({
+                  rms: frameRms,
+                  noiseFloor: noiseFloorRef.current,
+                  isCurrentlySpeaking: isUserSpeakingRef.current,
+                  isMusicActive: musicActiveRef.current,
+                  spectrum: spectrumSnapshot,
+                  vadState: vadStateRef.current,
+                });
+                const fallbackNonVoiceSpectrum =
+                  spectrumSnapshot.hasSpectrumData &&
+                  ((spectrumSnapshot.highNoiseEnergy > 42 &&
+                    spectrumSnapshot.voiceEnergy < 30 &&
+                    spectrumSnapshot.voiceDominanceRatio < 0.28) ||
+                    (spectrumSnapshot.lowNoiseEnergy > 50 &&
+                      spectrumSnapshot.voiceEnergy < 35 &&
+                      spectrumSnapshot.voiceDominanceRatio < 0.30) ||
+                    (spectrumSnapshot.lowNoiseEnergy > 35 &&
+                      spectrumSnapshot.highNoiseEnergy > 35 &&
+                      spectrumSnapshot.speechPeakContrast < 1.65) ||
+                    (spectrumSnapshot.voiceDominanceRatio < 0.30 &&
+                      spectrumSnapshot.speechPeakContrast < 1.30));
+
+                // Echo-coupling check from voiceGate.ts stays active whenever Cattech speaks or music plays.
+                let echoAllowed = true;
+                if (gateActive) {
+                  const gateResult = voiceGateRef.current.process(
+                    frame512,
+                    outputLevelRef.current,
+                    musicActiveRef.current,
+                    now
+                  );
+                  echoAllowed = gateResult.voiced;
+                  if (gateResult.voiced) {
+                    lastGateVoicedAtRef.current = now;
                   }
-                  geminiFaceEpochRef.current += 1;
-                  lastGeminiFaceRef.current = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
-                  swapEmotion(EmoEmotion.NEUTRAL, { label: 'NEUTRAL' });
+                } else if (!isUserSpeakingRef.current) {
+                  voiceGateRef.current.process(frame512, outputLevelRef.current, false, now);
+                }
+
+                const decision = speechDecisionRef.current.processFrame(frame512, {
+                  rms: frameRms,
+                  outputLevel: outputLevelRef.current,
+                  musicActive: musicActiveRef.current,
+                  cattechSpeaking: cattechSpeakingOrQueued,
+                  nowMs: now,
+                  echoAllowed,
+                  fallbackVoiceDetected: fallbackVad.isVoiceDetected,
+                  fallbackNonVoiceSpectrum,
+                  questionAskedAtMs: lastQuestionAskedAtRef.current,
+                  frameDurationMs,
+                });
+                noiseFloorRef.current = decision.diagnostics.noiseFloor;
+
+                if (decision.justAcceptedTurn) {
+                  if (cattechSpeakingOrQueued) {
+                    turnHadCattechSpeakingRef.current = true;
+                  }
+
+                  const currentEmotion = latestFaceRef.current.emotion;
+                  if (
+                    !gateActive &&
+                    currentEmotion !== EmoEmotion.NEUTRAL &&
+                    currentEmotion !== EmoEmotion.SLEEPY &&
+                    !musicActiveRef.current &&
+                    !explicitAffectActiveRef.current &&
+                    (currentEmotion === EmoEmotion.NAP || now - lastFaceUpdateAtRef.current > 2500)
+                  ) {
+                    if (accentRestoreTimerRef.current) {
+                      clearTimeout(accentRestoreTimerRef.current);
+                      accentRestoreTimerRef.current = null;
+                    }
+                    geminiFaceEpochRef.current += 1;
+                    lastGeminiFaceRef.current = {
+                      emotion: EmoEmotion.NEUTRAL,
+                      dynamicConfig: { label: 'NEUTRAL' },
+                    };
+                    swapEmotion(EmoEmotion.NEUTRAL, { label: 'NEUTRAL' });
+                  }
+
+                  if (geminiServiceRef.current && ctx.state === 'running') {
+                    for (const preFrame of decision.preRollFrames) {
+                      geminiServiceRef.current.sendAudioChunk(preFrame);
+                    }
+                  }
+
+                  if (gateActive) {
+                    lastGatePassedAtRef.current = now;
+                    gatePassedPrevRef.current = true;
+                    if (
+                      isAISpeakingRef.current ||
+                      audioSourcesRef.current.length > 0 ||
+                      pendingOutputBuffersRef.current.length > 0
+                    ) {
+                      startSoftInterrupt(now);
+                    } else if (now < echoCooldownUntilRef.current) {
+                      echoCooldownUntilRef.current = 0;
+                    }
+                  }
+
+                  isStreamingAudioTurnRef.current = true;
+                  isUserSpeakingRef.current = true;
+                  wasUserSpeakingRef.current = true;
+                  lastVoiceActivityTimeRef.current = now;
+                  lastInteractionTimeRef.current = now;
+                  voicedMsInTurnRef.current = Math.max(
+                    voicedMsInTurnRef.current,
+                    decision.diagnostics.turnTotalSpeechMs
+                  );
+                } else if (decision.passed) {
+                  if (cattechSpeakingOrQueued) {
+                    turnHadCattechSpeakingRef.current = true;
+                  }
+                  if (geminiServiceRef.current && ctx.state === 'running') {
+                    geminiServiceRef.current.sendAudioChunk(frame512);
+                  }
+                  isStreamingAudioTurnRef.current = true;
+                  isUserSpeakingRef.current = true;
+                  wasUserSpeakingRef.current = true;
+                  lastInteractionTimeRef.current = now;
+                  if (decision.isSpeech) {
+                    lastVoiceActivityTimeRef.current = now;
+                    voicedMsInTurnRef.current += frameDurationMs;
+                  }
+
+                  if (gateActive) {
+                    lastGatePassedAtRef.current = now;
+                    gatePassedPrevRef.current = true;
+                    const gateDiag = voiceGateRef.current.getDiagnostics();
+                    if (decision.isSpeech && echoAllowed && gateDiag.midBandRatio >= 0.12) {
+                      if (continuousVoicedStartAtRef.current === 0) {
+                        continuousVoicedStartAtRef.current = now;
+                      }
+                      if (
+                        pendingInterruptRef.current &&
+                        !isSoftAudioSuspendedRef.current &&
+                        now - continuousVoicedStartAtRef.current >= 400
+                      ) {
+                        suspendOutputCtxForConfirm();
+                      }
+                    } else {
+                      continuousVoicedStartAtRef.current = 0;
+                    }
+                  }
+                } else {
+                  continuousVoicedStartAtRef.current = 0;
+                  const wasGatePassed = gatePassedPrevRef.current;
+                  gatePassedPrevRef.current = false;
+                  if (pendingInterruptRef.current && pendingInterruptGateStayTimerRef.current) {
+                    clearTimeout(pendingInterruptGateStayTimerRef.current);
+                    pendingInterruptGateStayTimerRef.current = null;
+                  }
+
+                  if (decision.justEndedTurn) {
+                    const shouldComplete = decision.isRealTurn;
+                    isStreamingAudioTurnRef.current = false;
+                    voicedMsInTurnRef.current = 0;
+                    turnHadCattechSpeakingRef.current = false;
+                    isUserSpeakingRef.current = false;
+                    wasUserSpeakingRef.current = false;
+                    if (shouldComplete) {
+                      geminiServiceRef.current?.completeAudioTurn();
+                      clearSuppressInterruptedTurn('complete_audio_turn');
+                    }
+                    if (wasGatePassed) {
+                      clearSuppressInterruptedTurn('voice_gate_reset');
+                    }
+                    if (!cattechSpeakingOrQueued) {
+                      setEmoState(prev => {
+                        if (prev.isSpeaking) return prev;
+                        const nextThinking = shouldComplete;
+                        if (!prev.isListening && prev.isThinking === nextThinking && prev.volumeLevel === 0) {
+                          return prev;
+                        }
+                        return { ...prev, isListening: false, isThinking: nextThinking, volumeLevel: 0 };
+                      });
+                    }
+                  } else {
+                    isStreamingAudioTurnRef.current = false;
+                    isUserSpeakingRef.current = false;
+                    wasUserSpeakingRef.current = false;
+                    voicedMsInTurnRef.current = 0;
+                    if (!cattechSpeakingOrQueued) {
+                      setEmoState(prev => {
+                        if (prev.isSpeaking) return prev;
+                        if (!prev.isListening && prev.volumeLevel === 0) return prev;
+                        return { ...prev, isListening: false, volumeLevel: 0 };
+                      });
+                    }
+                  }
+                  continue;
+                }
+
+                // Rule (b): listening & volume UI only appear once the turn is accepted (`decision.passed`).
+                if (decision.justAcceptedTurn || now - lastVolumeUpdateRef.current >= 55) {
+                  lastVolumeUpdateRef.current = now;
+                  const measuredRms = Math.max(frameRms, peakRmsSinceUpdateRef.current);
+                  peakRmsSinceUpdateRef.current = 0;
+                  const excess = Math.max(0, measuredRms - noiseFloorRef.current);
+                  const nextVolume = Math.min(1, Math.max(0.18, excess * 18));
+                  setEmoState(prev => {
+                    if (prev.isSpeaking) return prev;
+                    if (
+                      prev.isListening &&
+                      !prev.isThinking &&
+                      Math.abs(prev.volumeLevel - nextVolume) < 0.03
+                    ) {
+                      return prev;
+                    }
+                    return { ...prev, isListening: true, isThinking: false, volumeLevel: nextVolume };
+                  });
                 }
               }
-            }
-          } else {
-            speechStartTimeRef.current = 0;
-          }
-
-          const withinTurnHangover =
-            isUserSpeakingRef.current && (now - lastVoiceActivityTimeRef.current < TURN_END_SILENCE_MS);
-          const hadSubstantialSpeechInTurn = voicedMsInTurnRef.current >= 120;
-
-          if (geminiServiceRef.current && ctx.state === 'running' && !isInWarmup) {
-            if (withinTurnHangover) {
-              if (!isStreamingAudioTurnRef.current) {
-                isStreamingAudioTurnRef.current = true;
-                const preRoll = preRollAudioRef.current;
-                preRollAudioRef.current = [];
-                for (const chunk of preRoll) {
-                  geminiServiceRef.current.sendAudioChunk(chunk);
-                }
-              }
-              geminiServiceRef.current.sendAudioChunk(downsampledData);
-            } else {
-              if (isStreamingAudioTurnRef.current) {
-                isStreamingAudioTurnRef.current = false;
-                if (voicedMsInTurnRef.current >= 120) {
-                  geminiServiceRef.current.completeAudioTurn();
-                  clearSuppressInterruptedTurn('complete_audio_turn');
-                }
-              }
-              if (wasUserSpeakingRef.current) {
-                clearSuppressInterruptedTurn('speech_end');
-              }
-              voicedMsInTurnRef.current = 0;
-              preRollAudioRef.current.push(downsampledData);
-              if (preRollAudioRef.current.length > 8) {
-                preRollAudioRef.current.shift();
-              }
-            }
-          } else {
-            preRollAudioRef.current = [];
-            voicedMsInTurnRef.current = 0;
-            isStreamingAudioTurnRef.current = false;
-          }
-
-          const uiIntervalMs = isUserSpeakingRef.current ? 55 : 100;
-          if (justStartedSpeaking || now - lastVolumeUpdateRef.current >= uiIntervalMs) {
-            lastVolumeUpdateRef.current = now;
-            const measuredRms = Math.max(rms, peakRmsSinceUpdateRef.current);
-            peakRmsSinceUpdateRef.current = 0;
-            const excess = Math.max(0, measuredRms - noiseFloorRef.current);
-            const nextVolume = isUserSpeakingRef.current ? Math.min(1, Math.max(0.18, excess * 18)) : 0;
-            setEmoState(prev => {
-              if (prev.isSpeaking) return prev;
-
-              const timeSinceVoice = now - lastVoiceActivityTimeRef.current;
-              const speakingTurnActive = isUserSpeakingRef.current && (timeSinceVoice < TURN_END_SILENCE_MS);
-              const withinSilenceWindow = isUserSpeakingRef.current && (timeSinceVoice < SILENCE_TIMEOUT);
-
-              let isThinking = prev.isThinking;
-
-              if (isSignalAboveNoise && isUserSpeakingRef.current) {
-                isThinking = false;
-              } else if (isUserSpeakingRef.current && !withinSilenceWindow) {
-                isThinking = hadSubstantialSpeechInTurn;
-                isUserSpeakingRef.current = false;
-              }
-
-              const userJustStopped = wasUserSpeakingRef.current && !speakingTurnActive;
-              if (userJustStopped) {
-                isThinking = hadSubstantialSpeechInTurn;
-                isUserSpeakingRef.current = false;
-              }
-              wasUserSpeakingRef.current = speakingTurnActive;
-              const isListening = speakingTurnActive;
-
-              if (
-                prev.isListening === isListening &&
-                prev.isThinking === isThinking &&
-                Math.abs(prev.volumeLevel - nextVolume) < 0.03
-              ) {
-                return prev;
-              }
-
-              return { ...prev, volumeLevel: nextVolume, isListening, isThinking };
+            })
+            .catch(() => {
+              vadQueuedFramesRef.current = 0;
             });
-          }
         };
 
         const muteNode = ctx.createGain();
@@ -3736,9 +3764,7 @@ const App: React.FC = () => {
       noiseFloorRef.current = 0.006;
       peakRmsSinceUpdateRef.current = 0;
       resetVadState(vadStateRef.current);
-      speechStartTimeRef.current = 0;
       lastInteractionTimeRef.current = Date.now();
-      preRollAudioRef.current = [];
       voicedMsInTurnRef.current = 0;
       isStreamingAudioTurnRef.current = false;
       geminiServiceRef.current = gemini;
@@ -3787,6 +3813,12 @@ const App: React.FC = () => {
         streamRef.current = null;
       }
       geminiServiceRef.current = null;
+      vadQueuedFramesRef.current = 0;
+      vadQueueRef.current = Promise.resolve();
+      frameChunkerRef.current.reset();
+      sileroVadRef.current.reset();
+      speechDecisionRef.current.reset();
+      latestNeuralProbRef.current = null;
       setError(e.message || "Initialization failed.");
     } finally {
       setIsConnecting(false);
@@ -3887,10 +3919,15 @@ const App: React.FC = () => {
     noiseFloorRef.current = 0.006;
     peakRmsSinceUpdateRef.current = 0;
     resetVadState(vadStateRef.current);
-    speechStartTimeRef.current = 0;
-    preRollAudioRef.current = [];
-    clearGateRingBuffer();
     voiceGateRef.current.reset();
+    frameChunkerRef.current.reset();
+    sileroVadRef.current.reset();
+    speechDecisionRef.current.reset();
+    latestNeuralProbRef.current = null;
+    vadQueuedFramesRef.current = 0;
+    vadQueueRef.current = Promise.resolve();
+    lastQuestionAskedAtRef.current = null;
+    turnHadCattechSpeakingRef.current = false;
     gateActivePrevRef.current = false;
     gatePassedPrevRef.current = false;
     lastGatePassedAtRef.current = 0;
