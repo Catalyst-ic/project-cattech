@@ -6,6 +6,7 @@ import {
   endsWithQuestionMark,
   extractLatestPhrase,
   getTrailingQuestionIndex,
+  hasLatinOrDevanagariLetters,
   isBackchannelOnlyTranscript,
   isExplicitEmotionCommand,
   isImmediateInterruptTranscript,
@@ -198,4 +199,18 @@ test('isImmediateInterruptTranscript immediately confirms explicit commands and 
   assert.equal(isImmediateInterruptTranscript('hmm what is that?'), true);
   assert.equal(isImmediateInterruptTranscript('tell me a joke'), true);
   assert.equal(isImmediateInterruptTranscript('play jazz music'), true);
+  assert.equal(isImmediateInterruptTranscript('मलाई गीत सुनाउ'), true);
+
+  // Non-Latin/non-Devanagari scripts and noise tags must be rejected as noise
+  assert.equal(hasLatinOrDevanagariLetters('안녕하세요'), false);
+  assert.equal(hasLatinOrDevanagariLetters('สวัสดีครับ'), false);
+  assert.equal(hasLatinOrDevanagariLetters('你好世界'), false);
+  assert.equal(hasLatinOrDevanagariLetters('<noise> 123 ...'), false);
+  assert.equal(hasLatinOrDevanagariLetters('hello'), true);
+  assert.equal(hasLatinOrDevanagariLetters('नमस्ते'), true);
+
+  assert.equal(isImmediateInterruptTranscript('안녕하세요 반갑습니다 정말'), false);
+  assert.equal(isImmediateInterruptTranscript('สวัสดีครับ วันนี้'), false);
+  assert.equal(isImmediateInterruptTranscript('你好 我 想 听歌'), false);
+  assert.equal(isImmediateInterruptTranscript('<noise> 123 456 789'), false);
 });

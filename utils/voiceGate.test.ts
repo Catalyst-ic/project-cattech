@@ -128,6 +128,49 @@ test('decaying 120 Hz thud sequence (loud first frame then rapid >60% decay) res
   });
 });
 
+test('decaying 150 Hz low-harmonic thud with almost no energy above 500 Hz must not pass', () => {
+  const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
+  const createLowThudFrame = (amp: number, phaseOffsetSamples: number): Float32Array => {
+    const frame = new Float32Array(FRAME_SAMPLES);
+    let sumSq = 0;
+    for (let i = 0; i < frame.length; i++) {
+      const t = (i + phaseOffsetSamples) / SAMPLE_RATE;
+      // Only 150 Hz and 300 Hz (< 500 Hz), virtually zero > 500 Hz energy
+      const val =
+        0.85 * Math.sin(2 * Math.PI * 150 * t) +
+        0.15 * Math.sin(2 * Math.PI * 300 * t);
+      frame[i] = val;
+      sumSq += val * val;
+    }
+    const scale = amp / Math.sqrt(sumSq / frame.length);
+    for (let i = 0; i < frame.length; i++) frame[i] *= scale;
+    return frame;
+  };
+
+  // Decaying low-harmonic thud (even if tail stays > 40% but < 60%)
+  const amps = [0.22, 0.11, 0.08, 0.05];
+  amps.forEach((amp, idx) => {
+    const res = gate.process(createLowThudFrame(amp, idx * FRAME_SAMPLES), 0, false);
+    assert.ok(gate.getDiagnostics().midBandRatio < 0.12);
+    assert.equal(res.voiced, false, `low-harmonic thud frame ${idx} must not be voiced`);
+    assert.equal(res.passed, false, `low-harmonic thud frame ${idx} must not pass`);
+  });
+});
+
+test('4-frame envelope check rejects voiced-harmonic thud falling below 60% of first voiced rms on all later frames', () => {
+  const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
+  // 50% decay (0.20 -> 0.10 -> 0.08 -> 0.07): avoids >60% single-frame impulse rule, caught by 4-frame <60% envelope check
+  const amps = [0.20, 0.10, 0.08, 0.07];
+  const results = amps.map((amp, idx) =>
+    gate.process(createHarmonic150HzSpeechFrame(amp, idx * FRAME_SAMPLES), 0, false)
+  );
+  assert.equal(results[0].passed, false);
+  assert.equal(results[1].voiced, false);
+  assert.equal(results[2].voiced, false);
+  assert.equal(results[3].voiced, false);
+  assert.ok(results.every(r => !r.passed), 'decaying 4-frame thud must not pass');
+});
+
 test('150 Hz harmonic tone passes in normal mode (3 of 6) and resets after 1200 ms silence', () => {
   const gate = createVoiceGate({ sampleRate: SAMPLE_RATE });
 

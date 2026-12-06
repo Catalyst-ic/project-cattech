@@ -109,7 +109,16 @@ export function isBackchannelOnlyTranscript(text: string): boolean {
   return tokens.every(token => BACKCHANNEL_TOKEN_RE.test(token));
 }
 
+export function hasLatinOrDevanagariLetters(text: string): boolean {
+  const stripped = text
+    .replace(/(?:<|\[|\{|\(|＜)[^>\}\)\]＞\n]{0,60}(?:>|\]|\}|\)|＞)/g, ' ')
+    .trim();
+  if (!stripped) return false;
+  return /[\p{Script=Latin}\p{Script=Devanagari}]/u.test(stripped);
+}
+
 export function isImmediateInterruptTranscript(text: string): boolean {
+  if (!hasLatinOrDevanagariLetters(text)) return false;
   if (isBackchannelOnlyTranscript(text)) return false;
   if (IMMEDIATE_INTERRUPT_KEYWORD_RE.test(text)) return true;
 

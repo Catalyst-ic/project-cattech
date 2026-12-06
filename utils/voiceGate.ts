@@ -20,6 +20,7 @@ export interface VoiceGateDiagnostics {
   expectedEcho: number;
   coupling: number;
   speechBandRatio: number;
+  midBandRatio: number;
   spectralFlatness: number;
   pitchCorrelation: number;
 }
@@ -44,12 +45,16 @@ const DEFAULT_COUPLING = 0.12;
 const MIN_COUPLING = 0.02;
 const MAX_COUPLING = 0.6;
 const SPEECH_MIN_HZ = 100;
+const MID_BAND_MIN_HZ = 500;
 const SPEECH_MAX_HZ = 3400;
 const TOTAL_BAND_MIN_HZ = 80;
 const TOTAL_BAND_MAX_HZ = 8000;
 const PITCH_MIN_HZ = 80;
 const PITCH_MAX_HZ = 400;
 const MAX_VOICED_CREST_FACTOR = 6;
+const MIN_MID_BAND_RATIO = 0.12;
+const ENVELOPE_WINDOW_FRAMES = 4;
+const ENVELOPE_DECAY_RATIO = 0.6;
 const PASS_HANGOVER_RESET_MS = 1200;
 const DIAGNOSTIC_LOG_INTERVAL_MS = 400;
 
@@ -158,6 +163,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
   let coupling = initialCoupling;
   let passed = false;
   let recentVoiced: boolean[] = [];
+  let recentEnvelope: Array<{ rms: number; candidateVoiced: boolean }> = [];
   let consecutiveQualifiedLoudFrames = 0;
   let lastVoicedAtMs: number | null = null;
   let prevRms = 0;
@@ -176,6 +182,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
     expectedEcho: 0,
     coupling,
     speechBandRatio: 0,
+    midBandRatio: 0,
     spectralFlatness: 1,
     pitchCorrelation: 0,
   };
@@ -183,6 +190,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
   const resetWindow = () => {
     passed = false;
     recentVoiced = [];
+    recentEnvelope = [];
     consecutiveQualifiedLoudFrames = 0;
     lastVoicedAtMs = null;
   };
@@ -206,6 +214,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       expectedEcho: 0,
       coupling,
       speechBandRatio: 0,
+      midBandRatio: 0,
       spectralFlatness: 1,
       pitchCorrelation: 0,
     };
@@ -267,8 +276,10 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
     const shouldInspectDiagnostics = isSpeakingOrMusic && rms > noiseFloor * 1.5;
 
     let speechBandRatio = 0;
+    let midBandRatio = 0;
     let spectralFlatness = 1;
     let pitchCorrelation = 0;
+    let candidateVoiced = false;
     let voiced = false;
 
     if (rms > 1e-5 && (rms >= rmsThreshold || shouldInspectDiagnostics)) {
@@ -288,6 +299,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       const halfBins = fftSize >> 1;
       let totalBandEnergy = 0;
       let speechEnergy = 0;
+      let midBandEnergy = 0;
       let speechBinCount = 0;
       let speechLogSum = 0;
       const eps = 1e-18;
@@ -303,17 +315,26 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
           speechEnergy += power;
           speechBinCount++;
           speechLogSum += Math.log(power + eps);
+          if (freq >= MID_BAND_MIN_HZ) {
+            midBandEnergy += power;
+          }
         }
       }
 
       speechBandRatio = totalBandEnergy > 0 ? speechEnergy / totalBandEnergy : 0;
+      midBandRatio = speechEnergy > 0 ? midBandEnergy / speechEnergy : 0;
       if (speechBinCount > 0 && speechEnergy > 0) {
         const geomMean = Math.exp(speechLogSum / speechBinCount);
         const arithMean = speechEnergy / speechBinCount;
         spectralFlatness = Math.min(1, geomMean / (arithMean + eps));
       }
 
-      if ((speechBandRatio >= 0.5 && crestFactor <= MAX_VOICED_CREST_FACTOR) || shouldInspectDiagnostics) {
+      if (
+        (speechBandRatio >= 0.5 &&
+          midBandRatio >= MIN_MID_BAND_RATIO &&
+          crestFactor <= MAX_VOICED_CREST_FACTOR) ||
+        shouldInspectDiagnostics
+      ) {
         pitchCorrelation = computeNormalizedAutocorrelationPeak(centered, sampleRate);
       }
 
@@ -323,20 +344,51 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
         crestFactor > 0 &&
         crestFactor <= MAX_VOICED_CREST_FACTOR &&
         speechBandRatio >= 0.5 &&
+        midBandRatio >= MIN_MID_BAND_RATIO &&
         spectralFlatness <= 0.5 &&
         pitchCorrelation >= 0.3
       ) {
-        voiced = true;
+        candidateVoiced = true;
       }
     }
 
+    recentEnvelope.push({ rms, candidateVoiced });
+    if (recentEnvelope.length > ENVELOPE_WINDOW_FRAMES) {
+      recentEnvelope.shift();
+    }
+
+    let envelopeRejected = false;
+    const firstVoicedIdx = recentEnvelope.findIndex((entry) => entry.candidateVoiced);
+    if (firstVoicedIdx >= 0 && firstVoicedIdx < recentEnvelope.length - 1) {
+      const peakVoicedRms = recentEnvelope[firstVoicedIdx].rms;
+      const isPeakHighest = recentEnvelope.every(
+        (entry, idx) => idx === firstVoicedIdx || entry.rms <= peakVoicedRms
+      );
+      if (isPeakHighest) {
+        let allLaterDecayed = true;
+        for (let idx = firstVoicedIdx + 1; idx < recentEnvelope.length; idx++) {
+          if (recentEnvelope[idx].rms >= peakVoicedRms * ENVELOPE_DECAY_RATIO) {
+            allLaterDecayed = false;
+            break;
+          }
+        }
+        if (allLaterDecayed) {
+          envelopeRejected = true;
+        }
+      }
+    }
+
+    voiced = candidateVoiced && !envelopeRejected;
+
     const isQualifiedLoudVoice =
       !isImpulseDecay &&
+      !envelopeRejected &&
       rms > 1e-5 &&
       rms >= rmsThreshold * 3 &&
       crestFactor > 0 &&
       crestFactor <= MAX_VOICED_CREST_FACTOR &&
       speechBandRatio >= 0.5 &&
+      midBandRatio >= MIN_MID_BAND_RATIO &&
       pitchCorrelation >= 0.3;
 
     if (isImpulseDecay) {
@@ -351,6 +403,14 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       recentVoiced.push(voiced);
       if (recentVoiced.length > 8) {
         recentVoiced.shift();
+      }
+
+      if (envelopeRejected && firstVoicedIdx >= 0) {
+        const laterFramesCount = recentEnvelope.length - 1 - firstVoicedIdx;
+        const maxClear = Math.min(laterFramesCount, recentVoiced.length);
+        for (let offset = 0; offset < maxClear; offset++) {
+          recentVoiced[recentVoiced.length - 1 - offset] = false;
+        }
       }
 
       if (voiced || consecutiveQualifiedLoudFrames >= 3) {
@@ -409,6 +469,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
         rmsThreshold,
         crestFactor,
         speechBandRatio,
+        midBandRatio,
         spectralFlatness,
         pitchCorrelation,
         voiced,
@@ -430,6 +491,7 @@ export function createVoiceGate(options: VoiceGateOptions = {}): VoiceGate {
       expectedEcho,
       coupling,
       speechBandRatio,
+      midBandRatio,
       spectralFlatness,
       pitchCorrelation,
     };
