@@ -7,6 +7,8 @@ import {
 } from './sileroVad';
 import {
   createSpeechDecision,
+  MUSIC_NOISE_FLOOR_MAX,
+  MUSIC_VOICE_V2,
   PRE_ROLL_MAX_MS,
   VOICE_DEBUG_HISTORY_LIMIT,
   type SpeechDecisionContext,
@@ -458,3 +460,243 @@ test('__voiceDebug retains up to 200 recent decisions', () => {
   assert.ok(dbg);
   assert.equal(dbg.decisions.length, VOICE_DEBUG_HISTORY_LIMIT);
 });
+
+test('echo-blocked frames are excluded from preRollFrames and 1.3s thinking pause does not prematurely end turn', () => {
+  let prob = 0.88;
+  const dec = createSpeechDecision({ getSpeechProb: () => prob });
+
+  // Echo frames while Cattech is finishing a question must NOT enter pre-roll
+  let t = 0;
+  for (let i = 0; i < 10; i++) {
+    dec.processFrame(
+      makeFrame(0.06, 900 + i),
+      makeCtx(t, { rms: 0.06, cattechSpeaking: true, echoAllowed: false })
+    );
+    t += FRAME_MS;
+  }
+
+  // User begins reading question -> turn starts, pre-roll contains only non-echo frames
+  let flushed: Float32Array[] = [];
+  for (let i = 0; i < 12; i++) {
+    const res = dec.processFrame(
+      makeFrame(0.05, 100 + i),
+      makeCtx(t, { rms: 0.05 })
+    );
+    if (res.justAcceptedTurn) {
+      flushed = res.preRollFrames;
+    }
+    t += FRAME_MS;
+  }
+  assert.ok(flushed.length > 0);
+  assert.equal(flushed.some((f) => f[0] >= 900), false, 'echo-blocked frames must not leak into pre-roll');
+
+  // 1.3s pause while reading/thinking stays in hangover without ending turn prematurely
+  prob = 0.05;
+  let endedTooEarly = false;
+  const pauseFrames = Math.floor(1300 / FRAME_MS);
+  for (let i = 0; i < pauseFrames; i++) {
+    const res = dec.processFrame(makeFrame(0.002), makeCtx(t, { rms: 0.002 }));
+    if (res.justEndedTurn) endedTooEarly = true;
+    t += FRAME_MS;
+  }
+  assert.equal(endedTooEarly, false, '1.3s pause must not end active turn prematurely');
+});
+
+test('MUSIC_VOICE_V2 is exported true and music mode rejects steady song, caps noiseFloor at 0.012, and accepts user voice quickly', () => {
+  assert.equal(MUSIC_VOICE_V2, true);
+
+  let prob = 0.25;
+  const dec = createSpeechDecision({ getSpeechProb: () => prob });
+  let t = 0;
+
+  // Steady song at RMS 0.04 with low-to-high prob must never start a turn and noiseFloor must stay <= 0.012
+  for (let i = 0; i < 60; i++) {
+    prob = i % 2 === 0 ? 0.2 : 0.72;
+    const res = dec.processFrame(
+      makeFrame(0.04),
+      makeCtx(t, {
+        rms: 0.04,
+        musicActive: true,
+        echoAllowed: true,
+        duckGain: 1,
+        musicBaselineRms: 0.04,
+        musicWarmup: false,
+      })
+    );
+    assert.equal(res.passed, false);
+    assert.equal(res.justAcceptedTurn, false);
+    assert.ok(
+      res.diagnostics.noiseFloor <= MUSIC_NOISE_FLOOR_MAX,
+      `noiseFloor ${res.diagnostics.noiseFloor} exceeded ${MUSIC_NOISE_FLOOR_MAX}`
+    );
+    t += FRAME_MS;
+  }
+
+  // Song + user voice (RMS rising to 0.07, prob 0.8) is accepted within ~400 ms
+  prob = 0.8;
+  const voiceStartMs = t;
+  let acceptedAtOffsetMs = -1;
+  for (let i = 0; i < 15; i++) {
+    const res = dec.processFrame(
+      makeFrame(0.07),
+      makeCtx(t, {
+        rms: 0.07,
+        musicActive: true,
+        echoAllowed: true,
+        duckGain: 1,
+        musicBaselineRms: 0.04,
+        musicWarmup: false,
+      })
+    );
+    if (res.justAcceptedTurn && acceptedAtOffsetMs < 0) {
+      acceptedAtOffsetMs = t - voiceStartMs;
+    }
+    t += FRAME_MS;
+  }
+  assert.ok(
+    acceptedAtOffsetMs >= 0 && acceptedAtOffsetMs <= 400,
+    `expected voice acceptance within 400 ms, got ${acceptedAtOffsetMs} ms`
+  );
+});
+
+test('with duckGain=0.2 user voice in music mode is accepted even at lower RMS/prob (0.62) and faster than unducked margin', () => {
+  const dec = createSpeechDecision({ getSpeechProb: () => 0.62 });
+  let t = 0;
+  let acceptStep = -1;
+
+  // Unducked (duckGain=1): onset prob is 0.70 and margin is 1.35 * 0.04 = 0.054 -> prob 0.62 / rms 0.025 rejected
+  const unduckedRes = dec.processFrame(
+    makeFrame(0.025),
+    makeCtx(t, {
+      rms: 0.025,
+      musicActive: true,
+      echoAllowed: true,
+      duckGain: 1,
+      musicBaselineRms: 0.04,
+      musicWarmup: false,
+    })
+  );
+  assert.equal(unduckedRes.isSpeech, false);
+  t += FRAME_MS;
+
+  // Ducked (duckGain=0.2): onset prob drops to 0.60 and margin drops to max(0.02, 1.35 * 0.04 * 0.2) = 0.02
+  const startDuckedMs = t;
+  let duckedAcceptedOffsetMs = -1;
+  for (let i = 0; i < 14; i++) {
+    const res = dec.processFrame(
+      makeFrame(0.07),
+      makeCtx(t, {
+        rms: 0.07,
+        musicActive: true,
+        echoAllowed: true,
+        duckGain: 0.2,
+        musicBaselineRms: 0.04,
+        musicWarmup: false,
+      })
+    );
+    if (res.justAcceptedTurn && duckedAcceptedOffsetMs < 0) {
+      acceptStep = i;
+      duckedAcceptedOffsetMs = t - startDuckedMs;
+    }
+    t += FRAME_MS;
+  }
+
+  assert.ok(acceptStep >= 0 && acceptStep <= 10, `expected quick accept step, got ${acceptStep}`);
+  assert.ok(duckedAcceptedOffsetMs >= 0 && duckedAcceptedOffsetMs <= 350);
+
+  // Explicit speed comparison: voice ramping from 0.035/0.64 -> 0.07/0.80 accepts strictly faster when duckGain=0.2
+  const rampSchedule = [
+    { rms: 0.035, prob: 0.64 },
+    { rms: 0.04, prob: 0.66 },
+    { rms: 0.045, prob: 0.68 },
+    { rms: 0.05, prob: 0.72 },
+    ...Array.from({ length: 14 }, () => ({ rms: 0.07, prob: 0.8 })),
+  ];
+  const runRamp = (duckGain: number) => {
+    let curProb = 0;
+    const ctrl = createSpeechDecision({ getSpeechProb: () => curProb });
+    for (let i = 0; i < rampSchedule.length; i++) {
+      curProb = rampSchedule[i].prob;
+      const r = ctrl.processFrame(
+        makeFrame(rampSchedule[i].rms),
+        makeCtx(i * FRAME_MS, {
+          rms: rampSchedule[i].rms,
+          musicActive: true,
+          echoAllowed: true,
+          duckGain,
+          musicBaselineRms: 0.04,
+          musicWarmup: false,
+        })
+      );
+      if (r.justAcceptedTurn) return i;
+    }
+    return -1;
+  };
+  const unduckedStep = runRamp(1);
+  const duckedStep = runRamp(0.2);
+  assert.ok(duckedStep >= 0 && unduckedStep >= 0);
+  assert.ok(
+    duckedStep < unduckedStep,
+    `expected ducked accept step (${duckedStep}) < unducked accept step (${unduckedStep})`
+  );
+});
+
+test('musicWarmup returns music_strict and never starts a turn even for loud high-prob audio', () => {
+  const dec = createSpeechDecision({ getSpeechProb: () => 0.95 });
+  let t = 0;
+  for (let i = 0; i < 25; i++) {
+    const res = dec.processFrame(
+      makeFrame(0.08),
+      makeCtx(t, {
+        rms: 0.08,
+        musicActive: true,
+        echoAllowed: true,
+        duckGain: 1,
+        musicBaselineRms: 0.04,
+        musicWarmup: true,
+      })
+    );
+    assert.equal(res.isSpeech, false);
+    assert.equal(res.passed, false);
+    assert.equal(res.justAcceptedTurn, false);
+    assert.equal(res.reason, 'music_strict');
+    assert.equal(res.diagnostics.musicWarmup, true);
+    t += FRAME_MS;
+  }
+});
+
+test('with musicVoiceV2=false old music behavior is unchanged (1.6x margin and upward noiseFloor adaptation)', () => {
+  let prob = 0.2;
+  const dec = createSpeechDecision({
+    getSpeechProb: () => prob,
+    musicVoiceV2: false,
+  });
+
+  // In v1, low-prob steady 0.02 music (<= 6 * 0.004 initial noiseFloor) adapts noiseFloor above 0.012
+  let t = 0;
+  for (let i = 0; i < 200; i++) {
+    dec.processFrame(
+      makeFrame(0.02),
+      makeCtx(t, {
+        rms: 0.02,
+        musicActive: true,
+        echoAllowed: true,
+        duckGain: 0.2,
+        musicBaselineRms: 0.04,
+        musicWarmup: true, // ignored in v1
+      })
+    );
+    t += FRAME_MS;
+  }
+  assert.ok(dec.getDiagnostics().noiseFloor > MUSIC_NOISE_FLOOR_MAX);
+
+  // In v1, onset requires 0.75 prob so 0.72 fails as low_prob even with loud rms
+  prob = 0.72;
+  const v1ProbRes = dec.processFrame(
+    makeFrame(0.1),
+    makeCtx(t, { rms: 0.1, musicActive: true, echoAllowed: true, duckGain: 0.2 })
+  );
+  assert.equal(v1ProbRes.isSpeech, false);
+  assert.equal(v1ProbRes.reason, 'low_prob');
+});
+

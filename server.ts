@@ -452,6 +452,7 @@ RESPONSE OPTIMIZATION & LATENCY
 - **NEVER** vocalize, read aloud, echo, or output \`<no speech>\`, \`no speech\`, "No speech detected", "I didn't hear anything", "I couldn't hear you", or any bracketed/angle-bracketed tag.
 - **NEVER** speak aloud or narrate internal reasoning, stage directions, or silence decisions (such as "To maintain natural conversational flow, no further response is needed", "no response is needed", or "I will stay silent until the user speaks"). When choosing to stay silent, output literally nothing (ZERO audio, ZERO text, ZERO tool calls).
 - Do NOT speak on your own, greet unprompted, or initiate speech mode unless the user actually spoke intelligible words or sent an explicit command. Simply wait silently.
+- **TEST / QUIZ QUESTIONS (WAIT FOR USER CHOICE):** When quizzing the user, preparing for a test, or going through multiple-choice questions, **WAIT PATIENTLY** until the user clearly states their chosen option or explicitly asks you for the answer. **NEVER** say "Correct!", judge a choice, or reveal the answer while the user is silent, pausing to think, or still reading the question/options.
 
 ════════════════════════════════════════════════════════════════════════════════
 EMOTION TIMING & NATURAL FLOW (CRITICAL)
@@ -1064,6 +1065,8 @@ async function startServer() {
     let setupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let missedHeartbeats = 0;
     let lastAudioInputTime = Date.now();
+    let isModelTurnActive = false;
+    let isUserAudioStreaming = false;
     let latestUserInputText = "";
     let latestAiOutputText = "";
     let storedSetupPayload: { memory: string; recentConversation: string; reconnectInstruction: string } | null = null;
@@ -1116,12 +1119,13 @@ async function startServer() {
       sendJson(clientWs, { type: "heartbeat" });
     }, 15000);
 
-    // Active 3-second keepalive timer: if no mic audio has been sent for 4+ seconds,
-    // send a 100ms silent PCM audio frame to Google Live API so Google never closes on silence
+    // Idle keepalive timer: only if neither user nor AI has been active for 20+ seconds,
+    // send a single 100ms silent PCM frame so Google Live API does not drop on ~30-60s idle timeout,
+    // without interfering with normal thinking/reading pauses during Q&A.
     const upstreamKeepaliveTimer = setInterval(() => {
-      if (!isClosing && upstreamOpen && activeSession) {
+      if (!isClosing && upstreamOpen && activeSession && !isModelTurnActive && !isUserAudioStreaming) {
         const now = Date.now();
-        if (now - lastAudioInputTime >= 4000) {
+        if (now - lastAudioInputTime >= 20000) {
           lastAudioInputTime = now;
           try {
             activeSession.sendRealtimeInput({
@@ -1135,7 +1139,7 @@ async function startServer() {
           }
         }
       }
-    }, 3000);
+    }, 5000);
 
     clientWs.on("pong", () => {
       missedHeartbeats = 0;
@@ -1156,6 +1160,7 @@ async function startServer() {
       try {
         if (msg.type === "audio" && typeof msg.data === "string" && msg.data.length > 0) {
           lastAudioInputTime = Date.now();
+          isUserAudioStreaming = true;
           session.sendRealtimeInput({
             audio: {
               data: msg.data,
@@ -1163,6 +1168,7 @@ async function startServer() {
             },
           });
         } else if (msg.type === "video" && typeof msg.data === "string" && msg.data.length > 0) {
+          lastAudioInputTime = Date.now();
           session.sendRealtimeInput({
             video: {
               data: msg.data,
@@ -1170,10 +1176,14 @@ async function startServer() {
             },
           });
         } else if (msg.type === "audioStreamEnd") {
+          lastAudioInputTime = Date.now();
+          isUserAudioStreaming = false;
           session.sendRealtimeInput({
             audioStreamEnd: true,
           });
         } else if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim()) {
+          lastAudioInputTime = Date.now();
+          isUserAudioStreaming = false;
           latestUserInputText = msg.text.trim();
           session.sendClientContent({
             turns: [{ role: "user", parts: [{ text: msg.text }] }],
@@ -1273,10 +1283,10 @@ async function startServer() {
             },
             realtimeInputConfig: {
               automaticActivityDetection: {
-                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
                 endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-                prefixPaddingMs: 100,
-                silenceDurationMs: 700,
+                prefixPaddingMs: 300,
+                silenceDurationMs: 1800,
               },
             },
             systemInstruction,
@@ -1285,6 +1295,9 @@ async function startServer() {
           callbacks: {
             onopen: () => {
               upstreamOpen = true;
+              isModelTurnActive = false;
+              isUserAudioStreaming = false;
+              lastAudioInputTime = Date.now();
               console.log(`[GeminiLiveServer] Connected to Gemini Live API${isRenewal ? " (session renewed with full context)" : ""}`);
               flushPendingUpstreamMessages();
             },
@@ -1324,6 +1337,8 @@ async function startServer() {
               if (!content) return;
 
               if (content.modelTurn?.parts?.length) {
+                isModelTurnActive = true;
+                lastAudioInputTime = Date.now();
                 for (const part of content.modelTurn.parts) {
                   if ((part as { thought?: boolean }).thought) {
                     continue;
@@ -1338,6 +1353,7 @@ async function startServer() {
               }
 
               if (content.inputTranscription?.text) {
+                lastAudioInputTime = Date.now();
                 latestUserInputText = (latestUserInputText + " " + content.inputTranscription.text).trim();
                 sendJson(clientWs, {
                   type: "inputTranscript",
@@ -1346,6 +1362,8 @@ async function startServer() {
               }
 
               if (content.outputTranscription?.text) {
+                isModelTurnActive = true;
+                lastAudioInputTime = Date.now();
                 latestAiOutputText = (latestAiOutputText + " " + content.outputTranscription.text).trim();
                 sendJson(clientWs, {
                   type: "outputTranscript",
@@ -1354,10 +1372,15 @@ async function startServer() {
               }
 
               if (content.interrupted) {
+                isModelTurnActive = false;
+                lastAudioInputTime = Date.now();
                 sendJson(clientWs, { type: "interrupted" });
               }
 
               if (content.turnComplete) {
+                isModelTurnActive = false;
+                isUserAudioStreaming = false;
+                lastAudioInputTime = Date.now();
                 // Keep rolling conversation context synchronized on server
                 if (storedSetupPayload) {
                   const timestamp = new Date().toLocaleTimeString();
@@ -1403,6 +1426,8 @@ async function startServer() {
             },
             onclose: (ev: any) => {
               upstreamOpen = false;
+              isModelTurnActive = false;
+              isUserAudioStreaming = false;
               const closeCode = ev?.code ?? 1000;
               const closeReason = ev?.reason ?? "";
               console.log(

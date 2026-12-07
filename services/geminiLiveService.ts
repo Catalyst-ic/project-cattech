@@ -148,7 +148,7 @@ interface ServiceConfig {
     onModelText?: (text: string) => void;
     onFaceUpdate: (emotion: EmoEmotion, config: DynamicFaceConfig) => void;
     onInterrupted: (source?: 'server' | 'suppressed') => void;
-    onTurnComplete: () => void;
+    onTurnComplete: (info?: { isToolOnlySubTurn?: boolean }) => void;
     onConnected?: () => void;
     onDisconnected?: (reason?: string) => void;
     onError?: (message: string) => void;
@@ -723,12 +723,16 @@ export class GeminiLiveService {
         if (sanitizedTurn) return sanitizedTurn;
         const rawTurn = this.currentTurnTranscript.trim();
         if (rawTurn) {
-            if (isMetaInstructionNarration(rawTurn)) return "";
+            if (isMetaInstructionNarration(rawTurn) || isConfirmedNoSpeechTurnText(rawTurn) || isStandaloneNoSpeechOutput(rawTurn)) {
+                return "";
+            }
             return rawTurn;
         }
         const lastAi = this.lastAIResponse.trim();
         if (lastAi && lastAi !== "[AI responded - audio output generated]") {
-            if (isMetaInstructionNarration(lastAi)) return "";
+            if (isMetaInstructionNarration(lastAi) || isConfirmedNoSpeechTurnText(lastAi) || isStandaloneNoSpeechOutput(lastAi)) {
+                return "";
+            }
             return sanitizeTranscriptChunk(lastAi).trim() || lastAi;
         }
         return "";
@@ -1722,7 +1726,7 @@ export class GeminiLiveService {
 
         if (data.type === "interrupted") {
             this.flushUserChatLog();
-            const interruptedAiText = this.resolveModelChatText();
+            const interruptedAiText = this.suppressNonSpeechTurn ? "" : this.resolveModelChatText();
             if (interruptedAiText) {
                 this.logChatLine("cattech", interruptedAiText, true);
             }
@@ -1751,9 +1755,9 @@ export class GeminiLiveService {
                 const wasSuppressedDuplicate = this.suppressDuplicateTurn;
                 const wasSuppressedNonSpeech = this.suppressNonSpeechTurn;
                 const hadAudioOrText = this.hasAudioStartedInTurn || this.hasSpeechOrTextInTurn;
-                const suppressedAiText = this.resolveModelChatText();
+                const suppressedAiText = wasSuppressedNonSpeech ? "" : this.resolveModelChatText();
                 this.flushUserChatLog();
-                if (suppressedAiText && !(wasSuppressedDuplicate && !hadAudioOrText)) {
+                if (!wasSuppressedNonSpeech && suppressedAiText && !(wasSuppressedDuplicate && !hadAudioOrText)) {
                     this.logChatLine("cattech", suppressedAiText, hadAudioOrText);
                 }
                 this.lastLoggedUserTranscript = "";
@@ -1844,7 +1848,7 @@ export class GeminiLiveService {
                 if (this.isInThinkingState) {
                     this.isInThinkingState = false;
                 }
-                this.config.onTurnComplete();
+                this.config.onTurnComplete({ isToolOnlySubTurn: true });
                 return;
             }
 

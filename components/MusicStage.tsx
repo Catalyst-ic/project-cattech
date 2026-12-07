@@ -54,6 +54,10 @@ interface YTPlayerInstance {
   getCurrentTime: () => number;
   getDuration: () => number;
   seekTo: (seconds: number, allowSeekAhead: boolean) => void;
+  setVolume: (volume: number) => void;
+  getVolume: () => number;
+  mute?: () => void;
+  unMute?: () => void;
   setPlaybackQuality?: (suggestedQuality: string) => void;
   destroy: () => void;
 }
@@ -171,6 +175,7 @@ function formatTime(seconds: number): string {
 interface MusicStageProps {
   musicState: MusicState;
   volume?: number;
+  duckGain?: number;
   isSpeaking?: boolean;
   isQueueOpen?: boolean;
   onPlaybackError: () => void;
@@ -187,8 +192,13 @@ interface MusicStageProps {
   onToggleVideoFullscreen?: (fullscreen: boolean) => void;
 }
 
+const DUCK_STEP_MS = 30;
+const DUCK_ATTACK_MS = 120;
+const DUCK_RELEASE_RAMP_MS = 500;
+
 export const MusicStage: React.FC<MusicStageProps> = ({
   musicState,
+  duckGain = 1,
   isQueueOpen = false,
   onPlaybackError,
   onTrackEnded,
@@ -233,6 +243,20 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   const triedVideoIdsRef = useRef<Set<string>>(new Set());
   const isCancelledRef = useRef(false);
 
+  const clampedDuckGain =
+    typeof duckGain === 'number' && Number.isFinite(duckGain)
+      ? Math.max(0, Math.min(1, duckGain))
+      : 1;
+  const duckGainRef = useRef<number>(clampedDuckGain);
+  duckGainRef.current = clampedDuckGain;
+  const baseVolumeRef = useRef<number>(100);
+  const hasReadBaseVolumeRef = useRef<boolean>(false);
+  const currentAppliedVolumeRef = useRef<number | null>(null);
+  const volumeRampTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const volumeVerifyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const volumeUnsupportedRef = useRef<boolean>(false);
+  const volumeSupportCheckedRef = useRef<boolean>(false);
+
   const [playbackStatus, setPlaybackStatus] = useState<'idle' | 'loading' | 'playing' | 'paused' | 'error'>('idle');
   const [showLoadingBadge, setShowLoadingBadge] = useState(false);
   const [showTapToPlay, setShowTapToPlay] = useState(false);
@@ -273,6 +297,156 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   const isVideoFullscreenRef = useRef(Boolean(isVideoFullscreen));
   isVideoFullscreenRef.current = Boolean(isVideoFullscreen);
 
+  const clearVolumeTimers = () => {
+    if (volumeRampTimerRef.current) {
+      clearInterval(volumeRampTimerRef.current);
+      volumeRampTimerRef.current = null;
+    }
+    if (volumeVerifyTimerRef.current) {
+      clearTimeout(volumeVerifyTimerRef.current);
+      volumeVerifyTimerRef.current = null;
+    }
+  };
+
+  const computeTargetPlayerVolume = (gain: number): number => {
+    const safeGain = Number.isFinite(gain) ? Math.max(0, Math.min(1, gain)) : 1;
+    return Math.round(Math.max(0, Math.min(100, baseVolumeRef.current * safeGain)));
+  };
+
+  const safeReadBaseVolume = (player: YTPlayerInstance | null) => {
+    if (!player || hasReadBaseVolumeRef.current) return;
+    let initialVol = 100;
+    try {
+      const v = player.getVolume?.();
+      if (typeof v === 'number' && Number.isFinite(v) && v >= 0 && v <= 100) {
+        initialVol = v;
+      }
+    } catch {
+      initialVol = 100;
+    }
+    baseVolumeRef.current = initialVol;
+    hasReadBaseVolumeRef.current = true;
+    currentAppliedVolumeRef.current = initialVol;
+  };
+
+  const scheduleVolumeSupportCheck = (
+    player: YTPlayerInstance,
+    baselineBeforeChange: number,
+    expectedTarget: number,
+    delayMs: number
+  ) => {
+    if (volumeSupportCheckedRef.current || Math.abs(expectedTarget - baselineBeforeChange) < 5) {
+      return;
+    }
+    if (volumeVerifyTimerRef.current) {
+      clearTimeout(volumeVerifyTimerRef.current);
+      volumeVerifyTimerRef.current = null;
+    }
+    volumeVerifyTimerRef.current = setTimeout(() => {
+      volumeVerifyTimerRef.current = null;
+      volumeSupportCheckedRef.current = true;
+      if (playerRef.current !== player || !playerReadyRef.current) return;
+      try {
+        const readBack = player.getVolume?.();
+        if (typeof readBack === 'number' && Number.isFinite(readBack)) {
+          if (Math.abs(readBack - baselineBeforeChange) < 1) {
+            volumeUnsupportedRef.current = true;
+            clearVolumeTimers();
+          }
+        }
+      } catch {
+        volumeUnsupportedRef.current = true;
+        clearVolumeTimers();
+      }
+    }, delayMs);
+  };
+
+  const applyCurrentDuckVolumeImmediate = (player: YTPlayerInstance | null) => {
+    if (!player || !playerReadyRef.current || volumeUnsupportedRef.current) return;
+    const target = computeTargetPlayerVolume(duckGainRef.current);
+    const prevVol = currentAppliedVolumeRef.current ?? baseVolumeRef.current;
+    try {
+      player.setVolume?.(target);
+      currentAppliedVolumeRef.current = target;
+      scheduleVolumeSupportCheck(player, prevVol, target, 150);
+    } catch {
+      // Ignore YT volume errors
+    }
+  };
+
+  const rampPlayerVolumeToGain = (player: YTPlayerInstance | null, nextGain: number) => {
+    if (!player || !playerReadyRef.current || volumeUnsupportedRef.current) return;
+    if (volumeRampTimerRef.current) {
+      clearInterval(volumeRampTimerRef.current);
+      volumeRampTimerRef.current = null;
+    }
+    let startVol = currentAppliedVolumeRef.current;
+    if (startVol === null) {
+      try {
+        const cur = player.getVolume?.();
+        startVol =
+          typeof cur === 'number' && Number.isFinite(cur) && cur >= 0 && cur <= 100
+            ? cur
+            : baseVolumeRef.current;
+      } catch {
+        startVol = baseVolumeRef.current;
+      }
+    }
+    const targetVol = computeTargetPlayerVolume(nextGain);
+    if (startVol === targetVol) {
+      try {
+        player.setVolume?.(targetVol);
+        currentAppliedVolumeRef.current = targetVol;
+      } catch {
+        // Ignore YT volume errors
+      }
+      return;
+    }
+
+    const durationMs = targetVol < startVol ? DUCK_ATTACK_MS : DUCK_RELEASE_RAMP_MS;
+    const totalSteps = Math.max(1, Math.round(durationMs / DUCK_STEP_MS));
+    scheduleVolumeSupportCheck(player, startVol, targetVol, durationMs + 60);
+
+    let step = 0;
+    volumeRampTimerRef.current = setInterval(() => {
+      if (playerRef.current !== player || !playerReadyRef.current || volumeUnsupportedRef.current) {
+        if (volumeRampTimerRef.current) {
+          clearInterval(volumeRampTimerRef.current);
+          volumeRampTimerRef.current = null;
+        }
+        return;
+      }
+      step += 1;
+      const progress = Math.min(1, step / totalSteps);
+      const nextVol = Math.round(startVol! + (targetVol - startVol!) * progress);
+      try {
+        player.setVolume?.(nextVol);
+        currentAppliedVolumeRef.current = nextVol;
+      } catch {
+        // Ignore YT volume errors
+      }
+      if (step >= totalSteps) {
+        if (volumeRampTimerRef.current) {
+          clearInterval(volumeRampTimerRef.current);
+          volumeRampTimerRef.current = null;
+        }
+      }
+    }, DUCK_STEP_MS);
+  };
+
+  const restoreBaseVolume = (player: YTPlayerInstance | null) => {
+    clearVolumeTimers();
+    if (!player || !playerReadyRef.current || volumeUnsupportedRef.current || !hasReadBaseVolumeRef.current) {
+      return;
+    }
+    try {
+      player.setVolume?.(baseVolumeRef.current);
+      currentAppliedVolumeRef.current = baseVolumeRef.current;
+    } catch {
+      // Ignore YT restore errors
+    }
+  };
+
   const applyPreferredQuality = (player: YTPlayerInstance | null) => {
     if (!player?.setPlaybackQuality) return;
     try {
@@ -287,6 +461,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   };
 
   const destroyPlayerInstance = () => {
+    restoreBaseVolume(playerRef.current);
     isInitializingPlayerRef.current = false;
     playerReadyRef.current = false;
     hasLoadedVideoRef.current = false;
@@ -330,6 +505,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
           startSeconds: latestStartOffsetRef.current || 0,
           ...(isVideoFullscreenRef.current ? {} : { suggestedQuality: 'small' }),
         });
+        applyCurrentDuckVolumeImmediate(player);
         return true;
       } catch {
         // Fall through to recreate player if loadVideoById fails
@@ -394,6 +570,8 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             if (isCancelledRef.current) return;
             playerReadyRef.current = true;
             isInitializingPlayerRef.current = false;
+            safeReadBaseVolume(player);
+            applyCurrentDuckVolumeImmediate(player);
             applyPreferredQuality(player);
             const targetVideoId = latestVideoIdRef.current;
             const targetOffset = latestStartOffsetRef.current || 0;
@@ -406,11 +584,16 @@ export const MusicStage: React.FC<MusicStageProps> = ({
               loadedStartOffsetRef.current = targetOffset;
               hasLoadedVideoRef.current = true;
               setPlaybackStatus('loading');
-              player.loadVideoById({
-                videoId: targetVideoId,
-                startSeconds: targetOffset,
-                ...(isVideoFullscreenRef.current ? {} : { suggestedQuality: 'medium' }),
-              });
+              try {
+                player.loadVideoById({
+                  videoId: targetVideoId,
+                  startSeconds: targetOffset,
+                  ...(isVideoFullscreenRef.current ? {} : { suggestedQuality: 'medium' }),
+                });
+              } catch {
+                // Ignore loadVideoById error
+              }
+              applyCurrentDuckVolumeImmediate(player);
               return;
             }
 
@@ -448,6 +631,9 @@ export const MusicStage: React.FC<MusicStageProps> = ({
               setShowLoadingBadge(false);
               setPlaybackStatus('playing');
               applyPreferredQuality(player);
+              if (duckGainRef.current < 1) {
+                applyCurrentDuckVolumeImmediate(player);
+              }
             } else if (event.data === pausedState) {
               setShowTapToPlay(false);
               setShowLoadingBadge(false);
@@ -648,6 +834,11 @@ export const MusicStage: React.FC<MusicStageProps> = ({
       bufferingCountRef.current = 0;
       triedVideoIdsRef.current.clear();
       destroyPlayerInstance();
+      baseVolumeRef.current = 100;
+      hasReadBaseVolumeRef.current = false;
+      currentAppliedVolumeRef.current = null;
+      volumeUnsupportedRef.current = false;
+      volumeSupportCheckedRef.current = false;
       return;
     }
     isCancelledRef.current = false;
@@ -655,8 +846,19 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     return () => {
       isCancelledRef.current = true;
       destroyPlayerInstance();
+      baseVolumeRef.current = 100;
+      hasReadBaseVolumeRef.current = false;
+      currentAppliedVolumeRef.current = null;
+      volumeUnsupportedRef.current = false;
+      volumeSupportCheckedRef.current = false;
     };
   }, [isActive]);
+
+  // Smoothly ramp player volume whenever duckGain changes while music is active
+  useEffect(() => {
+    if (!isActive || !playerRef.current || !playerReadyRef.current) return;
+    rampPlayerVolumeToGain(playerRef.current, clampedDuckGain);
+  }, [isActive, clampedDuckGain]);
 
   // Create YT.Player only once a real videoId exists, or swap tracks in-place with loadVideoById
   useEffect(() => {
@@ -708,11 +910,16 @@ export const MusicStage: React.FC<MusicStageProps> = ({
       setCurrentTimeSec(startOffset || 0);
       setPlayerDurationSec(durationSec || 0);
       applyPreferredQuality(playerRef.current);
-      playerRef.current.loadVideoById({
-        videoId,
-        startSeconds: startOffset || 0,
-        ...(isVideoFullscreenRef.current ? {} : { suggestedQuality: 'medium' }),
-      });
+      try {
+        playerRef.current.loadVideoById({
+          videoId,
+          startSeconds: startOffset || 0,
+          ...(isVideoFullscreenRef.current ? {} : { suggestedQuality: 'medium' }),
+        });
+      } catch {
+        // Ignore loadVideoById error
+      }
+      applyCurrentDuckVolumeImmediate(playerRef.current);
     } else if (!playerRef.current && !isInitializingPlayerRef.current) {
       triedVideoIdsRef.current = new Set([videoId]);
       hasPlayedCurrentRef.current = false;

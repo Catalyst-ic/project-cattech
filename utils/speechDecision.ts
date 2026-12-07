@@ -7,8 +7,11 @@ export const VOICE_DEBUG = false;
 export const VOICE_DEBUG_LOG_INTERVAL_MS = 500;
 export const VOICE_DEBUG_HISTORY_LIMIT = 200;
 
+export const MUSIC_VOICE_V2 = true;
 export const PROB_ONSET_NORMAL = 0.60;
-export const PROB_ONSET_GATED = 0.75; // when musicActive || cattechSpeaking
+export const PROB_ONSET_GATED = 0.75; // when musicActive (v1) || cattechSpeaking
+export const PROB_ONSET_MUSIC_DUCKED = 0.60;
+export const PROB_ONSET_MUSIC_UNDUCKED = 0.70;
 export const PROB_SUSTAIN = 0.35;
 
 export const TURN_START_WINDOW_FRAMES = 14;
@@ -22,7 +25,7 @@ export const PRE_ROLL_MAX_MS = 1000;
 export const MIN_REAL_TURN_MS = 350;
 export const SHORT_TURN_EXCEPTION_MS = 200;
 export const QUESTION_EXCEPTION_WINDOW_MS = 8000;
-export const TURN_HANGOVER_MS = 1200;
+export const TURN_HANGOVER_MS = 1500;
 
 export const NOISE_FLOOR_PROB_CUTOFF = 0.30;
 export const NOISE_FLOOR_INITIAL = 0.004;
@@ -41,6 +44,9 @@ export const MARGIN_NOISE_FLOOR_MULT = 2.5;
 export const MARGIN_BG_SPEECH_MULT = 2.2;
 export const MARGIN_HYSTERESIS_RATIO = 0.60;
 export const MARGIN_MUSIC_MULT = 1.6;
+export const MUSIC_NOISE_FLOOR_MAX = 0.012;
+export const MUSIC_MIN_ABS_RMS = 0.02;
+export const MUSIC_BASELINE_MULT = 1.35;
 
 export type SpeechRejectReason =
   | 'accepted'
@@ -63,6 +69,9 @@ export interface SpeechDecisionContext {
   fallbackNonVoiceSpectrum?: boolean;
   questionAskedAtMs?: number | null;
   frameDurationMs?: number;
+  duckGain?: number;
+  musicBaselineRms?: number;
+  musicWarmup?: boolean;
 }
 
 export interface SpeechDecisionDiagnostics {
@@ -80,6 +89,9 @@ export interface SpeechDecisionDiagnostics {
   musicActive: boolean;
   cattechSpeaking: boolean;
   echoAllowed: boolean;
+  duckGain: number;
+  musicBaselineRms: number;
+  musicWarmup: boolean;
   nowMs: number;
 }
 
@@ -106,6 +118,7 @@ export interface CreateSpeechDecisionOptions {
   hangoverMs?: number;
   initialNoiseFloor?: number;
   debug?: boolean;
+  musicVoiceV2?: boolean;
 }
 
 export interface SpeechDecisionController {
@@ -144,6 +157,7 @@ export function createSpeechDecision(
     Math.min(NOISE_FLOOR_MAX, options.initialNoiseFloor ?? NOISE_FLOOR_INITIAL)
   );
   const getSpeechProb: SpeechProbProvider = options.getSpeechProb ?? (() => null);
+  const musicVoiceV2 = options.musicVoiceV2 ?? MUSIC_VOICE_V2;
 
   let noiseFloor = initialNoiseFloor;
   let backgroundSpeechLevel = BG_SPEECH_INITIAL;
@@ -176,6 +190,9 @@ export function createSpeechDecision(
     musicActive: false,
     cattechSpeaking: false,
     echoAllowed: true,
+    duckGain: 1,
+    musicBaselineRms: 0,
+    musicWarmup: false,
     nowMs: 0,
   };
 
@@ -230,6 +247,9 @@ export function createSpeechDecision(
       musicActive: false,
       cattechSpeaking: false,
       echoAllowed: true,
+      duckGain: 1,
+      musicBaselineRms: 0,
+      musicWarmup: false,
       nowMs: 0,
     };
     if (typeof globalThis !== 'undefined' && (globalThis as any).__voiceDebug) {
@@ -265,6 +285,19 @@ export function createSpeechDecision(
         ? Math.max(0, Math.min(1, rawProb))
         : null;
 
+    const musicV2Active = Boolean(ctx.musicActive && musicVoiceV2);
+    const safeDuckGain =
+      typeof ctx.duckGain === 'number' && Number.isFinite(ctx.duckGain)
+        ? Math.max(0, Math.min(1, ctx.duckGain))
+        : 1;
+    const safeMusicBaseline =
+      typeof ctx.musicBaselineRms === 'number' &&
+      Number.isFinite(ctx.musicBaselineRms) &&
+      ctx.musicBaselineRms >= 0
+        ? ctx.musicBaselineRms
+        : 0;
+    const inMusicWarmup = musicV2Active && Boolean(ctx.musicWarmup);
+
     // 1. Decay backgroundSpeechLevel over ~6s when no new background speech refreshes it.
     if (dtMs > 0 && backgroundSpeechLevel > 0) {
       backgroundSpeechLevel *= Math.exp(-dtMs / BG_SPEECH_DECAY_TAU_MS);
@@ -272,8 +305,15 @@ export function createSpeechDecision(
     }
 
     // 2. Neural probability hysteresis (or fallback when model unavailable).
-    const onsetProbThreshold =
-      ctx.musicActive || ctx.cattechSpeaking ? PROB_ONSET_GATED : PROB_ONSET_NORMAL;
+    const onsetProbThreshold = musicV2Active
+      ? ctx.cattechSpeaking
+        ? PROB_ONSET_GATED
+        : safeDuckGain < 0.5
+          ? PROB_ONSET_MUSIC_DUCKED
+          : PROB_ONSET_MUSIC_UNDUCKED
+      : ctx.musicActive || ctx.cattechSpeaking
+        ? PROB_ONSET_GATED
+        : PROB_ONSET_NORMAL;
 
     let isModelSpeech = false;
     if (speechProb !== null) {
@@ -294,6 +334,10 @@ export function createSpeechDecision(
     }
 
     // 3. Foreground margin calculation (Rule d).
+    if (musicV2Active && noiseFloor > MUSIC_NOISE_FLOOR_MAX) {
+      noiseFloor = MUSIC_NOISE_FLOOR_MAX;
+    }
+
     const staticMargin = Math.max(
       MARGIN_MIN_ABS_RMS,
       MARGIN_NOISE_FLOOR_MULT * noiseFloor
@@ -302,7 +346,14 @@ export function createSpeechDecision(
       staticMargin,
       MARGIN_BG_SPEECH_MULT * backgroundSpeechLevel
     );
-    const requiredMargin = ctx.musicActive ? baseMargin * MARGIN_MUSIC_MULT : baseMargin;
+    const requiredMargin = musicV2Active
+      ? Math.max(
+          MUSIC_MIN_ABS_RMS,
+          MUSIC_BASELINE_MULT * safeMusicBaseline * safeDuckGain
+        )
+      : ctx.musicActive
+        ? baseMargin * MARGIN_MUSIC_MULT
+        : baseMargin;
     const baseEffectiveMargin = turnAccepted ? baseMargin * MARGIN_HYSTERESIS_RATIO : baseMargin;
     const effectiveMargin = turnAccepted
       ? requiredMargin * MARGIN_HYSTERESIS_RATIO
@@ -311,14 +362,29 @@ export function createSpeechDecision(
     const passesMargin = frameRms >= effectiveMargin;
 
     // 4. Update adaptive noiseFloor when model says non-speech (< 0.3), ignoring loud transients.
+    //    In music mode (v2), skip upward updates and never let noiseFloor exceed 0.012.
     if (
       (speechProb !== null && speechProb < NOISE_FLOOR_PROB_CUTOFF) ||
       (speechProb === null && !isModelSpeech)
     ) {
       if (!turnAccepted && frameRms <= noiseFloor * 6) {
-        const alpha = frameRms < noiseFloor ? NOISE_FLOOR_ALPHA_DOWN : NOISE_FLOOR_ALPHA_UP;
-        const nextFloor = noiseFloor * (1 - alpha) + frameRms * alpha;
-        noiseFloor = Math.max(NOISE_FLOOR_MIN, Math.min(NOISE_FLOOR_MAX, nextFloor));
+        if (musicV2Active) {
+          if (frameRms < noiseFloor) {
+            const nextFloor =
+              noiseFloor * (1 - NOISE_FLOOR_ALPHA_DOWN) +
+              frameRms * NOISE_FLOOR_ALPHA_DOWN;
+            noiseFloor = Math.max(
+              NOISE_FLOOR_MIN,
+              Math.min(MUSIC_NOISE_FLOOR_MAX, nextFloor)
+            );
+          } else {
+            noiseFloor = Math.min(MUSIC_NOISE_FLOOR_MAX, noiseFloor);
+          }
+        } else {
+          const alpha = frameRms < noiseFloor ? NOISE_FLOOR_ALPHA_DOWN : NOISE_FLOOR_ALPHA_UP;
+          const nextFloor = noiseFloor * (1 - alpha) + frameRms * alpha;
+          noiseFloor = Math.max(NOISE_FLOOR_MIN, Math.min(NOISE_FLOOR_MAX, nextFloor));
+        }
       }
     }
 
@@ -330,6 +396,7 @@ export function createSpeechDecision(
     //    (below staticMargin or within 1.25x of current backgroundSpeechLevel) so normal/louder
     //    foreground speech cannot trigger a self-amplifying 2.2x lockout ratchet.
     if (
+      !musicV2Active &&
       !turnAccepted &&
       isModelSpeech &&
       echoAllowed &&
@@ -344,13 +411,17 @@ export function createSpeechDecision(
     // 7. Determine frame qualification & reject reason.
     let frameQualified = false;
     let frameRejectReason: SpeechRejectReason = 'accepted';
-    if (!isModelSpeech) {
+    if (inMusicWarmup && !turnAccepted) {
+      frameRejectReason = 'music_strict';
+    } else if (!isModelSpeech) {
       frameRejectReason = 'low_prob';
     } else if (!echoAllowed) {
       frameRejectReason = 'echo';
     } else if (!passesMargin) {
       frameRejectReason =
-        ctx.musicActive && frameRms >= baseEffectiveMargin ? 'music_strict' : 'below_margin';
+        musicV2Active || (ctx.musicActive && frameRms >= baseEffectiveMargin)
+          ? 'music_strict'
+          : 'below_margin';
     } else {
       frameQualified = true;
     }
@@ -372,7 +443,9 @@ export function createSpeechDecision(
     let finalReason: SpeechRejectReason = frameRejectReason;
 
     if (!turnAccepted) {
-      pushPreRoll(frame, frameDurationMs);
+      if (echoAllowed) {
+        pushPreRoll(frame, frameDurationMs);
+      }
 
       recentQualified.push(frameQualified);
       if (recentQualified.length > TURN_START_WINDOW_FRAMES) {
@@ -402,7 +475,11 @@ export function createSpeechDecision(
         ? SHORT_EXCEPTION_MIN_SPEECH_MS
         : TURN_START_MIN_SPEECH_MS;
 
-      if (
+      if (inMusicWarmup) {
+        preTurnSpeechMs = 0;
+        consecutiveNonQualified = 0;
+        finalReason = 'music_strict';
+      } else if (
         frameQualified &&
         voicedInWindow >= startMinFrames &&
         preTurnSpeechMs >= startMinMs
@@ -470,6 +547,9 @@ export function createSpeechDecision(
       musicActive: Boolean(ctx.musicActive),
       cattechSpeaking: Boolean(ctx.cattechSpeaking),
       echoAllowed,
+      duckGain: safeDuckGain,
+      musicBaselineRms: safeMusicBaseline,
+      musicWarmup: inMusicWarmup,
       nowMs,
     };
     lastDiagnostics = diagnostics;
@@ -484,6 +564,9 @@ export function createSpeechDecision(
         latest: diagnostics,
         noiseFloor,
         backgroundSpeechLevel,
+        duckGain: safeDuckGain,
+        musicBaselineRms: safeMusicBaseline,
+        musicWarmup: inMusicWarmup,
       };
     }
 
@@ -498,6 +581,9 @@ export function createSpeechDecision(
         noiseFloor: Number(noiseFloor.toFixed(5)),
         backgroundSpeechLevel: Number(backgroundSpeechLevel.toFixed(5)),
         requiredMargin: Number(requiredMargin.toFixed(5)),
+        duckGain: Number(safeDuckGain.toFixed(3)),
+        musicBaselineRms: Number(safeMusicBaseline.toFixed(5)),
+        musicWarmup: inMusicWarmup,
         state,
         rejectReason: finalReason,
       });

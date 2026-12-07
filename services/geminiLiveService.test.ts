@@ -486,5 +486,196 @@ test("handleServerMessage suppresses meta-narration silence commentary from capt
   }
 });
 
+test("handleServerMessage marks intermediate tool-only sub-turns in onTurnComplete before spoken follow-up", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+
+  let service: GeminiLiveService | null = null;
+  try {
+    const turnCompleteEvents: Array<{ isToolOnlySubTurn?: boolean } | undefined> = [];
+    const emittedCaptions: string[] = [];
+    let audioChunkCount = 0;
+
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {
+          audioChunkCount += 1;
+        },
+        onFaceUpdate: () => {},
+        onInterrupted: () => {},
+        onTurnComplete: (info) => {
+          turnCompleteEvents.push(info);
+        },
+        onModelText: (t) => emittedCaptions.push(t),
+      }
+    );
+
+    const handle = (service as unknown as {
+      handleServerMessage: (data: unknown) => Promise<void>;
+    }).handleServerMessage.bind(service);
+
+    // Sub-turn 1: model updates face first and closes tool sub-turn before speaking
+    await handle({
+      type: "toolCall",
+      functionCalls: [{ id: "fc-face-1", name: "update_face", args: { emotion: "happy" } }],
+    });
+    await handle({ type: "turnComplete" });
+
+    assert.equal(turnCompleteEvents.length, 1);
+    assert.deepEqual(turnCompleteEvents[0], { isToolOnlySubTurn: true });
+
+    // Sub-turn 2: spoken follow-up turn arrives and completes normally
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "outputTranscript", text: "Hey there! How can I help?" });
+    await handle({ type: "turnComplete" });
+
+    assert.equal(audioChunkCount, 1);
+    assert.equal(emittedCaptions[emittedCaptions.length - 1], "Hey there! How can I help?");
+    assert.equal(turnCompleteEvents.length, 2);
+    assert.equal(turnCompleteEvents[1]?.isToolOnlySubTurn, undefined);
+  } finally {
+    service?.disconnect();
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+test("handleServerMessage does not suppress prompted Turn 2 starting with short Turn 1 phrase after user audio", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+
+  let service: GeminiLiveService | null = null;
+  try {
+    const emittedCaptions: string[] = [];
+    let interruptedCount = 0;
+    let audioChunkCount = 0;
+
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {
+          audioChunkCount += 1;
+        },
+        onFaceUpdate: () => {},
+        onInterrupted: () => {
+          interruptedCount += 1;
+        },
+        onTurnComplete: () => {},
+        onModelText: (t) => emittedCaptions.push(t),
+      }
+    );
+
+    const svcInternal = service as unknown as {
+      websocket: { readyState: number; bufferedAmount: number; send: (s: string) => void };
+      isConnected: boolean;
+      hasSentSetup: boolean;
+      handleServerMessage: (data: unknown) => Promise<void>;
+    };
+    svcInternal.websocket = { readyState: 1, bufferedAmount: 0, send: () => {} };
+    svcInternal.isConnected = true;
+    svcInternal.hasSentSetup = true;
+
+    const handle = svcInternal.handleServerMessage.bind(service);
+
+    // Turn 1: short acknowledgment reply
+    await handle({ type: "inputTranscript", text: "Can you help me?" });
+    await handle({ type: "outputTranscript", text: "Sure!" });
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "turnComplete" });
+    assert.equal(audioChunkCount, 1);
+
+    // User sends Turn 2 audio before inputTranscript arrives
+    service.sendAudioChunk(new Float32Array(512));
+
+    // Turn 2 opens with the same word "Sure!" followed by a full answer
+    await handle({ type: "outputTranscript", text: "Sure! Here is how you solve that problem." });
+    await handle({ type: "audio", data: btoa("\x03\x00\x04\x00") });
+    await handle({ type: "turnComplete" });
+
+    assert.equal(interruptedCount, 0, "must not false-suppress a prompted reply after short Turn 1");
+    assert.equal(audioChunkCount, 2);
+    assert.equal(
+      emittedCaptions[emittedCaptions.length - 1],
+      "Sure! Here is how you solve that problem."
+    );
+  } finally {
+    service?.disconnect();
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+test("handleServerMessage never logs suppressed <no speech> turns to [chat]", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+  const origConsoleLog = console.log;
+  const chatLogs: string[] = [];
+  console.log = (...args: unknown[]) => {
+    const line = args.map((a) => String(a)).join(" ");
+    if (line.includes("[chat]")) chatLogs.push(line);
+  };
+
+  let service: GeminiLiveService | null = null;
+  try {
+    const emittedCaptions: string[] = [];
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {},
+        onFaceUpdate: () => {},
+        onInterrupted: () => {},
+        onTurnComplete: () => {},
+        onModelText: (t) => emittedCaptions.push(t),
+      }
+    );
+
+    const handle = (service as unknown as {
+      handleServerMessage: (data: unknown) => Promise<void>;
+    }).handleServerMessage.bind(service);
+
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "outputTranscript", text: "<no speech>" });
+    await handle({ type: "turnComplete" });
+
+    assert.deepEqual(chatLogs, [], "<no speech> must never appear in [chat] logs");
+    assert.ok(!emittedCaptions.some((c) => c.includes("no speech")));
+  } finally {
+    service?.disconnect();
+    console.log = origConsoleLog;
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+
+
 
 

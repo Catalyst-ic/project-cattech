@@ -38,16 +38,19 @@ import {
 import {
   createSpeechDecision,
   MIN_REAL_TURN_MS,
+  MUSIC_VOICE_V2,
   QUESTION_EXCEPTION_WINDOW_MS,
   SHORT_TURN_EXCEPTION_MS,
   TURN_HANGOVER_MS,
 } from './utils/speechDecision';
+import { createMusicDucker } from './utils/musicDuck';
 import {
   buildFalseInterruptContinueInstruction,
   buildInterruptedRetryInstruction,
   CONTINUE_DEDUPE_WINDOW_MS,
   getLastPlayedWords,
   INTERRUPT_RETRY_WINDOW_MS,
+  shouldCancelSoftInterruptOnTurnComplete,
   shouldRetryConfirmedInterrupt,
   SUPPRESS_FAILSAFE_MS,
   type AudioTimelineSnapshot,
@@ -247,6 +250,12 @@ const App: React.FC = () => {
   const musicCurrentQueryRef = useRef<string | undefined>(undefined);
   const musicSearchEpochRef = useRef<number>(0);
   const activeTrackMetaRef = useRef<{ queryKey: string; mode: 'original' | 'karaoke'; videoId?: string; title?: string; artist?: string } | null>(null);
+  const [musicDuckGain, setMusicDuckGain] = useState<number>(1);
+  const musicDuckerRef = useRef(createMusicDucker());
+  const musicDuckGainRef = useRef<number>(1);
+  const musicBaselineRmsRef = useRef<number>(0);
+  const musicWarmupRef = useRef<boolean>(false);
+  const musicActivePrevForDuckRef = useRef<boolean>(false);
   const voiceConfigRef = useRef<VoiceConfig>(voiceConfig);
   const isAISpeakingRef = useRef<boolean>(false);
   const prevSpeakingLoggedRef = useRef<boolean>(false);
@@ -557,6 +566,17 @@ const App: React.FC = () => {
   // Autonomous Motion Ref
   const autoMoveTimeoutRef = useRef<any>(null);
 
+  const resetMusicDucking = useCallback(() => {
+    musicDuckerRef.current.reset();
+    musicBaselineRmsRef.current = 0;
+    musicWarmupRef.current = false;
+    musicActivePrevForDuckRef.current = false;
+    if (musicDuckGainRef.current !== 1) {
+      musicDuckGainRef.current = 1;
+      setMusicDuckGain(1);
+    }
+  }, []);
+
   useEffect(() => {
     voiceConfigRef.current = voiceConfig;
   }, [voiceConfig]);
@@ -574,13 +594,14 @@ const App: React.FC = () => {
       speechDecisionRef.current.resetWindow();
       latestNeuralProbRef.current = null;
       voiceGateRef.current.resetWindow();
+      resetMusicDucking();
       clearSuppressInterruptedTurn('voice_gate_reset');
       setEmoState(prev => {
         if (!prev.isListening && !prev.isThinking && prev.volumeLevel === 0) return prev;
         return { ...prev, isListening: false, isThinking: false, volumeLevel: 0 };
       });
     }
-  }, [clearSuppressInterruptedTurn, isMicMuted]);
+  }, [clearSuppressInterruptedTurn, isMicMuted, resetMusicDucking]);
 
   useEffect(() => {
     if (!error) return;
@@ -595,11 +616,15 @@ const App: React.FC = () => {
   }, [enableCamera]);
 
   useEffect(() => {
-    musicActiveRef.current = emoState.musicState?.isActive || false;
+    const nextMusicActive = emoState.musicState?.isActive || false;
+    musicActiveRef.current = nextMusicActive;
+    if (!nextMusicActive) {
+      resetMusicDucking();
+    }
     if (emoState.musicState?.mode) {
       musicModeRef.current = emoState.musicState.mode;
     }
-  }, [emoState.musicState?.isActive, emoState.musicState?.mode]);
+  }, [emoState.musicState?.isActive, emoState.musicState?.mode, resetMusicDucking]);
 
   useEffect(() => {
     latestFaceRef.current = { emotion: emoState.emotion, dynamicConfig: emoState.dynamicConfig };
@@ -1954,17 +1979,8 @@ const App: React.FC = () => {
     gatePassedPrevRef.current = false;
     if (isStreamingAudioTurnRef.current) {
       isStreamingAudioTurnRef.current = false;
-      const questionRecent =
-        lastQuestionAskedAtRef.current !== null &&
-        Date.now() - lastQuestionAskedAtRef.current <= QUESTION_EXCEPTION_WINDOW_MS;
-      const minRealTurnMs =
-        turnHadCattechSpeakingRef.current || questionRecent
-          ? SHORT_TURN_EXCEPTION_MS
-          : MIN_REAL_TURN_MS;
-      if (voicedMsInTurnRef.current >= minRealTurnMs) {
-        geminiServiceRef.current?.completeAudioTurn();
-        clearSuppressInterruptedTurn('complete_audio_turn');
-      }
+      geminiServiceRef.current?.completeAudioTurn();
+      clearSuppressInterruptedTurn('complete_audio_turn');
     }
     clearSuppressInterruptedTurn('voice_gate_reset');
     voicedMsInTurnRef.current = 0;
@@ -2032,10 +2048,28 @@ const App: React.FC = () => {
       }
       pendingInterruptTimerRef.current = setTimeout(() => {
         pendingInterruptTimerRef.current = null;
+        if (!pendingInterruptRef.current) return;
+        if (isUserSpeakingRef.current || gatePassedPrevRef.current) {
+          const now = Date.now();
+          const pauseElapsed =
+            pendingInterruptStartedAtRef.current > 0
+              ? now - pendingInterruptStartedAtRef.current
+              : 0;
+          const voicedRecently =
+            lastGateVoicedAtRef.current > pendingInterruptStartedAtRef.current &&
+            now - lastGateVoicedAtRef.current <= 350;
+          if (pauseElapsed >= 700 && voicedRecently) {
+            console.log('[softInterrupt] Confirming via continued user speech');
+            confirmSoftInterrupt();
+            return;
+          }
+          rescheduleSoftInterruptTimeout(450);
+          return;
+        }
         cancelSoftInterrupt();
       }, delayMs);
     },
-    [cancelSoftInterrupt]
+    [cancelSoftInterrupt, confirmSoftInterrupt]
   );
 
   const armGateStayConfirmTimer = useCallback(() => {
@@ -2394,6 +2428,7 @@ const App: React.FC = () => {
     } else {
       activeTrackMetaRef.current = null;
       musicActiveRef.current = false;
+      resetMusicDucking();
       closeQueuePanel();
       setEmoState(prev => ({
         ...prev,
@@ -2412,7 +2447,7 @@ const App: React.FC = () => {
       resumeRestingFaceAfterMusic();
       return { status: 'not_found' };
     }
-  }, [closeQueuePanel, prefetchUpcomingQueue, resetFaceToNeutralForMusic, resumeRestingFaceAfterMusic]);
+  }, [closeQueuePanel, prefetchUpcomingQueue, resetFaceToNeutralForMusic, resetMusicDucking, resumeRestingFaceAfterMusic]);
 
   const advanceQueue = useCallback(() => {
     if (musicQueueRef.current.length > 0) {
@@ -2435,6 +2470,7 @@ const App: React.FC = () => {
     musicSearchEpochRef.current += 1;
     activeTrackMetaRef.current = null;
     musicActiveRef.current = false;
+    resetMusicDucking();
     musicCurrentQueryRef.current = undefined;
     closeQueuePanel();
     setEmoState(prev => ({
@@ -2448,7 +2484,7 @@ const App: React.FC = () => {
     }));
     resumeRestingFaceAfterMusic();
     geminiServiceRef.current?.sendText("(System: The queue finished. Say one short cheerful line.)");
-  }, [closeQueuePanel, openQueuePanelFor8s, playTrackFromQuery, resetFaceToNeutralForMusic, resumeRestingFaceAfterMusic]);
+  }, [closeQueuePanel, openQueuePanelFor8s, playTrackFromQuery, resetFaceToNeutralForMusic, resetMusicDucking, resumeRestingFaceAfterMusic]);
 
   const getNowPlayingTitle = useCallback((): string | null => {
     return activeTrackMetaRef.current?.title || musicCurrentQueryRef.current || null;
@@ -2576,6 +2612,7 @@ const App: React.FC = () => {
     activeTrackMetaRef.current = null;
     musicCurrentQueryRef.current = undefined;
     musicActiveRef.current = false;
+    resetMusicDucking();
     closeQueuePanel();
     setEmoState(prev => ({
       ...prev,
@@ -2593,7 +2630,7 @@ const App: React.FC = () => {
       const phrase = phrases[Math.floor(Math.random() * phrases.length)];
       geminiServiceRef.current.sendText(`(System: Playback failed. Say EXACTLY: "${phrase}" then wait for instructions.)`);
     }
-  }, [advanceQueue, closeQueuePanel, resumeRestingFaceAfterMusic, stopAudioPlayback]);
+  }, [advanceQueue, closeQueuePanel, resetMusicDucking, resumeRestingFaceAfterMusic, stopAudioPlayback]);
 
   const handleTrackEnded = useCallback(() => {
     advanceQueue();
@@ -2607,6 +2644,7 @@ const App: React.FC = () => {
     musicHistoryRef.current = [];
     musicCurrentQueryRef.current = undefined;
     musicActiveRef.current = false;
+    resetMusicDucking();
     closeQueuePanel();
     setEmoState(prev => ({
       ...prev,
@@ -2617,7 +2655,7 @@ const App: React.FC = () => {
     if (geminiServiceRef.current) {
       geminiServiceRef.current.sendText("(System: User clicked STOP MUSIC. Immediately stop singing and exit music mode.)");
     }
-  }, [closeQueuePanel, resumeRestingFaceAfterMusic, stopAudioPlayback]);
+  }, [closeQueuePanel, resetMusicDucking, resumeRestingFaceAfterMusic, stopAudioPlayback]);
 
   const startSession = async () => {
     if (isSessionStartingOrActiveRef.current || emoState.isConnected || isConnecting) return;
@@ -2636,6 +2674,7 @@ const App: React.FC = () => {
       frameChunkerRef.current.reset();
       sileroVadRef.current.reset();
       speechDecisionRef.current.reset();
+      resetMusicDucking();
       latestNeuralProbRef.current = null;
       vadQueuedFramesRef.current = 0;
       vadQueueRef.current = Promise.resolve();
@@ -2798,22 +2837,14 @@ const App: React.FC = () => {
             speechDecisionRef.current.resetWindow();
             latestNeuralProbRef.current = null;
             voiceGateRef.current.resetWindow();
+            resetMusicDucking();
             continuousVoicedStartAtRef.current = 0;
             gateActivePrevRef.current = false;
             gatePassedPrevRef.current = false;
             if (isStreamingAudioTurnRef.current) {
               isStreamingAudioTurnRef.current = false;
-              const questionRecent =
-                lastQuestionAskedAtRef.current !== null &&
-                Date.now() - lastQuestionAskedAtRef.current <= QUESTION_EXCEPTION_WINDOW_MS;
-              const minRealTurnMs =
-                turnHadCattechSpeakingRef.current || questionRecent
-                  ? SHORT_TURN_EXCEPTION_MS
-                  : MIN_REAL_TURN_MS;
-              if (voicedMsInTurnRef.current >= minRealTurnMs) {
-                geminiServiceRef.current?.completeAudioTurn();
-                clearSuppressInterruptedTurn('complete_audio_turn');
-              }
+              geminiServiceRef.current?.completeAudioTurn();
+              clearSuppressInterruptedTurn('complete_audio_turn');
             }
             voicedMsInTurnRef.current = 0;
             turnHadCattechSpeakingRef.current = false;
@@ -2897,6 +2928,15 @@ const App: React.FC = () => {
                   audioSourcesRef.current.length > 0 ||
                   pendingOutputBuffersRef.current.length > 0 ||
                   now < echoCooldownUntilRef.current;
+                const musicV2Active = MUSIC_VOICE_V2 && musicActiveRef.current;
+                if (musicV2Active && !musicActivePrevForDuckRef.current) {
+                  musicWarmupRef.current = true;
+                  musicBaselineRmsRef.current = 0;
+                } else if (!musicV2Active && musicActivePrevForDuckRef.current) {
+                  resetMusicDucking();
+                }
+                musicActivePrevForDuckRef.current = musicV2Active;
+
                 const gateActive = cattechSpeakingOrQueued || musicActiveRef.current;
 
                 if (gateActive && !gateActivePrevRef.current) {
@@ -2907,10 +2947,15 @@ const App: React.FC = () => {
                 gateActivePrevRef.current = gateActive;
 
                 if (isInWarmup) {
+                  const wasStreamingAudioTurn = isStreamingAudioTurnRef.current;
                   speechDecisionRef.current.resetWindow();
                   voicedMsInTurnRef.current = 0;
                   turnHadCattechSpeakingRef.current = false;
                   isStreamingAudioTurnRef.current = false;
+                  if (wasStreamingAudioTurn) {
+                    geminiServiceRef.current?.completeAudioTurn();
+                    clearSuppressInterruptedTurn('complete_audio_turn');
+                  }
                   isUserSpeakingRef.current = false;
                   wasUserSpeakingRef.current = false;
                   continue;
@@ -2939,28 +2984,39 @@ const App: React.FC = () => {
                     (spectrumSnapshot.voiceDominanceRatio < 0.30 &&
                       spectrumSnapshot.speechPeakContrast < 1.30));
 
-                // Echo-coupling check from voiceGate.ts stays active while Cattech audio/music is actively outputting.
+                // Music-only case (Cattech NOT speaking/queued/cooldown and outputLevel <= 0.01):
+                // bypass voiceGate so its noise floor never learns the song.
+                const musicOnlyNoCattechEcho =
+                  musicV2Active &&
+                  !cattechSpeakingOrQueued &&
+                  outputLevelRef.current <= 0.01;
+
+                // Echo-coupling check from voiceGate.ts stays active while Cattech audio is outputting.
                 let echoAllowed = true;
-                const echoRiskActive =
-                  isAISpeakingRef.current ||
-                  audioSourcesRef.current.length > 0 ||
-                  pendingOutputBuffersRef.current.length > 0 ||
-                  musicActiveRef.current ||
-                  outputLevelRef.current > 0.01 ||
-                  now < echoCooldownUntilRef.current - 500;
-                if (gateActive) {
-                  const gateResult = voiceGateRef.current.process(
-                    frame512,
-                    outputLevelRef.current,
-                    musicActiveRef.current,
-                    now
-                  );
-                  echoAllowed = !echoRiskActive || gateResult.voiced || gateResult.passed;
-                  if (gateResult.voiced) {
-                    lastGateVoicedAtRef.current = now;
+                if (musicOnlyNoCattechEcho) {
+                  echoAllowed = true;
+                } else {
+                  const echoRiskActive =
+                    isAISpeakingRef.current ||
+                    audioSourcesRef.current.length > 0 ||
+                    pendingOutputBuffersRef.current.length > 0 ||
+                    musicActiveRef.current ||
+                    outputLevelRef.current > 0.01 ||
+                    now < echoCooldownUntilRef.current - 500;
+                  if (gateActive) {
+                    const gateResult = voiceGateRef.current.process(
+                      frame512,
+                      outputLevelRef.current,
+                      musicActiveRef.current,
+                      now
+                    );
+                    echoAllowed = !echoRiskActive || gateResult.voiced || gateResult.passed;
+                    if (gateResult.voiced) {
+                      lastGateVoicedAtRef.current = now;
+                    }
+                  } else if (!isUserSpeakingRef.current) {
+                    voiceGateRef.current.process(frame512, outputLevelRef.current, false, now);
                   }
-                } else if (!isUserSpeakingRef.current) {
-                  voiceGateRef.current.process(frame512, outputLevelRef.current, false, now);
                 }
 
                 const decision = speechDecisionRef.current.processFrame(frame512, {
@@ -2974,8 +3030,28 @@ const App: React.FC = () => {
                   fallbackNonVoiceSpectrum,
                   questionAskedAtMs: lastQuestionAskedAtRef.current,
                   frameDurationMs,
+                  duckGain: musicV2Active ? musicDuckGainRef.current : 1,
+                  musicBaselineRms: musicV2Active ? musicBaselineRmsRef.current : 0,
+                  musicWarmup: musicV2Active ? musicWarmupRef.current : false,
                 });
                 noiseFloorRef.current = decision.diagnostics.noiseFloor;
+
+                if (musicV2Active) {
+                  const duckResult = musicDuckerRef.current.processFrame({
+                    rms: frameRms,
+                    speechProb: decision.speechProb,
+                    nowMs: now,
+                    musicActive: true,
+                    turnActive: decision.passed,
+                    ducked: musicDuckGainRef.current < 1,
+                  });
+                  musicBaselineRmsRef.current = duckResult.musicBaselineRms;
+                  musicWarmupRef.current = duckResult.musicWarmup;
+                  if (duckResult.targetGain !== musicDuckGainRef.current) {
+                    musicDuckGainRef.current = duckResult.targetGain;
+                    setMusicDuckGain(duckResult.targetGain);
+                  }
+                }
 
                 if (decision.justAcceptedTurn) {
                   if (cattechSpeakingOrQueued) {
@@ -3023,6 +3099,7 @@ const App: React.FC = () => {
                     }
                   }
 
+                  pendingContinueAfterPlaybackRef.current = null;
                   isStreamingAudioTurnRef.current = true;
                   isUserSpeakingRef.current = true;
                   wasUserSpeakingRef.current = true;
@@ -3077,7 +3154,8 @@ const App: React.FC = () => {
                   }
 
                   if (decision.justEndedTurn) {
-                    const shouldComplete = decision.isRealTurn;
+                    const wasStreamingAudioTurn = isStreamingAudioTurnRef.current;
+                    const shouldComplete = decision.isRealTurn || wasStreamingAudioTurn;
                     isStreamingAudioTurnRef.current = false;
                     voicedMsInTurnRef.current = 0;
                     turnHadCattechSpeakingRef.current = false;
@@ -3101,7 +3179,12 @@ const App: React.FC = () => {
                       });
                     }
                   } else {
+                    const wasStreamingAudioTurn = isStreamingAudioTurnRef.current;
                     isStreamingAudioTurnRef.current = false;
+                    if (wasStreamingAudioTurn) {
+                      geminiServiceRef.current?.completeAudioTurn();
+                      clearSuppressInterruptedTurn('complete_audio_turn');
+                    }
                     isUserSpeakingRef.current = false;
                     wasUserSpeakingRef.current = false;
                     voicedMsInTurnRef.current = 0;
@@ -3271,6 +3354,9 @@ const App: React.FC = () => {
             return;
           }
           if (trimmedTranscript) {
+            if (!isBackchannelOnlyTranscript(trimmedTranscript)) {
+              pendingContinueAfterPlaybackRef.current = null;
+            }
             if (!latestUtteranceTranscriptRef.current || latestUtteranceFirstTranscriptAtRef.current === null) {
               latestUtteranceFirstTranscriptAtRef.current = Date.now();
             }
@@ -3396,6 +3482,9 @@ const App: React.FC = () => {
               resetQuestionFace();
               setTypedCount(0);
             }
+            if (!pendingInterruptRef.current) {
+              pendingContinueAfterPlaybackRef.current = null;
+            }
             hasRealAiReplyAfterConfirmRef.current = true;
             turnCaptionAppearedRef.current = true;
             if (!turnPlayedAudibleAudioRef.current && !noAudibleAudioCheckTimerRef.current) {
@@ -3458,6 +3547,7 @@ const App: React.FC = () => {
           applyFaceUpdateSmoothly(emotion, config);
         },
         onCommandToolCall: () => {
+          pendingContinueAfterPlaybackRef.current = null;
           if (pendingInterruptRef.current) {
             serverSentReplyOrToolDuringPauseRef.current = true;
             confirmSoftInterrupt({ fromServerReply: true });
@@ -3538,11 +3628,15 @@ const App: React.FC = () => {
           });
           performPlaybackInterrupt();
         },
-        onTurnComplete: () => {
+        onTurnComplete: (info) => {
           const boundaryAt = Date.now();
           if (suppressInterruptedTurnRef.current) {
             lastServerBoundaryAtRef.current = boundaryAt;
             sawServerBoundarySinceSuppressRef.current = true;
+          }
+          if (info?.isToolOnlySubTurn) {
+            clearSuppressInterruptedTurn('turn_complete', { boundaryAt });
+            return;
           }
           const prevTurnAlreadyCompleted = aiTurnCompletedRef.current;
           aiTurnCompletedRef.current = true;
@@ -3555,11 +3649,21 @@ const App: React.FC = () => {
             resetTurnAudioStats();
           }
           if (pendingInterruptRef.current) {
+            const pauseElapsedMs =
+              pendingInterruptStartedAtRef.current > 0
+                ? Date.now() - pendingInterruptStartedAtRef.current
+                : 0;
             if (
-              (serverSentInterruptedDuringPauseRef.current ||
-                (prevTurnAlreadyCompleted && !hasNonBackchannelTranscriptInPauseRef.current)) &&
-              !serverSentReplyOrToolDuringPauseRef.current &&
-              !hasNonBackchannelTranscriptInPauseRef.current
+              shouldCancelSoftInterruptOnTurnComplete({
+                stillSpeaking: isUserSpeakingRef.current || gatePassedPrevRef.current,
+                pauseElapsedMs,
+                backchannelTranscriptDuringPause: backchannelTranscriptDuringPauseRef.current,
+                serverSentInterruptedDuringPause: serverSentInterruptedDuringPauseRef.current,
+                prevTurnAlreadyCompleted,
+                serverSentReplyOrToolDuringPause: serverSentReplyOrToolDuringPauseRef.current,
+                hasNonBackchannelTranscriptInPause: hasNonBackchannelTranscriptInPauseRef.current,
+                sawRealUserTranscriptInPause: sawRealUserTranscriptInPauseRef.current,
+              })
             ) {
               console.log('[softInterrupt] Resuming paused speech (turnComplete with no reply/command)');
               cancelSoftInterrupt();
@@ -3633,6 +3737,7 @@ const App: React.FC = () => {
             musicSearchEpochRef.current += 1;
             activeTrackMetaRef.current = null;
             musicActiveRef.current = false;
+            resetMusicDucking();
             musicQueueRef.current = [];
             musicHistoryRef.current = [];
             musicCurrentQueryRef.current = undefined;
@@ -3984,6 +4089,7 @@ const App: React.FC = () => {
     setIsMicMuted(false);
     musicSearchEpochRef.current += 1;
     musicActiveRef.current = false;
+    resetMusicDucking();
     closeQueuePanel();
     musicModeRef.current = 'original';
     musicQueueRef.current = [];
@@ -4035,6 +4141,7 @@ const App: React.FC = () => {
       <MusicStage
         musicState={emoState.musicState || { isActive: false }}
         volume={emoState.volumeLevel}
+        duckGain={musicDuckGain}
         isSpeaking={emoState.isSpeaking}
         isQueueOpen={isQueueOpen}
         onPlaybackError={handlePlaybackError}

@@ -10,6 +10,7 @@ import {
   INTERRUPT_RETRY_WINDOW_MS,
   isSuppressFailsafeExpired,
   isUnpromptedPostTurnWindow,
+  shouldCancelSoftInterruptOnTurnComplete,
   shouldClearSuppressOnTranscript,
   shouldRetryConfirmedInterrupt,
   SUPPRESS_FAILSAFE_MS,
@@ -316,5 +317,100 @@ test('evaluateDuplicateAiPrefix detects duplicates early and flushes distinct pr
     evaluateDuplicateAiPrefix({ ...lastTurn, hadNewInputAfter: true }, 'Absolutely', now),
     'distinct'
   );
+
+  // When user audio was already sent after a short Turn 1 (<28 chars), do not falsely
+  // suppress a prompted Turn 2 reply that begins with the same acknowledgment phrase.
+  const shortAckTurn = {
+    normalized: "okay, let's check that.",
+    at: now - 400,
+    hadNewInputAfter: false,
+    hadNewAudioAfter: true,
+  };
+  assert.equal(
+    evaluateDuplicateAiPrefix(shortAckTurn, "Okay, let's check that. Here is step one", now),
+    'distinct'
+  );
+  assert.equal(
+    evaluateDuplicateAiPrefix(
+      { normalized: 'sure!', at: now - 400, hadNewInputAfter: false, hadNewAudioAfter: true },
+      'Sure! What would you like to ask?',
+      now
+    ),
+    'distinct'
+  );
+  // Long verbatim repeat (>28 chars) even with audio-only is still caught once >= 28..48 chars match
+  assert.equal(
+    evaluateDuplicateAiPrefix(
+      { ...lastTurn, hadNewAudioAfter: true },
+      'Absolutely! Everyone needs a little time just to relax and',
+      now
+    ),
+    'duplicate'
+  );
 });
+
+test('shouldCancelSoftInterruptOnTurnComplete never cancels while user is speaking or right after interrupted turnComplete', () => {
+  // User just started speaking (elapsed=229ms), server sent interrupted + turnComplete to close Turn 1:
+  // MUST NOT cancel soft interrupt and cut off user mid-sentence.
+  assert.equal(
+    shouldCancelSoftInterruptOnTurnComplete({
+      stillSpeaking: true,
+      pauseElapsedMs: 229,
+      backchannelTranscriptDuringPause: false,
+      serverSentInterruptedDuringPause: true,
+      prevTurnAlreadyCompleted: false,
+      serverSentReplyOrToolDuringPause: false,
+      hasNonBackchannelTranscriptInPause: false,
+      sawRealUserTranscriptInPause: false,
+    }),
+    false
+  );
+
+  // Even if speech just paused for a breath at 229ms before transcript arrives, wait for timeout
+  assert.equal(
+    shouldCancelSoftInterruptOnTurnComplete({
+      stillSpeaking: false,
+      pauseElapsedMs: 229,
+      backchannelTranscriptDuringPause: false,
+      serverSentInterruptedDuringPause: true,
+      prevTurnAlreadyCompleted: false,
+      serverSentReplyOrToolDuringPause: false,
+      hasNonBackchannelTranscriptInPause: false,
+      sawRealUserTranscriptInPause: false,
+    }),
+    false
+  );
+
+  // Confirmed backchannel after user stopped speaking -> allow clean resume
+  assert.equal(
+    shouldCancelSoftInterruptOnTurnComplete({
+      stillSpeaking: false,
+      pauseElapsedMs: 500,
+      backchannelTranscriptDuringPause: true,
+      serverSentInterruptedDuringPause: true,
+      prevTurnAlreadyCompleted: false,
+      serverSentReplyOrToolDuringPause: false,
+      hasNonBackchannelTranscriptInPause: false,
+      sawRealUserTranscriptInPause: false,
+    }),
+    true
+  );
+
+  // Real user transcript or server reply/tool during pause -> never cancel
+  assert.equal(
+    shouldCancelSoftInterruptOnTurnComplete({
+      stillSpeaking: false,
+      pauseElapsedMs: 1400,
+      backchannelTranscriptDuringPause: false,
+      serverSentInterruptedDuringPause: true,
+      prevTurnAlreadyCompleted: false,
+      serverSentReplyOrToolDuringPause: false,
+      hasNonBackchannelTranscriptInPause: true,
+      sawRealUserTranscriptInPause: true,
+    }),
+    false
+  );
+});
+
+
 

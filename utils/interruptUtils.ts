@@ -193,9 +193,13 @@ export function evaluateDuplicateAiPrefix(
   const lastNorm = lastTurn.normalized;
   if (!lastNorm) return 'distinct';
 
+  if (lastTurn.hadNewAudioAfter && lastNorm.length < 28) {
+    return 'distinct';
+  }
+
   const minMatchLen = !lastTurn.hadNewAudioAfter
     ? Math.min(10, Math.max(4, Math.floor(lastNorm.length * 0.6)))
-    : 24;
+    : Math.min(48, Math.max(28, Math.floor(lastNorm.length * 0.75)));
 
   const matchesPrefix =
     lastNorm.startsWith(normalizedPrefix) || normalizedPrefix.startsWith(lastNorm);
@@ -210,4 +214,26 @@ export function evaluateDuplicateAiPrefix(
 
   return 'pending';
 }
+
+export interface SoftInterruptTurnCompleteParams {
+  stillSpeaking: boolean;
+  pauseElapsedMs: number;
+  backchannelTranscriptDuringPause: boolean;
+  serverSentInterruptedDuringPause: boolean;
+  prevTurnAlreadyCompleted: boolean;
+  serverSentReplyOrToolDuringPause: boolean;
+  hasNonBackchannelTranscriptInPause: boolean;
+  sawRealUserTranscriptInPause: boolean;
+}
+
+export function shouldCancelSoftInterruptOnTurnComplete(
+  params: SoftInterruptTurnCompleteParams
+): boolean {
+  if (params.stillSpeaking) return false;
+  if (params.serverSentReplyOrToolDuringPause) return false;
+  if (params.hasNonBackchannelTranscriptInPause || params.sawRealUserTranscriptInPause) return false;
+  if (!params.backchannelTranscriptDuringPause && params.pauseElapsedMs < 1200) return false;
+  return params.serverSentInterruptedDuringPause || params.prevTurnAlreadyCompleted;
+}
+
 
