@@ -4,9 +4,12 @@ import { countWords, isImmediateInterruptTranscript } from './affect';
 import {
   buildFalseInterruptContinueInstruction,
   buildInterruptedRetryInstruction,
+  DUPLICATE_TURN_WINDOW_MS,
+  evaluateDuplicateAiPrefix,
   getLastPlayedWords,
   INTERRUPT_RETRY_WINDOW_MS,
   isSuppressFailsafeExpired,
+  isUnpromptedPostTurnWindow,
   shouldClearSuppressOnTranscript,
   shouldRetryConfirmedInterrupt,
   SUPPRESS_FAILSAFE_MS,
@@ -246,3 +249,72 @@ test('buildInterruptedRetryInstruction formats the exact retry system prompt', (
     '(System: The user interrupted you and said: "play \'starboy\' please". Reply to that now, briefly and naturally. Never output <no speech>.)'
   );
 });
+
+test('isUnpromptedPostTurnWindow only holds audio during recent silent post-turn gap', () => {
+  const now = 100_000;
+  assert.equal(isUnpromptedPostTurnWindow(null, now), false);
+  assert.equal(
+    isUnpromptedPostTurnWindow(
+      { normalized: 'hello world', at: now - 300, hadNewInputAfter: false, hadNewAudioAfter: false },
+      now
+    ),
+    true
+  );
+  assert.equal(
+    isUnpromptedPostTurnWindow(
+      { normalized: 'hello world', at: now - 300, hadNewInputAfter: true, hadNewAudioAfter: false },
+      now
+    ),
+    false
+  );
+  assert.equal(
+    isUnpromptedPostTurnWindow(
+      { normalized: 'hello world', at: now - 300, hadNewInputAfter: false, hadNewAudioAfter: true },
+      now
+    ),
+    false
+  );
+  assert.equal(
+    isUnpromptedPostTurnWindow(
+      {
+        normalized: 'hello world',
+        at: now - DUPLICATE_TURN_WINDOW_MS,
+        hadNewInputAfter: false,
+        hadNewAudioAfter: false,
+      },
+      now
+    ),
+    false
+  );
+});
+
+test('evaluateDuplicateAiPrefix detects duplicates early and flushes distinct prefixes immediately', () => {
+  const now = 50_000;
+  const lastTurn = {
+    normalized: 'absolutely! everyone needs a little time just to relax and enjoy the moment.',
+    at: now - 300,
+    hadNewInputAfter: false,
+    hadNewAudioAfter: false,
+  };
+
+  assert.equal(evaluateDuplicateAiPrefix(lastTurn, 'Ab', now), 'pending');
+  assert.equal(evaluateDuplicateAiPrefix(lastTurn, 'Absolutely', now), 'duplicate');
+  assert.equal(evaluateDuplicateAiPrefix(lastTurn, 'Oh, want', now), 'distinct');
+
+  // Short previous turn scales threshold down so short duplicates are caught too
+  const shortTurn = {
+    normalized: 'sure thing!',
+    at: now - 200,
+    hadNewInputAfter: false,
+    hadNewAudioAfter: false,
+  };
+  assert.equal(evaluateDuplicateAiPrefix(shortTurn, 'Sure th', now), 'duplicate');
+  assert.equal(evaluateDuplicateAiPrefix(shortTurn, 'Wait actually', now), 'distinct');
+
+  // Prompted turn is always distinct
+  assert.equal(
+    evaluateDuplicateAiPrefix({ ...lastTurn, hadNewInputAfter: true }, 'Absolutely', now),
+    'distinct'
+  );
+});
+

@@ -450,6 +450,7 @@ RESPONSE OPTIMIZATION & LATENCY
 - When you were speaking and the user interrupts with words, the next input is meant for you: respond to it even if the audio is short, noisy or partly cut off. Never output \`<no speech>\` or any tag as an answer when words were spoken; if you truly could not understand, say a short "Sorry, say that again?".
 - Stay completely silent (**ZERO audio, ZERO text, ZERO tool calls**) for a filler sound ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else (and they are not directly answering a question you just asked). If there are any words, a question, or a command alongside it, always respond.
 - **NEVER** vocalize, read aloud, echo, or output \`<no speech>\`, \`no speech\`, "No speech detected", "I didn't hear anything", "I couldn't hear you", or any bracketed/angle-bracketed tag.
+- **NEVER** speak aloud or narrate internal reasoning, stage directions, or silence decisions (such as "To maintain natural conversational flow, no further response is needed", "no response is needed", or "I will stay silent until the user speaks"). When choosing to stay silent, output literally nothing (ZERO audio, ZERO text, ZERO tool calls).
 - Do NOT speak on your own, greet unprompted, or initiate speech mode unless the user actually spoke intelligible words or sent an explicit command. Simply wait silently.
 
 ════════════════════════════════════════════════════════════════════════════════
@@ -644,6 +645,9 @@ FINAL REMINDERS
 - Emotional state and voice MUST always feel naturally synchronized.
 `;
 }
+
+// 100ms of 16kHz 16-bit mono PCM silence (1600 samples * 2 bytes = 3200 zero-bytes)
+const SILENT_PCM_16K_KEEPALIVE = Buffer.alloc(1600 * 2).toString("base64");
 
 function sendJson(ws: WebSocket, payload: Record<string, unknown>) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -1059,18 +1063,26 @@ async function startServer() {
     let sentSetupComplete = false;
     let setupFallbackTimer: ReturnType<typeof setTimeout> | null = null;
     let missedHeartbeats = 0;
+    let lastAudioInputTime = Date.now();
+    let latestUserInputText = "";
+    let latestAiOutputText = "";
+    let storedSetupPayload: { memory: string; recentConversation: string; reconnectInstruction: string } | null = null;
     const pendingToolCallIds = new Set<string>();
+    const pendingUpstreamMessages: any[] = [];
+    const maxPendingUpstreamMessages = 64;
 
     const cleanupSession = () => {
       if (isClosing) return;
       isClosing = true;
       upstreamOpen = false;
       clearInterval(heartbeatTimer);
+      clearInterval(upstreamKeepaliveTimer);
       if (setupFallbackTimer) {
         clearTimeout(setupFallbackTimer);
         setupFallbackTimer = null;
       }
       pendingToolCallIds.clear();
+      pendingUpstreamMessages.length = 0;
 
       if (activeSession) {
         try {
@@ -1080,6 +1092,7 @@ async function startServer() {
         }
         activeSession = null;
       }
+      sessionPromise = null;
     };
 
     const heartbeatTimer = setInterval(() => {
@@ -1103,6 +1116,27 @@ async function startServer() {
       sendJson(clientWs, { type: "heartbeat" });
     }, 15000);
 
+    // Active 3-second keepalive timer: if no mic audio has been sent for 4+ seconds,
+    // send a 100ms silent PCM audio frame to Google Live API so Google never closes on silence
+    const upstreamKeepaliveTimer = setInterval(() => {
+      if (!isClosing && upstreamOpen && activeSession) {
+        const now = Date.now();
+        if (now - lastAudioInputTime >= 4000) {
+          lastAudioInputTime = now;
+          try {
+            activeSession.sendRealtimeInput({
+              audio: {
+                data: SILENT_PCM_16K_KEEPALIVE,
+                mimeType: "audio/pcm;rate=16000",
+              },
+            });
+          } catch {
+            // Ignore keepalive send errors
+          }
+        }
+      }
+    }, 3000);
+
     clientWs.on("pong", () => {
       missedHeartbeats = 0;
     });
@@ -1118,252 +1152,10 @@ async function startServer() {
       }
     };
 
-    clientWs.on("message", async (rawData) => {
-      missedHeartbeats = 0;
-      if (isClosing) return;
-
-      let msg: any;
+    const forwardClientMessageToSession = (session: Session, msg: any) => {
       try {
-        msg = JSON.parse(rawData.toString());
-      } catch {
-        return;
-      }
-
-      if (!msg || typeof msg !== "object") {
-        return;
-      }
-
-      if (msg.type === "heartbeatAck") {
-        return;
-      }
-
-      if (msg.type === "setup") {
-        if (sessionPromise) return;
-
-        const apiKey = process.env.GEMINI_API_KEY;
-        if (!apiKey) {
-          sendJson(clientWs, {
-            type: "error",
-            fatal: true,
-            message:
-              "Gemini API key is not configured. Please check your key in the Settings > Secrets panel.",
-          });
-          safeCloseWs(clientWs, 1011, "Missing API key");
-          return;
-        }
-
-        const ai = new GoogleGenAI({
-          apiKey,
-          httpOptions: {
-            apiVersion: "v1beta",
-            headers: {
-              "User-Agent": "aistudio-build",
-            },
-          },
-        });
-
-        const memory = typeof msg.memory === "string" ? msg.memory : "";
-        const recentConversation =
-          typeof msg.recentConversation === "string" ? msg.recentConversation : "";
-        const reconnectInstruction =
-          typeof msg.reconnectInstruction === "string" ? msg.reconnectInstruction : "";
-
-        const systemInstruction = buildSystemInstruction(
-          memory,
-          recentConversation,
-          reconnectInstruction
-        );
-
-        try {
-          sessionPromise = ai.live.connect({
-            model: LIVE_MODEL,
-            config: {
-              responseModalities: [Modality.AUDIO],
-              inputAudioTranscription: {},
-              outputAudioTranscription: {},
-              speechConfig: {
-                voiceConfig: {
-                  prebuiltVoiceConfig: {
-                    voiceName: "Aoede",
-                  },
-                },
-              },
-              realtimeInputConfig: {
-                automaticActivityDetection: {
-                  startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
-                  endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-                  prefixPaddingMs: 100,
-                  silenceDurationMs: 700,
-                },
-              },
-              systemInstruction,
-              tools: [{ functionDeclarations }],
-            },
-            callbacks: {
-              onopen: () => {
-                upstreamOpen = true;
-                console.log("[GeminiLiveServer] Connected to Gemini Live API");
-              },
-              onmessage: (message: LiveServerMessage) => {
-                if (isClosing) return;
-                upstreamOpen = true;
-
-                if (message.setupComplete) {
-                  emitSetupComplete();
-                }
-
-                if (message.toolCallCancellation?.ids?.length) {
-                  for (const id of message.toolCallCancellation.ids) {
-                    if (typeof id === "string") {
-                      pendingToolCallIds.delete(id);
-                    }
-                  }
-                  sendJson(clientWs, {
-                    type: "toolCallCancellation",
-                    ids: message.toolCallCancellation.ids,
-                  });
-                }
-
-                if (message.toolCall?.functionCalls?.length) {
-                  for (const fc of message.toolCall.functionCalls) {
-                    if (typeof fc.id === "string" && fc.id) {
-                      pendingToolCallIds.add(fc.id);
-                    }
-                  }
-                  sendJson(clientWs, {
-                    type: "toolCall",
-                    functionCalls: message.toolCall.functionCalls,
-                  });
-                }
-
-                const content = message.serverContent;
-                if (!content) return;
-
-                if (content.modelTurn?.parts?.length) {
-                  for (const part of content.modelTurn.parts) {
-                    if ((part as { thought?: boolean }).thought) {
-                      continue;
-                    }
-                    if (part.inlineData?.data) {
-                      sendJson(clientWs, {
-                        type: "audio",
-                        data: part.inlineData.data,
-                      });
-                    }
-                  }
-                }
-
-                if (content.inputTranscription?.text) {
-                  sendJson(clientWs, {
-                    type: "inputTranscript",
-                    text: content.inputTranscription.text,
-                  });
-                }
-
-                if (content.outputTranscription?.text) {
-                  sendJson(clientWs, {
-                    type: "outputTranscript",
-                    text: content.outputTranscription.text,
-                  });
-                }
-
-                if (content.interrupted) {
-                  sendJson(clientWs, { type: "interrupted" });
-                }
-
-                if (content.turnComplete) {
-                  sendJson(clientWs, { type: "turnComplete" });
-                }
-              },
-              onerror: (err: any) => {
-                const errMsg = err?.message || "Gemini Live connection error.";
-                console.error("[GeminiLiveServer] Live API error:", errMsg);
-                if (isClosing) return;
-
-                const isAuthOrConfigFatal = /api key|unauthorized|forbidden|permission denied|not configured/i.test(
-                  errMsg
-                );
-                if (isAuthOrConfigFatal) {
-                  sendJson(clientWs, {
-                    type: "error",
-                    fatal: true,
-                    message: errMsg,
-                  });
-                } else if (!sentSetupComplete && !upstreamOpen) {
-                  sendJson(clientWs, {
-                    type: "error",
-                    message: errMsg,
-                  });
-                }
-              },
-              onclose: (ev: any) => {
-                upstreamOpen = false;
-                console.log(
-                  `[GeminiLiveServer] Closed: Code=${ev?.code ?? "unknown"}, Reason=${ev?.reason ?? ""}`
-                );
-                if (!isClosing) {
-                  sendJson(clientWs, {
-                    type: "closed",
-                    code: ev?.code,
-                    reason: ev?.reason,
-                  });
-                  cleanupSession();
-                  safeCloseWs(clientWs, 1000, "Upstream session closed");
-                }
-              },
-            },
-          });
-
-          const session = await sessionPromise;
-          if (isClosing) {
-            try {
-              session.close();
-            } catch {
-              // Ignore
-            }
-            return;
-          }
-          activeSession = session;
-          upstreamOpen = true;
-
-          // Fallback in case setupComplete event is omitted by SDK/transport
-          if (!sentSetupComplete) {
-            setupFallbackTimer = setTimeout(() => {
-              if (!isClosing && upstreamOpen) {
-                emitSetupComplete();
-              }
-            }, 6000);
-          }
-        } catch (err: any) {
-          upstreamOpen = false;
-          console.error("[GeminiLiveServer] Failed to connect:", err);
-          if (!isClosing) {
-            const errMsg = err?.message || "Failed to connect to Gemini Live API.";
-            const isAuthOrConfigFatal = /api key|unauthorized|forbidden|permission denied|not configured/i.test(
-              errMsg
-            );
-            sendJson(clientWs, {
-              type: "error",
-              fatal: isAuthOrConfigFatal,
-              message: errMsg,
-            });
-            cleanupSession();
-            safeCloseWs(clientWs, 1011, "Failed to connect");
-          }
-        }
-        return;
-      }
-
-      if (!sessionPromise || isClosing) return;
-
-      try {
-        const session = activeSession ?? (await sessionPromise);
-        if (!activeSession && session && !isClosing) {
-          activeSession = session;
-        }
-        if (isClosing || !session || !upstreamOpen) return;
-
         if (msg.type === "audio" && typeof msg.data === "string" && msg.data.length > 0) {
+          lastAudioInputTime = Date.now();
           session.sendRealtimeInput({
             audio: {
               data: msg.data,
@@ -1382,6 +1174,7 @@ async function startServer() {
             audioStreamEnd: true,
           });
         } else if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim()) {
+          latestUserInputText = msg.text.trim();
           session.sendClientContent({
             turns: [{ role: "user", parts: [{ text: msg.text }] }],
             turnComplete: true,
@@ -1404,11 +1197,354 @@ async function startServer() {
             });
           }
         }
-      } catch (err) {
+      } catch (forwardErr) {
         if (!isClosing) {
-          console.error("[GeminiLiveServer] Forward message error:", err);
+          console.error("[GeminiLiveServer] Forward message error:", forwardErr);
         }
       }
+    };
+
+    const flushPendingUpstreamMessages = () => {
+      if (!activeSession || !upstreamOpen || pendingUpstreamMessages.length === 0) return;
+      while (pendingUpstreamMessages.length > 0) {
+        const queued = pendingUpstreamMessages.shift();
+        if (!queued) continue;
+        forwardClientMessageToSession(activeSession, queued);
+      }
+    };
+
+    const startUpstreamSession = async (isRenewal = false) => {
+      if (isClosing) return;
+      upstreamOpen = false;
+
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey) {
+        sendJson(clientWs, {
+          type: "error",
+          fatal: true,
+          message:
+            "Gemini API key is not configured. Please check your key in the Settings > Secrets panel.",
+        });
+        safeCloseWs(clientWs, 1011, "Missing API key");
+        return;
+      }
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          apiVersion: "v1beta",
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      });
+
+      const memory = storedSetupPayload?.memory || "";
+      const recentConversation = storedSetupPayload?.recentConversation || "";
+      let reconnectInstruction = storedSetupPayload?.reconnectInstruction || "";
+
+      if (isRenewal) {
+        if (latestUserInputText) {
+          reconnectInstruction = `\n\n**CONTEXT UPDATE:** The active conversation session was renewed. The user was speaking to you and just said: "${latestUserInputText}". Respond directly to what they said in the context of the recent conversation above. Do not greet, apologize, or mention any reconnection.`;
+        } else {
+          reconnectInstruction = `\n\n**CONTEXT UPDATE:** The active conversation session was renewed. Continue seamlessly based on the recent conversation above. Wait attentively for the user or continue naturally if you were speaking. Do not greet, apologize, or mention any reconnection.`;
+        }
+      }
+
+      const systemInstruction = buildSystemInstruction(
+        memory,
+        recentConversation,
+        reconnectInstruction
+      );
+
+      try {
+        sessionPromise = ai.live.connect({
+          model: LIVE_MODEL,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
+            speechConfig: {
+              voiceConfig: {
+                prebuiltVoiceConfig: {
+                  voiceName: "Aoede",
+                },
+              },
+            },
+            realtimeInputConfig: {
+              automaticActivityDetection: {
+                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_LOW,
+                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                prefixPaddingMs: 100,
+                silenceDurationMs: 700,
+              },
+            },
+            systemInstruction,
+            tools: [{ functionDeclarations }],
+          },
+          callbacks: {
+            onopen: () => {
+              upstreamOpen = true;
+              console.log(`[GeminiLiveServer] Connected to Gemini Live API${isRenewal ? " (session renewed with full context)" : ""}`);
+              flushPendingUpstreamMessages();
+            },
+            onmessage: (message: LiveServerMessage) => {
+              if (isClosing) return;
+              upstreamOpen = true;
+
+              if (message.setupComplete) {
+                emitSetupComplete();
+              }
+
+              if (message.toolCallCancellation?.ids?.length) {
+                for (const id of message.toolCallCancellation.ids) {
+                  if (typeof id === "string") {
+                    pendingToolCallIds.delete(id);
+                  }
+                }
+                sendJson(clientWs, {
+                  type: "toolCallCancellation",
+                  ids: message.toolCallCancellation.ids,
+                });
+              }
+
+              if (message.toolCall?.functionCalls?.length) {
+                for (const fc of message.toolCall.functionCalls) {
+                  if (typeof fc.id === "string" && fc.id) {
+                    pendingToolCallIds.add(fc.id);
+                  }
+                }
+                sendJson(clientWs, {
+                  type: "toolCall",
+                  functionCalls: message.toolCall.functionCalls,
+                });
+              }
+
+              const content = message.serverContent;
+              if (!content) return;
+
+              if (content.modelTurn?.parts?.length) {
+                for (const part of content.modelTurn.parts) {
+                  if ((part as { thought?: boolean }).thought) {
+                    continue;
+                  }
+                  if (part.inlineData?.data) {
+                    sendJson(clientWs, {
+                      type: "audio",
+                      data: part.inlineData.data,
+                    });
+                  }
+                }
+              }
+
+              if (content.inputTranscription?.text) {
+                latestUserInputText = (latestUserInputText + " " + content.inputTranscription.text).trim();
+                sendJson(clientWs, {
+                  type: "inputTranscript",
+                  text: content.inputTranscription.text,
+                });
+              }
+
+              if (content.outputTranscription?.text) {
+                latestAiOutputText = (latestAiOutputText + " " + content.outputTranscription.text).trim();
+                sendJson(clientWs, {
+                  type: "outputTranscript",
+                  text: content.outputTranscription.text,
+                });
+              }
+
+              if (content.interrupted) {
+                sendJson(clientWs, { type: "interrupted" });
+              }
+
+              if (content.turnComplete) {
+                // Keep rolling conversation context synchronized on server
+                if (storedSetupPayload) {
+                  const timestamp = new Date().toLocaleTimeString();
+                  const newTurns: string[] = [];
+                  if (latestUserInputText) {
+                    newTurns.push(`[${timestamp}] USER: ${latestUserInputText}`);
+                  }
+                  if (latestAiOutputText) {
+                    newTurns.push(`[${timestamp}] AI: ${latestAiOutputText}`);
+                  }
+                  if (newTurns.length > 0) {
+                    const prev = storedSetupPayload.recentConversation
+                      ? storedSetupPayload.recentConversation.split("\n")
+                      : [];
+                    storedSetupPayload.recentConversation = [...prev, ...newTurns].slice(-30).join("\n");
+                  }
+                  latestUserInputText = "";
+                  latestAiOutputText = "";
+                }
+                sendJson(clientWs, { type: "turnComplete" });
+              }
+            },
+            onerror: (err: any) => {
+              const errMsg = err?.message || "Gemini Live connection error.";
+              console.error("[GeminiLiveServer] Live API error:", errMsg);
+              if (isClosing) return;
+
+              const isAuthOrConfigFatal = /api key|unauthorized|forbidden|permission denied|not configured/i.test(
+                errMsg
+              );
+              if (isAuthOrConfigFatal) {
+                sendJson(clientWs, {
+                  type: "error",
+                  fatal: true,
+                  message: errMsg,
+                });
+              } else if (!sentSetupComplete && !upstreamOpen) {
+                sendJson(clientWs, {
+                  type: "error",
+                  message: errMsg,
+                });
+              }
+            },
+            onclose: (ev: any) => {
+              upstreamOpen = false;
+              const closeCode = ev?.code ?? 1000;
+              const closeReason = ev?.reason ?? "";
+              console.log(
+                `[GeminiLiveServer] Closed: Code=${closeCode}, Reason=${closeReason}`
+              );
+
+              if (activeSession) {
+                try {
+                  activeSession.close();
+                } catch {
+                  // Ignore
+                }
+                activeSession = null;
+              }
+              sessionPromise = null;
+
+              if (isClosing) return;
+
+              // If closed normally (Code 1000/1005 idle timeout or 10-15m session duration limit) or transient network drop while client is alive:
+              // Seamlessly auto-renew the upstream session with preserved conversation context without dropping clientWs!
+              if (clientWs.readyState === WebSocket.OPEN && (closeCode === 1000 || closeCode === 1005 || closeCode === 1001 || closeCode === 1006)) {
+                console.log(`[GeminiLiveServer] Upstream session ended (Code=${closeCode}). Seamlessly renewing upstream session with full context...`);
+                let attempts = 0;
+                const tryRenew = () => {
+                  attempts++;
+                  if (!isClosing && clientWs.readyState === WebSocket.OPEN && !activeSession && !sessionPromise) {
+                    startUpstreamSession(true).catch((renewErr) => {
+                      console.error(`[GeminiLiveServer] Upstream session renewal attempt ${attempts} failed:`, renewErr);
+                      if (attempts < 3 && !isClosing && clientWs.readyState === WebSocket.OPEN) {
+                        setTimeout(tryRenew, 500 * attempts);
+                      } else if (!isClosing && clientWs.readyState === WebSocket.OPEN) {
+                        safeCloseWs(clientWs, 1000, "Upstream session closed");
+                      }
+                    });
+                  }
+                };
+                setTimeout(tryRenew, 100);
+                return;
+              }
+
+              sendJson(clientWs, {
+                type: "closed",
+                code: closeCode,
+                reason: closeReason,
+              });
+              cleanupSession();
+              safeCloseWs(clientWs, 1000, "Upstream session closed");
+            },
+          },
+        });
+
+        const session = await sessionPromise;
+        if (isClosing) {
+          try {
+            session.close();
+          } catch {
+            // Ignore
+          }
+          return;
+        }
+        activeSession = session;
+        upstreamOpen = true;
+        flushPendingUpstreamMessages();
+
+        if (!sentSetupComplete) {
+          setupFallbackTimer = setTimeout(() => {
+            if (!isClosing && upstreamOpen) {
+              emitSetupComplete();
+            }
+          }, 6000);
+        }
+      } catch (err: any) {
+        upstreamOpen = false;
+        console.error("[GeminiLiveServer] Failed to connect:", err);
+        if (!isClosing) {
+          const errMsg = err?.message || "Failed to connect to Gemini Live API.";
+          const isAuthOrConfigFatal = /api key|unauthorized|forbidden|permission denied|not configured/i.test(
+            errMsg
+          );
+          sendJson(clientWs, {
+            type: "error",
+            fatal: isAuthOrConfigFatal,
+            message: errMsg,
+          });
+          cleanupSession();
+          safeCloseWs(clientWs, 1011, "Failed to connect");
+        }
+      }
+    };
+
+    clientWs.on("message", async (rawData) => {
+      missedHeartbeats = 0;
+      if (isClosing) return;
+
+      let msg: any;
+      try {
+        msg = JSON.parse(rawData.toString());
+      } catch {
+        return;
+      }
+
+      if (!msg || typeof msg !== "object") {
+        return;
+      }
+
+      if (msg.type === "heartbeatAck") {
+        return;
+      }
+
+      if (msg.type === "contextUpdate") {
+        if (storedSetupPayload && typeof msg.conversation === "string") {
+          storedSetupPayload.recentConversation = msg.conversation;
+        }
+        if (typeof msg.lastUserInput === "string" && msg.lastUserInput.trim()) {
+          latestUserInputText = msg.lastUserInput.trim();
+        }
+        return;
+      }
+
+      if (msg.type === "setup") {
+        storedSetupPayload = {
+          memory: typeof msg.memory === "string" ? msg.memory : "",
+          recentConversation: typeof msg.recentConversation === "string" ? msg.recentConversation : "",
+          reconnectInstruction: typeof msg.reconnectInstruction === "string" ? msg.reconnectInstruction : "",
+        };
+
+        if (sessionPromise || activeSession) return;
+        await startUpstreamSession(false);
+        return;
+      }
+
+      if (isClosing) return;
+
+      if (!activeSession || !upstreamOpen) {
+        if (pendingUpstreamMessages.length >= maxPendingUpstreamMessages) {
+          pendingUpstreamMessages.shift();
+        }
+        pendingUpstreamMessages.push(msg);
+        return;
+      }
+
+      forwardClientMessageToSession(activeSession, msg);
     });
 
     clientWs.on("close", () => {

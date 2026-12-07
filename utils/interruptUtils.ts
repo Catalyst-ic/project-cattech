@@ -153,3 +153,61 @@ export function buildInterruptedRetryInstruction(transcript: string): string {
   const sanitized = transcript.replace(/\s+/g, ' ').replace(/"/g, "'").trim();
   return `(System: The user interrupted you and said: "${sanitized}". Reply to that now, briefly and naturally. Never output <no speech>.)`;
 }
+
+export const DUPLICATE_TURN_WINDOW_MS = 8000;
+export const DUPLICATE_CHECK_AUDIO_HOLD_MS = 1200;
+
+export interface LastCompletedAiTurn {
+  normalized: string;
+  at: number;
+  hadNewInputAfter: boolean;
+  hadNewAudioAfter: boolean;
+}
+
+export type DuplicateCheckResult = 'duplicate' | 'distinct' | 'pending';
+
+export function normalizeDuplicateTurnText(text: string): string {
+  return text.trim().toLowerCase().replace(/\s+/g, ' ');
+}
+
+export function isUnpromptedPostTurnWindow(
+  lastTurn: LastCompletedAiTurn | null,
+  nowMs: number = Date.now()
+): boolean {
+  if (!lastTurn) return false;
+  if (lastTurn.hadNewInputAfter || lastTurn.hadNewAudioAfter) return false;
+  return nowMs - lastTurn.at < DUPLICATE_TURN_WINDOW_MS;
+}
+
+export function evaluateDuplicateAiPrefix(
+  lastTurn: LastCompletedAiTurn | null,
+  prefixText: string,
+  nowMs: number = Date.now()
+): DuplicateCheckResult {
+  if (!lastTurn || lastTurn.hadNewInputAfter) return 'distinct';
+  if (nowMs - lastTurn.at >= DUPLICATE_TURN_WINDOW_MS) return 'distinct';
+
+  const normalizedPrefix = normalizeDuplicateTurnText(prefixText);
+  if (!normalizedPrefix) return 'pending';
+
+  const lastNorm = lastTurn.normalized;
+  if (!lastNorm) return 'distinct';
+
+  const minMatchLen = !lastTurn.hadNewAudioAfter
+    ? Math.min(10, Math.max(4, Math.floor(lastNorm.length * 0.6)))
+    : 24;
+
+  const matchesPrefix =
+    lastNorm.startsWith(normalizedPrefix) || normalizedPrefix.startsWith(lastNorm);
+
+  if (normalizedPrefix.length >= minMatchLen) {
+    return matchesPrefix ? 'duplicate' : 'distinct';
+  }
+
+  if (normalizedPrefix.length >= 4 && !matchesPrefix) {
+    return 'distinct';
+  }
+
+  return 'pending';
+}
+

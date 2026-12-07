@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   GeminiLiveService,
+  isMetaInstructionNarration,
   isStandaloneNoSpeechOutput,
   sanitizeTranscriptChunk,
 } from "./geminiLiveService";
@@ -326,4 +327,164 @@ test("handleServerMessage forwards all music_queue_control arguments and returns
     queue: ["Yellow", "Fix You"],
   });
 });
+
+test("handleServerMessage holds unprompted post-turn audio before transcript so zero duplicate words leak aloud", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+
+  let service: GeminiLiveService | null = null;
+  try {
+    const emittedCaptions: string[] = [];
+    let audioChunkCount = 0;
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {
+          audioChunkCount += 1;
+        },
+        onFaceUpdate: () => {},
+        onInterrupted: () => {},
+        onTurnComplete: () => {},
+        onModelText: (t) => emittedCaptions.push(t),
+      }
+    );
+
+    const handle = (service as unknown as {
+      handleServerMessage: (data: unknown) => Promise<void>;
+    }).handleServerMessage.bind(service);
+
+    // Turn 1 completes
+    await handle({ type: "inputTranscript", text: "Let's chill." });
+    await handle({
+      type: "outputTranscript",
+      text: "Absolutely! Everyone needs a little time just to relax and enjoy the moment.",
+    });
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "turnComplete" });
+    assert.equal(audioChunkCount, 1);
+
+    // Turn 2: unprompted duplicate starts with audio chunks arriving BEFORE outputTranscript
+    await handle({ type: "audio", data: btoa("\x03\x00\x04\x00") });
+    await handle({ type: "audio", data: btoa("\x05\x00\x06\x00") });
+    assert.equal(audioChunkCount, 1, "unprompted opening audio must be held pending transcript check");
+
+    await handle({ type: "outputTranscript", text: "Absolutely! Everyone" });
+    await handle({ type: "audio", data: btoa("\x07\x00\x08\x00") });
+    await handle({ type: "turnComplete" });
+    assert.equal(audioChunkCount, 1, "zero audio chunks from duplicate turn should play aloud");
+
+    // Turn 3: unprompted DISTINCT follow-up starts with audio chunks BEFORE outputTranscript
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "audio", data: btoa("\x03\x00\x04\x00") });
+    assert.equal(audioChunkCount, 1, "distinct unprompted audio is held briefly until transcript arrives");
+
+    await handle({ type: "outputTranscript", text: "Oh, want to play a game?" });
+    assert.equal(audioChunkCount, 3, "buffered distinct chunks must flush immediately in order once distinct");
+    await handle({ type: "turnComplete" });
+    assert.equal(emittedCaptions[emittedCaptions.length - 1], "Oh, want to play a game?");
+  } finally {
+    service?.disconnect();
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+test("handleServerMessage suppresses meta-narration silence commentary from captions and [chat] logs", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+  const origConsoleLog = console.log;
+  const chatLogs: string[] = [];
+  console.log = (...args: unknown[]) => {
+    const line = args.map((a) => String(a)).join(" ");
+    if (line.includes("[chat]")) chatLogs.push(line);
+  };
+
+  let service: GeminiLiveService | null = null;
+  try {
+    assert.equal(
+      isMetaInstructionNarration(
+        "To maintain natural conversational flow, no further response is needed until the user speaks again."
+      ),
+      true
+    );
+    assert.equal(isMetaInstructionNarration("To maintain a healthy habit, take breaks."), false);
+
+    const emittedCaptions: string[] = [];
+    const emptyReasons: string[] = [];
+    let interruptedCount = 0;
+
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {},
+        onFaceUpdate: () => {},
+        onInterrupted: () => {
+          interruptedCount += 1;
+        },
+        onTurnComplete: () => {},
+        onModelText: (t) => emittedCaptions.push(t),
+        onEmptyOrNoSpeechModelTurn: (r) => emptyReasons.push(r),
+      }
+    );
+
+    const handle = (service as unknown as {
+      handleServerMessage: (data: unknown) => Promise<void>;
+    }).handleServerMessage.bind(service);
+
+    // Case 1: Leaked meta-narration followed by interrupted
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "outputTranscript", text: "To maintain " });
+    await handle({
+      type: "outputTranscript",
+      text: "natural conversational flow, no further response is needed until the user speaks again.",
+    });
+    await handle({ type: "interrupted" });
+
+    assert.deepEqual(emittedCaptions, []);
+    assert.deepEqual(chatLogs, []);
+    assert.deepEqual(emptyReasons, ["suppressed_non_speech"]);
+    assert.ok(interruptedCount >= 1);
+
+    // Case 2: Leaked meta-narration completed via turnComplete
+    await handle({
+      type: "outputTranscript",
+      text: "No further response is needed right now.",
+    });
+    await handle({ type: "turnComplete" });
+    assert.deepEqual(emittedCaptions, []);
+    assert.deepEqual(chatLogs, []);
+
+    // Case 3: Normal reply starting with "To maintain " still displays and logs cleanly
+    await handle({ type: "outputTranscript", text: "To maintain " });
+    await handle({ type: "outputTranscript", text: "a happy mood, stretch a bit!" });
+    await handle({ type: "turnComplete" });
+    assert.equal(emittedCaptions[emittedCaptions.length - 1], "To maintain a happy mood, stretch a bit!");
+    assert.ok((chatLogs as string[]).some((l) => l.includes("To maintain a happy mood, stretch a bit!")));
+  } finally {
+    service?.disconnect();
+    console.log = origConsoleLog;
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+
 

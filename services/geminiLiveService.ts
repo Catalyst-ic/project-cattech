@@ -1,5 +1,12 @@
 import { EmoEmotion, DynamicFaceConfig } from "../types";
 import { arrayBufferToBase64 } from "../utils/audioUtils";
+import {
+    DUPLICATE_CHECK_AUDIO_HOLD_MS,
+    evaluateDuplicateAiPrefix,
+    isUnpromptedPostTurnWindow,
+    LastCompletedAiTurn,
+    normalizeDuplicateTurnText,
+} from "../utils/interruptUtils";
 
 const NON_SPEECH_MARKER_REGEX =
     /<[^>]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^>]*>|&lt;(?:(?!&gt;).)*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)(?:(?!&gt;).)*&gt;|＜[^＞]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^＞]*＞|\[[^\]]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^\]]*\]|\{[^}]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^}]*\}|\(\s*(?:no[\s_-]*(?:user[\s_-]*)?speech(?:[\s_-]*detected)?|no[\s_-]*audio|noise|silence(?:[\s_-]*detected)?|inaudible|unintelligible|pause|background[\s_-]+(?:noise|music)|music|static|cough|sigh|breath|thinking|thought)\s*\)|(?:<|\[|\{|\(|＜|&lt;)\s*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible)[^\n>\}\)\]＞]*$/gi;
@@ -9,9 +16,20 @@ const EXPLICIT_NO_SPEECH_TAG_REGEX =
 
 const THOUGHT_HEADING_REGEX = /(?:^|\n)\s*\*\*[^*\n]{2,100}\*\*\s*(?:\n|$)/g;
 
+const META_INSTRUCTION_NARRATION_REGEX =
+    /(?:^|[\s\n])(?:(?:to\s+maintain\s+(?:natural\s+)?conversational\s+flow[\s,:-]*)?(?:no\s+(?:further\s+)?(?:response|reply|output|action)\s+(?:is\s+)?(?:needed|required)(?:\s+(?:right\s+now|at\s+this\s+time|until\s+the\s+user\s+speaks(?:\s+again)?))?|(?:i\s+(?:will|should|shall)\s+|i'll\s+)?(?:stay|remain)(?:ing)?\s+(?:completely\s+silent(?:\s+(?:right\s+now|until\s+the\s+user\s+speaks(?:\s+again)?))?|silent\s+(?:right\s+now\s+)?until\s+the\s+user\s+speaks(?:\s+again)?)|wait(?:ing)?\s+(?:silently\s+)?(?:for|until)\s+the\s+user(?:\s+to\s+speak|\s+speaks(?:\s+again)?)?|emit\s+zero\s+(?:audio|text|tool\s+calls)|the\s+user\s+(?:only\s+made\s+a\s+non[- ]speech|did\s+not\s+speak|has\s+not\s+spoken)\b[^.!?]*)|to\s+maintain\s+(?:natural\s+)?conversational\s+flow(?:\s+until\s+the\s+user\s+speaks(?:\s+again)?)?)(?:[.!?]+|$)/gi;
+
+export function isMetaInstructionNarration(text: string): boolean {
+    if (!text || !text.trim()) return false;
+    META_INSTRUCTION_NARRATION_REGEX.lastIndex = 0;
+    return META_INSTRUCTION_NARRATION_REGEX.test(text);
+}
+
 export function sanitizeTranscriptChunk(text: string): string {
+    META_INSTRUCTION_NARRATION_REGEX.lastIndex = 0;
     return text
         .replace(NON_SPEECH_MARKER_REGEX, "")
+        .replace(META_INSTRUCTION_NARRATION_REGEX, " ")
         .replace(THOUGHT_HEADING_REGEX, " ");
 }
 
@@ -51,7 +69,19 @@ function isPendingNonSpeechPrefix(text: string): boolean {
         "nothing said",
         "nothing heard",
     ];
-    return candidates.some((c) => c === t || (t.length >= 2 && c.startsWith(t)));
+    if (candidates.some((c) => c === t || (t.length >= 2 && c.startsWith(t)))) {
+        return true;
+    }
+    const metaCandidates: Array<{ phrase: string; minLen: number }> = [
+        { phrase: "to maintain natural conversational flow", minLen: 10 },
+        { phrase: "to maintain conversational flow", minLen: 10 },
+        { phrase: "no further response is needed", minLen: 10 },
+        { phrase: "no response is needed", minLen: 11 },
+        { phrase: "no response needed", minLen: 11 },
+        { phrase: "i will remain silent until", minLen: 13 },
+        { phrase: "i should stay silent until", minLen: 13 },
+    ];
+    return metaCandidates.some(({ phrase, minLen }) => t.length >= minLen && phrase.startsWith(t));
 }
 
 export function isStandaloneNoSpeechOutput(text: string): boolean {
@@ -68,8 +98,11 @@ function isConfirmedNoSpeechTurnText(rawText: string): boolean {
     if (EXPLICIT_NO_SPEECH_TAG_REGEX.test(rawText) && isStandaloneNoSpeechOutput(rawText)) {
         return true;
     }
+    if (isMetaInstructionNarration(rawText) && isStandaloneNoSpeechOutput(rawText)) {
+        return true;
+    }
     const stripped = sanitizeTranscriptChunk(rawText).trim();
-    if (!stripped) return EXPLICIT_NO_SPEECH_TAG_REGEX.test(rawText);
+    if (!stripped) return EXPLICIT_NO_SPEECH_TAG_REGEX.test(rawText) || isMetaInstructionNarration(rawText);
     const normalized = normalizeNonSpeechText(stripped).replace(/[.!?,:;~]+$/g, "").trim();
     return /^(?:no\s+(?:speech|audio|user\s+speech|voice)(?:\s+(?:detected|heard|found))?|nospeech|silence(?:\s+detected)?|inaudible|unintelligible|nothing\s+(?:said|heard|spoken))$/i.test(normalized);
 }
@@ -189,7 +222,11 @@ export class GeminiLiveService {
     private emittedCaptionInTurn: boolean = false;
     private reportedEmptyOrNoSpeechInTurn: boolean = false;
     private lastLoggedUserTranscript: string = "";
-    private lastCompletedAiTurn: { normalized: string; at: number; hadNewInputAfter: boolean } | null = null;
+    private lastCompletedAiTurn: LastCompletedAiTurn | null = null;
+    private pendingDuplicateCheckAudio: AudioBuffer[] = [];
+    private pendingDuplicateAudioFlushTimerId: ReturnType<typeof setTimeout> | null = null;
+    private duplicateTurnDecisionMade: boolean = false;
+    private readonly maxPendingDuplicateCheckAudio: number = 48;
     private cancelledToolCallIds: Set<string> = new Set();
     private pendingFaceUpdate: {
         emotion: EmoEmotion;
@@ -228,6 +265,8 @@ export class GeminiLiveService {
         this.reportedEmptyOrNoSpeechInTurn = false;
         this.lastLoggedUserTranscript = "";
         this.lastCompletedAiTurn = null;
+        this.clearPendingDuplicateAudio();
+        this.duplicateTurnDecisionMade = false;
 
         if (this.reconnectTimeoutId) {
             clearTimeout(this.reconnectTimeoutId);
@@ -337,6 +376,10 @@ export class GeminiLiveService {
                 return;
             }
 
+            if (this.lastCompletedAiTurn) {
+                this.lastCompletedAiTurn.hadNewAudioAfter = true;
+            }
+
             const now = Date.now();
 
             // Track timing without fabricating fake user speech on silent/ambient audio chunks
@@ -394,6 +437,17 @@ export class GeminiLiveService {
         this.lastUserInput = transcript;
         this.lastInputTime = Date.now();
         this.isProcessingInput = true;
+
+        if (this.websocket?.readyState === WebSocket.OPEN) {
+            try {
+                this.websocket.send(JSON.stringify({
+                    type: "contextUpdate",
+                    lastUserInput: transcript,
+                }));
+            } catch {
+                // Ignore socket write errors
+            }
+        }
 
         if (this.thinkingTimeoutId) {
             clearTimeout(this.thinkingTimeoutId);
@@ -458,6 +512,8 @@ export class GeminiLiveService {
         }
 
         this.clearPendingFaceUpdate();
+        this.clearPendingDuplicateAudio();
+        this.duplicateTurnDecisionMade = false;
         this.lastMusicToolStart = null;
         this.hasAudioStartedInTurn = false;
         this.hasSpeechOrTextInTurn = false;
@@ -533,6 +589,48 @@ export class GeminiLiveService {
         clearTimeout(timerId);
         this.pendingFaceUpdate = null;
         this.commitFaceUpdate(emotion, config);
+    }
+
+    private clearPendingDuplicateAudio() {
+        if (this.pendingDuplicateAudioFlushTimerId) {
+            clearTimeout(this.pendingDuplicateAudioFlushTimerId);
+            this.pendingDuplicateAudioFlushTimerId = null;
+        }
+        this.pendingDuplicateCheckAudio = [];
+    }
+
+    private emitDecodedAudioBuffer(audioBuffer: AudioBuffer) {
+        this.hasAudioStartedInTurn = true;
+        this.hasSpeechOrTextInTurn = true;
+        if (this.pendingFaceUpdate) {
+            this.flushPendingFaceUpdate();
+        }
+
+        this.config.onAudioData(audioBuffer);
+
+        if (!this.lastAIResponse) {
+            this.lastAIResponse = "[AI responded - audio output generated]";
+            if (this.thinkingTimeoutId) {
+                clearTimeout(this.thinkingTimeoutId);
+                this.thinkingTimeoutId = null;
+            }
+        }
+    }
+
+    private flushPendingDuplicateAudio() {
+        if (this.pendingDuplicateAudioFlushTimerId) {
+            clearTimeout(this.pendingDuplicateAudioFlushTimerId);
+            this.pendingDuplicateAudioFlushTimerId = null;
+        }
+        if (this.pendingDuplicateCheckAudio.length === 0) return;
+        const buffered = this.pendingDuplicateCheckAudio;
+        this.pendingDuplicateCheckAudio = [];
+        for (const audioBuffer of buffered) {
+            if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
+                break;
+            }
+            this.emitDecodedAudioBuffer(audioBuffer);
+        }
     }
 
     private shouldApplyFaceUpdate(targetEmotion: EmoEmotion, isMidSpeech: boolean): boolean {
@@ -624,10 +722,14 @@ export class GeminiLiveService {
         const sanitizedTurn = sanitizeTranscriptChunk(this.currentTurnTranscript).trim();
         if (sanitizedTurn) return sanitizedTurn;
         const rawTurn = this.currentTurnTranscript.trim();
-        if (rawTurn) return rawTurn;
+        if (rawTurn) {
+            if (isMetaInstructionNarration(rawTurn)) return "";
+            return rawTurn;
+        }
         const lastAi = this.lastAIResponse.trim();
         if (lastAi && lastAi !== "[AI responded - audio output generated]") {
-            return lastAi;
+            if (isMetaInstructionNarration(lastAi)) return "";
+            return sanitizeTranscriptChunk(lastAi).trim() || lastAi;
         }
         return "";
     }
@@ -649,26 +751,41 @@ export class GeminiLiveService {
             // Ignore storage errors
         }
 
+        if (this.websocket?.readyState === WebSocket.OPEN) {
+            try {
+                this.websocket.send(JSON.stringify({
+                    type: "contextUpdate",
+                    conversation: summary,
+                    lastUserInput: this.lastUserInput,
+                }));
+            } catch {
+                // Ignore socket write errors
+            }
+        }
+
         console.log(`[GeminiService] Context updated: ${speaker} - ${content.substring(0, 50)}...`);
     }
 
     private buildReconnectInstruction(isReconnection: boolean): string {
         let hadPendingInput = false;
+        let pendingUserInput = "";
         try {
             localStorage.removeItem("cattech_reconnect_trigger");
             hadPendingInput =
                 isReconnection && (localStorage.getItem("cattech_reconnect_pending_input") === "true");
+            pendingUserInput = (localStorage.getItem("cattech_reconnect_last_user_input") || "").trim();
             localStorage.removeItem("cattech_reconnect_pending_input");
+            localStorage.removeItem("cattech_reconnect_last_user_input");
         } catch {
             // Ignore storage errors
         }
 
+        if (pendingUserInput) {
+            return `\n\n**CONTEXT UPDATE:** The connection was seamlessly refreshed. The user was speaking to you and said: "${pendingUserInput}". Respond directly to what they said in the context of the recent conversation above. Do not greet, apologize, or ask them to repeat.`;
+        }
+
         if (hadPendingInput) {
-            return `\n\n**URGENT SYSTEM EVENT:** The connection was just restored. The user was speaking to you but you got disconnected BEFORE you could respond. You MUST immediately:
-1. Update face to 'confused' emotion
-2. Say something like: "Sorry, I glitched for a second! What were you saying?" or "Oops, my circuits hiccupped—could you say that again?"
-3. Then WAIT and LISTEN for the user to repeat their input. Do NOT guess what they said.
-Do this NOW before doing anything else.`;
+            return `\n\n**CONTEXT UPDATE:** The connection was seamlessly refreshed. Continue listening attentively to the user or continue naturally based on the recent conversation above. Do not greet, apologize, or mention any reconnection.`;
         }
 
         // Silent background reconnects must stay quiet and wait passively for the user.
@@ -877,8 +994,10 @@ Do this NOW before doing anything else.`;
                     try {
                         if (hadUserInput && !hadAIResponse) {
                             localStorage.setItem("cattech_reconnect_pending_input", "true");
+                            localStorage.setItem("cattech_reconnect_last_user_input", this.lastUserInput);
                         } else {
                             localStorage.removeItem("cattech_reconnect_pending_input");
+                            localStorage.removeItem("cattech_reconnect_last_user_input");
                         }
                     } catch {
                         // Ignore storage errors
@@ -890,6 +1009,8 @@ Do this NOW before doing anything else.`;
                     this.currentTurnTranscript = "";
                     this.isProcessingInput = false;
                     this.clearPendingFaceUpdate();
+                    this.clearPendingDuplicateAudio();
+                    this.duplicateTurnDecisionMade = false;
                     this.hasAudioStartedInTurn = false;
                     this.hasSpeechOrTextInTurn = false;
                     this.hasToolCallInTurn = false;
@@ -920,7 +1041,8 @@ Do this NOW before doing anything else.`;
                     }
 
                     if (!this.isIntentionalDisconnect && !this.isFatalError && this.hasEstablishedInitialSession) {
-                        this.attemptReconnect();
+                        const isNormalClosure = ev.code === 1000 || ev.code === 1005;
+                        this.attemptReconnect(isNormalClosure);
                     }
                 };
             } catch (e: any) {
@@ -929,7 +1051,7 @@ Do this NOW before doing anything else.`;
         });
     }
 
-    private attemptReconnect() {
+    private attemptReconnect(isNormalClosure = false) {
         if (this.isIntentionalDisconnect || this.isFatalError || !this.hasEstablishedInitialSession) {
             return;
         }
@@ -939,7 +1061,7 @@ Do this NOW before doing anything else.`;
             this.reconnectTimeoutId = null;
         }
 
-        if (this.reconnectAttempts >= this.maxReconnectAttempts) {
+        if (!isNormalClosure && this.reconnectAttempts >= this.maxReconnectAttempts) {
             console.warn("[GeminiService] Max reconnection attempts reached. Giving up.");
             const message = "Lost connection to Gemini Live session. Tap to reconnect.";
             this.isIntentionalDisconnect = true;
@@ -949,13 +1071,20 @@ Do this NOW before doing anything else.`;
             return;
         }
 
-        const delay = Math.min(
-            this.baseDelay * Math.pow(2, this.reconnectAttempts),
-            this.maxDelay
-        ) + (Math.random() * 500);
+        const delay = isNormalClosure
+            ? 250
+            : Math.min(
+                this.baseDelay * Math.pow(2, this.reconnectAttempts),
+                this.maxDelay
+            ) + (Math.random() * 500);
 
-        this.reconnectAttempts++;
-        console.log(`[GeminiService] Reconnecting in ${Math.round(delay)}ms... (Attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`);
+        if (!isNormalClosure) {
+            this.reconnectAttempts++;
+        } else {
+            this.reconnectAttempts = 0;
+        }
+
+        console.log(`[GeminiService] Reconnecting in ${Math.round(delay)}ms...${isNormalClosure ? " (session refresh)" : ` (Attempt ${this.reconnectAttempts}/${this.maxReconnectAttempts})`}`);
 
         this.reconnectTimeoutId = setTimeout(() => {
             this.reconnectTimeoutId = null;
@@ -966,10 +1095,10 @@ Do this NOW before doing anything else.`;
                     return;
                 }
                 console.warn(
-                    `[GeminiService] Reconnection attempt ${this.reconnectAttempts} failed:`,
+                    `[GeminiService] Reconnection attempt failed:`,
                     e instanceof Error ? e.message : e
                 );
-                this.attemptReconnect();
+                this.attemptReconnect(false);
             });
         }, delay);
     }
@@ -1057,6 +1186,8 @@ Do this NOW before doing anything else.`;
                         "check_edge_sensors",
                     ].includes(fc.name)
                 ) {
+                    this.duplicateTurnDecisionMade = true;
+                    this.flushPendingDuplicateAudio();
                     this.config.onCommandToolCall?.(fc.name);
                 }
                 try {
@@ -1429,21 +1560,30 @@ Do this NOW before doing anything else.`;
                 const audioBuffer = await this.decodeAudioData(bytes);
                 if (!audioBuffer || this.suppressDuplicateTurn || this.suppressNonSpeechTurn) return;
 
-                this.hasAudioStartedInTurn = true;
-                this.hasSpeechOrTextInTurn = true;
-                if (this.pendingFaceUpdate) {
-                    this.flushPendingFaceUpdate();
-                }
-
-                this.config.onAudioData(audioBuffer);
-
-                if (!this.lastAIResponse) {
-                    this.lastAIResponse = "[AI responded - audio output generated]";
-                    if (this.thinkingTimeoutId) {
-                        clearTimeout(this.thinkingTimeoutId);
-                        this.thinkingTimeoutId = null;
+                if (
+                    !this.duplicateTurnDecisionMade &&
+                    isUnpromptedPostTurnWindow(this.lastCompletedAiTurn)
+                ) {
+                    if (this.pendingDuplicateCheckAudio.length < this.maxPendingDuplicateCheckAudio) {
+                        this.pendingDuplicateCheckAudio.push(audioBuffer);
+                        if (!this.pendingDuplicateAudioFlushTimerId) {
+                            this.pendingDuplicateAudioFlushTimerId = setTimeout(() => {
+                                this.pendingDuplicateAudioFlushTimerId = null;
+                                if (!this.suppressDuplicateTurn && !this.suppressNonSpeechTurn) {
+                                    this.duplicateTurnDecisionMade = true;
+                                    this.flushPendingDuplicateAudio();
+                                } else {
+                                    this.clearPendingDuplicateAudio();
+                                }
+                            }, DUPLICATE_CHECK_AUDIO_HOLD_MS);
+                        }
+                        return;
                     }
+                    this.duplicateTurnDecisionMade = true;
+                    this.flushPendingDuplicateAudio();
                 }
+
+                this.emitDecodedAudioBuffer(audioBuffer);
             } catch (audioErr) {
                 console.warn("[GeminiService] Skipping malformed audio chunk:", audioErr);
             }
@@ -1457,6 +1597,8 @@ Do this NOW before doing anything else.`;
                     this.currentTurnTranscript = data.text;
                 }
                 this.suppressNonSpeechTurn = true;
+                this.duplicateTurnDecisionMade = true;
+                this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 if (this.emittedCaptionInTurn) {
                     this.emittedCaptionInTurn = false;
@@ -1478,10 +1620,28 @@ Do this NOW before doing anything else.`;
             if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
                 return;
             }
+            const dupDecision = evaluateDuplicateAiPrefix(this.lastCompletedAiTurn, cleanText);
+            if (dupDecision === 'duplicate') {
+                this.suppressDuplicateTurn = true;
+                this.duplicateTurnDecisionMade = true;
+                this.clearPendingDuplicateAudio();
+                this.clearPendingFaceUpdate();
+                this.emittedCaptionInTurn = false;
+                this.config.onModelText?.("");
+                this.config.onInterrupted('suppressed');
+                console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
+                return;
+            }
+            if (dupDecision === 'distinct' && !this.duplicateTurnDecisionMade) {
+                this.duplicateTurnDecisionMade = true;
+                this.flushPendingDuplicateAudio();
+            }
             this.hasSpeechOrTextInTurn = true;
             this.lastAIResponse = cleanText;
-            this.emittedCaptionInTurn = true;
-            this.config.onModelText?.(this.lastAIResponse);
+            if (dupDecision === 'distinct') {
+                this.emittedCaptionInTurn = true;
+                this.config.onModelText?.(this.lastAIResponse);
+            }
             return;
         }
 
@@ -1506,6 +1666,8 @@ Do this NOW before doing anything else.`;
             if (isConfirmedNoSpeechTurnText(this.currentTurnTranscript)) {
                 const hadAudioOrText = this.hasAudioStartedInTurn || this.hasSpeechOrTextInTurn;
                 this.suppressNonSpeechTurn = true;
+                this.duplicateTurnDecisionMade = true;
+                this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 if (this.emittedCaptionInTurn) {
                     this.emittedCaptionInTurn = false;
@@ -1533,16 +1695,11 @@ Do this NOW before doing anything else.`;
                 return;
             }
 
-            const normalizedPrefix = cleanedForDisplay.toLowerCase().replace(/\s+/g, " ");
-            if (
-                this.lastCompletedAiTurn &&
-                !this.lastCompletedAiTurn.hadNewInputAfter &&
-                Date.now() - this.lastCompletedAiTurn.at < 8000 &&
-                normalizedPrefix.length >= 24 &&
-                (this.lastCompletedAiTurn.normalized.startsWith(normalizedPrefix) ||
-                    normalizedPrefix.startsWith(this.lastCompletedAiTurn.normalized))
-            ) {
+            const dupDecision = evaluateDuplicateAiPrefix(this.lastCompletedAiTurn, cleanedForDisplay);
+            if (dupDecision === 'duplicate') {
                 this.suppressDuplicateTurn = true;
+                this.duplicateTurnDecisionMade = true;
+                this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 this.emittedCaptionInTurn = false;
                 this.config.onModelText?.("");
@@ -1550,10 +1707,16 @@ Do this NOW before doing anything else.`;
                 console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
                 return;
             }
+            if (dupDecision === 'distinct' && !this.duplicateTurnDecisionMade) {
+                this.duplicateTurnDecisionMade = true;
+                this.flushPendingDuplicateAudio();
+            }
 
             this.hasSpeechOrTextInTurn = true;
-            this.emittedCaptionInTurn = true;
-            this.config.onModelText?.(cleanedForDisplay);
+            if (dupDecision === 'distinct') {
+                this.emittedCaptionInTurn = true;
+                this.config.onModelText?.(cleanedForDisplay);
+            }
             return;
         }
 
@@ -1576,6 +1739,8 @@ Do this NOW before doing anything else.`;
             this.suppressDuplicateTurn = false;
             this.suppressNonSpeechTurn = false;
             this.emittedCaptionInTurn = false;
+            this.clearPendingDuplicateAudio();
+            this.duplicateTurnDecisionMade = false;
             this.clearPendingFaceUpdate();
             this.config.onInterrupted('server');
             return;
@@ -1583,11 +1748,12 @@ Do this NOW before doing anything else.`;
 
         if (data.type === "turnComplete") {
             if (this.suppressDuplicateTurn || this.suppressNonSpeechTurn) {
+                const wasSuppressedDuplicate = this.suppressDuplicateTurn;
                 const wasSuppressedNonSpeech = this.suppressNonSpeechTurn;
                 const hadAudioOrText = this.hasAudioStartedInTurn || this.hasSpeechOrTextInTurn;
                 const suppressedAiText = this.resolveModelChatText();
                 this.flushUserChatLog();
-                if (suppressedAiText) {
+                if (suppressedAiText && !(wasSuppressedDuplicate && !hadAudioOrText)) {
                     this.logChatLine("cattech", suppressedAiText, hadAudioOrText);
                 }
                 this.lastLoggedUserTranscript = "";
@@ -1595,6 +1761,8 @@ Do this NOW before doing anything else.`;
                 this.reportedEmptyOrNoSpeechInTurn = false;
                 this.suppressDuplicateTurn = false;
                 this.suppressNonSpeechTurn = false;
+                this.clearPendingDuplicateAudio();
+                this.duplicateTurnDecisionMade = false;
                 this.hasAudioStartedInTurn = false;
                 this.hasSpeechOrTextInTurn = false;
                 this.hasToolCallInTurn = false;
@@ -1613,13 +1781,57 @@ Do this NOW before doing anything else.`;
                 }
                 return;
             }
+            const rawTranscript = this.currentTurnTranscript;
+            const sanitizedFinal = sanitizeTranscriptChunk(rawTranscript).trim();
+            const spokenTranscript = isStandaloneNoSpeechOutput(sanitizedFinal) ? "" : sanitizedFinal;
+
+            if (
+                this.lastCompletedAiTurn &&
+                isUnpromptedPostTurnWindow(this.lastCompletedAiTurn) &&
+                spokenTranscript
+            ) {
+                const normFinal = normalizeDuplicateTurnText(spokenTranscript);
+                if (
+                    normFinal &&
+                    (this.lastCompletedAiTurn.normalized.startsWith(normFinal) ||
+                        normFinal.startsWith(this.lastCompletedAiTurn.normalized))
+                ) {
+                    this.clearPendingDuplicateAudio();
+                    this.clearPendingFaceUpdate();
+                    this.duplicateTurnDecisionMade = false;
+                    this.hasAudioStartedInTurn = false;
+                    this.hasSpeechOrTextInTurn = false;
+                    this.hasToolCallInTurn = false;
+                    this.currentInputTranscript = "";
+                    this.currentTurnTranscript = "";
+                    this.lastUserInput = "";
+                    this.lastAIResponse = "";
+                    this.isProcessingInput = false;
+                    this.reportedEmptyOrNoSpeechInTurn = false;
+                    this.lastLoggedUserTranscript = "";
+                    if (this.emittedCaptionInTurn) {
+                        this.emittedCaptionInTurn = false;
+                        this.config.onModelText?.("");
+                    }
+                    this.config.onInterrupted('suppressed');
+                    console.warn("[GeminiService] Suppressed short unprompted duplicate AI speech turn at turnComplete.");
+                    this.config.onTurnComplete();
+                    return;
+                }
+            }
+
+            if (this.pendingDuplicateCheckAudio.length > 0) {
+                this.duplicateTurnDecisionMade = true;
+                this.flushPendingDuplicateAudio();
+            } else {
+                this.clearPendingDuplicateAudio();
+                this.duplicateTurnDecisionMade = false;
+            }
+
             this.flushPendingFaceUpdate();
             const hadSpokenAudio = this.hasAudioStartedInTurn;
             const hadToolCall = this.hasToolCallInTurn;
             this.hasAudioStartedInTurn = false;
-            const rawTranscript = this.currentTurnTranscript;
-            const sanitizedFinal = sanitizeTranscriptChunk(rawTranscript).trim();
-            const spokenTranscript = isStandaloneNoSpeechOutput(sanitizedFinal) ? "" : sanitizedFinal;
             const isToolOnlySubTurn = this.hasToolCallInTurn && !this.hasSpeechOrTextInTurn && !spokenTranscript;
             this.hasToolCallInTurn = false;
             this.hasSpeechOrTextInTurn = false;
@@ -1646,9 +1858,10 @@ Do this NOW before doing anything else.`;
                     this.lastAIResponse = `${this.lastAIResponse.trim()} ${spokenTranscript}`;
                 }
                 this.lastCompletedAiTurn = {
-                    normalized: spokenTranscript.toLowerCase().replace(/\s+/g, " "),
+                    normalized: normalizeDuplicateTurnText(spokenTranscript),
                     at: Date.now(),
                     hadNewInputAfter: false,
+                    hadNewAudioAfter: false,
                 };
             } else {
                 if (this.emittedCaptionInTurn) {
