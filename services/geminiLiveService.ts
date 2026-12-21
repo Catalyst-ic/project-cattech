@@ -175,6 +175,7 @@ interface ServiceConfig {
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
     onCommandToolCall?: (toolName: string) => void;
     onEmptyOrNoSpeechModelTurn?: (reason: 'suppressed_non_speech' | 'empty_turn') => void;
+    manualVad?: boolean;
 }
 
 export class GeminiLiveService {
@@ -478,6 +479,29 @@ export class GeminiLiveService {
             this.sendMessageWhenReady(msg);
         } catch (e) {
             console.error("Failed to complete audio turn", e);
+        }
+    }
+
+    sendActivityStart() {
+        const msg = {
+            type: "activityStart",
+        };
+        try {
+            this.sendMessageWhenReady(msg);
+        } catch (e) {
+            console.error("Failed to send activityStart", e);
+        }
+    }
+
+    sendActivityEnd() {
+        this.flushUserChatLog();
+        const msg = {
+            type: "activityEnd",
+        };
+        try {
+            this.sendMessageWhenReady(msg);
+        } catch (e) {
+            console.error("Failed to send activityEnd", e);
         }
     }
 
@@ -883,6 +907,7 @@ export class GeminiLiveService {
                         memory: storedMemory,
                         recentConversation,
                         reconnectInstruction,
+                        ...(this.config.manualVad ? { manualVad: true } : {}),
                     }));
                     this.hasSentSetupMessage = true;
 

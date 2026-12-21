@@ -45,6 +45,23 @@ import {
 } from './utils/speechDecision';
 import { createMusicDucker } from './utils/musicDuck';
 import {
+  buildAudioConstraints,
+  createHoldToTalkController,
+  DEMO_CONFIG_STORAGE_KEY,
+  isEditableKeyboardTarget,
+  resolveInitialDemoAudioConfig,
+  sanitizeDemoAudioConfig,
+  shouldBypassSpeakerLockForSafety,
+  type DemoAudioConfig,
+} from './utils/demoMode';
+import {
+  createSpeakerLockGate,
+  createVoiceprintEnroller,
+  isValidVoiceprintProfile,
+  VOICEPRINT_STORAGE_KEY,
+  type VoiceprintProfile,
+} from './utils/speakerLock';
+import {
   buildFalseInterruptContinueInstruction,
   buildInterruptedRetryInstruction,
   CONTINUE_DEDUPE_WINDOW_MS,
@@ -256,6 +273,54 @@ const App: React.FC = () => {
   const musicBaselineRmsRef = useRef<number>(0);
   const musicWarmupRef = useRef<boolean>(false);
   const musicActivePrevForDuckRef = useRef<boolean>(false);
+  const [demoAudioConfig, setDemoAudioConfig] = useState<DemoAudioConfig>(() => {
+    const envDefaults = resolveInitialDemoAudioConfig(
+      (typeof import.meta !== 'undefined' && (import.meta as any).env) || {}
+    );
+    try {
+      const saved = localStorage.getItem(DEMO_CONFIG_STORAGE_KEY);
+      return saved ? sanitizeDemoAudioConfig(JSON.parse(saved), envDefaults) : envDefaults;
+    } catch {
+      return envDefaults;
+    }
+  });
+  const demoAudioConfigRef = useRef<DemoAudioConfig>(demoAudioConfig);
+  demoAudioConfigRef.current = demoAudioConfig;
+  useEffect(() => {
+    try {
+      localStorage.setItem(DEMO_CONFIG_STORAGE_KEY, JSON.stringify(demoAudioConfig));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [demoAudioConfig]);
+
+  const [audioInputDevices, setAudioInputDevices] = useState<Array<{ deviceId: string; label: string }>>([]);
+  const [micDeviceError, setMicDeviceError] = useState<string | null>(null);
+  const [isPttPressed, setIsPttPressed] = useState(false);
+  const holdToTalkRef = useRef(createHoldToTalkController());
+
+  const [speakerProfile, setSpeakerProfile] = useState<VoiceprintProfile | null>(() => {
+    try {
+      const saved = localStorage.getItem(VOICEPRINT_STORAGE_KEY);
+      if (!saved) return null;
+      const parsed = JSON.parse(saved);
+      return isValidVoiceprintProfile(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  });
+  const speakerProfileRef = useRef<VoiceprintProfile | null>(speakerProfile);
+  speakerProfileRef.current = speakerProfile;
+  const speakerLockGateRef = useRef(createSpeakerLockGate());
+  useEffect(() => {
+    speakerLockGateRef.current.setProfile(speakerProfile);
+  }, [speakerProfile]);
+  const voiceprintEnrollerRef = useRef(createVoiceprintEnroller());
+  const isEnrollingVoiceprintRef = useRef(false);
+  const [isEnrollingVoiceprint, setIsEnrollingVoiceprint] = useState(false);
+  const [enrollmentProgress, setEnrollmentProgress] = useState(0);
+  const [enrollmentNotice, setEnrollmentNotice] = useState<string | null>(null);
+  const lastEnrollProgressUiRef = useRef(0);
   const voiceConfigRef = useRef<VoiceConfig>(voiceConfig);
   const isAISpeakingRef = useRef<boolean>(false);
   const prevSpeakingLoggedRef = useRef<boolean>(false);
@@ -596,12 +661,170 @@ const App: React.FC = () => {
       voiceGateRef.current.resetWindow();
       resetMusicDucking();
       clearSuppressInterruptedTurn('voice_gate_reset');
+      holdToTalkRef.current.reset();
+      setIsPttPressed(false);
+      speakerLockGateRef.current.resetWindow();
       setEmoState(prev => {
         if (!prev.isListening && !prev.isThinking && prev.volumeLevel === 0) return prev;
         return { ...prev, isListening: false, isThinking: false, volumeLevel: 0 };
       });
     }
   }, [clearSuppressInterruptedTurn, isMicMuted, resetMusicDucking]);
+
+  const refreshAudioInputDevices = useCallback(async () => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.enumerateDevices) {
+      setAudioInputDevices([]);
+      setMicDeviceError('Microphone device list unavailable in this browser.');
+      return;
+    }
+    try {
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const inputs = devices
+        .filter((d) => d.kind === 'audioinput')
+        .map((d, idx) => ({
+          deviceId: d.deviceId,
+          label: d.label?.trim() || `Microphone ${idx + 1}`,
+        }));
+      setAudioInputDevices(inputs);
+      setMicDeviceError(null);
+    } catch {
+      setMicDeviceError('Unable to list microphones. Check browser permissions.');
+    }
+  }, []);
+
+  useEffect(() => {
+    if (showSettings) {
+      void refreshAudioInputDevices();
+    }
+  }, [showSettings, refreshAudioInputDevices]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.addEventListener) return;
+    const handleDeviceChange = () => {
+      void refreshAudioInputDevices();
+    };
+    navigator.mediaDevices.addEventListener('devicechange', handleDeviceChange);
+    return () => {
+      navigator.mediaDevices.removeEventListener('devicechange', handleDeviceChange);
+    };
+  }, [refreshAudioInputDevices]);
+
+  const startVoiceprintEnrollment = useCallback(() => {
+    if (!isSessionStartingOrActiveRef.current) {
+      setEnrollmentNotice('Start a session first to record a 2.8s voice sample.');
+      return;
+    }
+    voiceprintEnrollerRef.current.reset();
+    isEnrollingVoiceprintRef.current = true;
+    lastEnrollProgressUiRef.current = 0;
+    setIsEnrollingVoiceprint(true);
+    setEnrollmentProgress(0);
+    setEnrollmentNotice('Speak naturally for ~3 seconds...');
+  }, []);
+
+  const resetVoiceprint = useCallback(() => {
+    isEnrollingVoiceprintRef.current = false;
+    voiceprintEnrollerRef.current.reset();
+    speakerLockGateRef.current.reset();
+    setIsEnrollingVoiceprint(false);
+    setEnrollmentProgress(0);
+    setSpeakerProfile(null);
+    setEnrollmentNotice('Voiceprint cleared.');
+    try {
+      localStorage.removeItem(VOICEPRINT_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
+  const handleHoldToTalkStart = useCallback(() => {
+    if (!demoAudioConfigRef.current.holdToTalkEnabled || !isSessionStartingOrActiveRef.current || isMicMutedRef.current) {
+      return;
+    }
+    const useManualVad = Boolean(demoAudioConfigRef.current.manualVadEnabled);
+    const res = holdToTalkRef.current.press(useManualVad);
+    if (!res.started) return;
+    setIsPttPressed(true);
+    if (
+      isAISpeakingRef.current ||
+      audioSourcesRef.current.length > 0 ||
+      pendingOutputBuffersRef.current.length > 0
+    ) {
+      triggerManualInterrupt();
+    }
+    if (geminiServiceRef.current && audioContextRef.current?.state === 'running') {
+      if (res.emitActivityStart) {
+        geminiServiceRef.current.sendActivityStart();
+      }
+      for (const preFrame of res.preRollFrames) {
+        geminiServiceRef.current.sendAudioChunk(preFrame, false);
+      }
+    }
+    isStreamingAudioTurnRef.current = true;
+    isUserSpeakingRef.current = true;
+    wasUserSpeakingRef.current = true;
+    lastInteractionTimeRef.current = Date.now();
+    lastVoiceActivityTimeRef.current = Date.now();
+    setEmoState(prev => (prev.isListening ? prev : { ...prev, isListening: true, isThinking: false }));
+  }, []);
+
+  const handleHoldToTalkEnd = useCallback(() => {
+    const useManualVad = Boolean(demoAudioConfigRef.current.manualVadEnabled);
+    const res = holdToTalkRef.current.release(useManualVad);
+    if (!res.ended) return;
+    setIsPttPressed(false);
+    const wasStreaming = isStreamingAudioTurnRef.current;
+    isStreamingAudioTurnRef.current = false;
+    isUserSpeakingRef.current = false;
+    wasUserSpeakingRef.current = false;
+    voicedMsInTurnRef.current = 0;
+    if (geminiServiceRef.current && (wasStreaming || res.emitActivityEnd)) {
+      if (res.emitActivityEnd) {
+        geminiServiceRef.current.sendActivityEnd();
+      } else if (res.emitAudioStreamEnd) {
+        geminiServiceRef.current.completeAudioTurn();
+      }
+      clearSuppressInterruptedTurn('complete_audio_turn');
+    }
+    setEmoState(prev => {
+      if (prev.isSpeaking) return prev;
+      return { ...prev, isListening: false, isThinking: wasStreaming, volumeLevel: 0 };
+    });
+  }, [clearSuppressInterruptedTurn]);
+
+  useEffect(() => {
+    if (!emoState.isConnected || !demoAudioConfig.holdToTalkEnabled) {
+      if (holdToTalkRef.current.isActive()) {
+        handleHoldToTalkEnd();
+      }
+      return;
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) return;
+      if (isEditableKeyboardTarget(e.target)) return;
+      e.preventDefault();
+      handleHoldToTalkStart();
+    };
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      if (isEditableKeyboardTarget(e.target)) return;
+      e.preventDefault();
+      handleHoldToTalkEnd();
+    };
+    const onBlur = () => {
+      if (holdToTalkRef.current.isActive()) {
+        handleHoldToTalkEnd();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onBlur);
+    };
+  }, [emoState.isConnected, demoAudioConfig.holdToTalkEnabled, handleHoldToTalkStart, handleHoldToTalkEnd]);
 
   useEffect(() => {
     if (!error) return;
@@ -2706,14 +2929,7 @@ const App: React.FC = () => {
       // Start microphone request synchronously inside user click before any await preserves user gesture activation
       const micAvailable = Boolean(navigator.mediaDevices?.getUserMedia);
       const initialMicPromise: Promise<MediaStream> | null = micAvailable
-        ? navigator.mediaDevices.getUserMedia({
-            audio: {
-              echoCancellation: true,
-              noiseSuppression: true,
-              autoGainControl: true,
-              channelCount: 1,
-            }
-          })
+        ? navigator.mediaDevices.getUserMedia(buildAudioConstraints(demoAudioConfigRef.current, true))
         : null;
 
       // Initialize & unlock dedicated 24kHz playback AudioContext synchronously inside user click
@@ -2748,14 +2964,9 @@ const App: React.FC = () => {
             throw constraintErr;
           }
           try {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-                channelCount: 1,
-              }
-            });
+            stream = await navigator.mediaDevices.getUserMedia(
+              buildAudioConstraints(demoAudioConfigRef.current, false)
+            );
           } catch (basicErr: any) {
             if (basicErr?.name === 'NotAllowedError' || basicErr?.name === 'PermissionDeniedError') {
               throw basicErr;
@@ -2764,6 +2975,7 @@ const App: React.FC = () => {
           }
         }
         streamRef.current = stream;
+        void refreshAudioInputDevices();
         await Promise.all([ctxResumePromise, outUnlockPromise]);
       } catch (err: any) {
         console.warn("Media access failed.", err?.name || err?.message || err);
@@ -2959,6 +3171,73 @@ const App: React.FC = () => {
                   isUserSpeakingRef.current = false;
                   wasUserSpeakingRef.current = false;
                   continue;
+                }
+
+                // Voiceprint enrollment capture (does not send audio to Gemini while recording sample)
+                if (isEnrollingVoiceprintRef.current) {
+                  const enrollRes = voiceprintEnrollerRef.current.pushFrame(frame512, frameDurationMs, frameRms);
+                  if (enrollRes.done) {
+                    isEnrollingVoiceprintRef.current = false;
+                    setIsEnrollingVoiceprint(false);
+                    setEnrollmentProgress(1);
+                    if (enrollRes.profile) {
+                      speakerLockGateRef.current.setProfile(enrollRes.profile);
+                      setSpeakerProfile(enrollRes.profile);
+                      setEnrollmentNotice('Voiceprint locked and ready.');
+                      try {
+                        localStorage.setItem(VOICEPRINT_STORAGE_KEY, JSON.stringify(enrollRes.profile));
+                      } catch {
+                        // Ignore storage errors
+                      }
+                    } else {
+                      setEnrollmentNotice(enrollRes.error || 'Enrollment failed. Try again.');
+                    }
+                  } else if (now - lastEnrollProgressUiRef.current >= 120) {
+                    lastEnrollProgressUiRef.current = now;
+                    setEnrollmentProgress(enrollRes.progress);
+                  }
+                  continue;
+                }
+
+                // Hold-to-Talk Demo Mode (bypasses open-mic VAD gating; streams strictly while held)
+                if (demoAudioConfigRef.current.holdToTalkEnabled) {
+                  if (!holdToTalkRef.current.isActive()) {
+                    holdToTalkRef.current.pushIdleFrame(frame512, frameDurationMs);
+                    continue;
+                  }
+                  if (geminiServiceRef.current && ctx.state === 'running') {
+                    geminiServiceRef.current.sendAudioChunk(frame512, true);
+                  }
+                  isStreamingAudioTurnRef.current = true;
+                  isUserSpeakingRef.current = true;
+                  wasUserSpeakingRef.current = true;
+                  lastVoiceActivityTimeRef.current = now;
+                  lastInteractionTimeRef.current = now;
+                  voicedMsInTurnRef.current += frameDurationMs;
+                  continue;
+                }
+
+                // Optional Speaker Lock (off by default). Always bypasses for active barge-in / emergency stop.
+                if (
+                  demoAudioConfigRef.current.speakerLockEnabled &&
+                  speakerProfileRef.current &&
+                  !isUserSpeakingRef.current
+                ) {
+                  const bypassForSafety = shouldBypassSpeakerLockForSafety({
+                    cattechSpeakingOrQueued,
+                    latestTranscript: latestUtteranceTranscriptRef.current,
+                    holdToTalkActive: false,
+                  });
+                  const speakerEval = speakerLockGateRef.current.evaluateFrame(frame512, {
+                    rms: frameRms,
+                    enabled: true,
+                    threshold: demoAudioConfigRef.current.speakerLockThreshold,
+                    bypass: bypassForSafety,
+                  });
+                  if (!speakerEval.allowed) {
+                    speechDecisionRef.current.resetWindow();
+                    continue;
+                  }
                 }
 
                 // Legacy fallback VAD + spectrum (used ONLY as fallback when Silero probability is unavailable).
@@ -3296,6 +3575,9 @@ const App: React.FC = () => {
       const edgeDetection = new EdgeDetectionService(true);
 
       const gemini = new GeminiLiveService(outCtx, {
+        manualVad: Boolean(
+          demoAudioConfigRef.current.holdToTalkEnabled && demoAudioConfigRef.current.manualVadEnabled
+        ),
         onAudioData: (buffer) => {
           if (
             pendingInterruptRef.current &&
@@ -4064,6 +4346,12 @@ const App: React.FC = () => {
     lastContinueSentRef.current = null;
     resetTurnAudioStats();
     clearSuppressInterruptedTurn('session_reset');
+    holdToTalkRef.current.reset();
+    setIsPttPressed(false);
+    isEnrollingVoiceprintRef.current = false;
+    setIsEnrollingVoiceprint(false);
+    setEnrollmentProgress(0);
+    speakerLockGateRef.current.resetWindow();
     isStreamingAudioTurnRef.current = false;
     liveAIResponseRef.current = '';
     setLiveAIResponse('');
@@ -4228,6 +4516,40 @@ const App: React.FC = () => {
           </>
         )}
       </div>
+
+      {emoState.isConnected && demoAudioConfig.holdToTalkEnabled && !showSettings && (
+        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-50 pointer-events-auto">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.stopPropagation();
+              handleHoldToTalkStart();
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
+              handleHoldToTalkEnd();
+            }}
+            onPointerCancel={(e) => {
+              e.stopPropagation();
+              handleHoldToTalkEnd();
+            }}
+            onPointerLeave={(e) => {
+              if (isPttPressed) {
+                e.stopPropagation();
+                handleHoldToTalkEnd();
+              }
+            }}
+            onClick={(e) => e.stopPropagation()}
+            className={`px-5 py-2.5 rounded-full text-xs font-mono tracking-wider uppercase border backdrop-blur-md transition-all select-none ${
+              isPttPressed
+                ? 'bg-cyan-500/30 border-cyan-400 text-cyan-100 scale-95 shadow-[0_0_20px_rgba(34,211,238,0.45)]'
+                : 'bg-black/60 border-white/20 text-white/80 hover:border-cyan-400/50 hover:text-white'
+            }`}
+          >
+            {isPttPressed ? 'Listening... Release to Send' : 'Hold Space / Press to Talk'}
+          </button>
+        </div>
+      )}
 
       {emoState.isConnected && (
         <>
@@ -4536,6 +4858,158 @@ const App: React.FC = () => {
                   <p className="text-[9px] text-white/30 mt-2">
                     {enableCamera ? 'Permission for AI to auto-enable camera' : 'Camera access blocked'}
                   </p>
+                </div>
+              </div>
+
+              {/* Noisy Room / Demo Mode */}
+              <div className="pt-6 border-t border-white/10 space-y-4">
+                <div className="flex items-center gap-2 text-[10px] font-mono text-cyan-400 opacity-80 uppercase tracking-widest font-semibold">
+                  <Mic size={12} />
+                  <span>Noisy Room / Demo Mode</span>
+                </div>
+
+                {/* Microphone Selector */}
+                <div>
+                  <label className="block text-xs text-white/70 font-medium mb-1.5">
+                    Microphone Input
+                  </label>
+                  <select
+                    value={demoAudioConfig.selectedMicDeviceId}
+                    onChange={(e) =>
+                      setDemoAudioConfig(prev => ({ ...prev, selectedMicDeviceId: e.target.value }))
+                    }
+                    className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs text-white/90 focus:outline-none focus:border-cyan-400/60"
+                  >
+                    <option value="" className="bg-[#0a0a0a]">System Default</option>
+                    {audioInputDevices.map((d) => (
+                      <option key={d.deviceId} value={d.deviceId} className="bg-[#0a0a0a]">
+                        {d.label}
+                      </option>
+                    ))}
+                  </select>
+                  {micDeviceError ? (
+                    <p className="text-[9px] text-amber-400/80 mt-1">{micDeviceError}</p>
+                  ) : (
+                    <p className="text-[9px] text-white/30 mt-1">
+                      Reconnect session after switching microphone.
+                    </p>
+                  )}
+                </div>
+
+                {/* Auto Gain Control */}
+                <label className="flex items-center justify-between cursor-pointer">
+                  <div>
+                    <span className="text-xs text-white/70 font-medium block">Auto Gain Control (AGC)</span>
+                    <span className="text-[9px] text-white/30 block">Turn OFF in noisy rooms to avoid boosting distant voices</span>
+                  </div>
+                  <div className="relative shrink-0 ml-3">
+                    <input
+                      type="checkbox"
+                      checked={demoAudioConfig.autoGainControl}
+                      onChange={(e) =>
+                        setDemoAudioConfig(prev => ({ ...prev, autoGainControl: e.target.checked }))
+                      }
+                      className="sr-only"
+                    />
+                    <div className={`w-12 h-6 rounded-full transition-colors ${demoAudioConfig.autoGainControl ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                      <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${demoAudioConfig.autoGainControl ? 'translate-x-6' : 'translate-x-0'}`} />
+                    </div>
+                  </div>
+                </label>
+
+                {/* Hold-to-Talk */}
+                <label className="flex items-center justify-between cursor-pointer">
+                  <div>
+                    <span className="text-xs text-white/70 font-medium block">Hold-to-Talk (Space)</span>
+                    <span className="text-[9px] text-white/30 block">Only sends audio while holding Space or the button</span>
+                  </div>
+                  <div className="relative shrink-0 ml-3">
+                    <input
+                      type="checkbox"
+                      checked={demoAudioConfig.holdToTalkEnabled}
+                      onChange={(e) =>
+                        setDemoAudioConfig(prev => ({ ...prev, holdToTalkEnabled: e.target.checked }))
+                      }
+                      className="sr-only"
+                    />
+                    <div className={`w-12 h-6 rounded-full transition-colors ${demoAudioConfig.holdToTalkEnabled ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                      <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${demoAudioConfig.holdToTalkEnabled ? 'translate-x-6' : 'translate-x-0'}`} />
+                    </div>
+                  </div>
+                </label>
+
+                {/* Optional Manual Live VAD */}
+                {demoAudioConfig.holdToTalkEnabled && (
+                  <label className="flex items-center justify-between cursor-pointer pl-3 border-l border-cyan-500/30">
+                    <div>
+                      <span className="text-[11px] text-white/70 font-medium block">Manual Live VAD (Advanced)</span>
+                      <span className="text-[9px] text-white/30 block">Uses activityStart/activityEnd (applies on next session)</span>
+                    </div>
+                    <div className="relative shrink-0 ml-3">
+                      <input
+                        type="checkbox"
+                        checked={demoAudioConfig.manualVadEnabled}
+                        onChange={(e) =>
+                          setDemoAudioConfig(prev => ({ ...prev, manualVadEnabled: e.target.checked }))
+                        }
+                        className="sr-only"
+                      />
+                      <div className={`w-10 h-5 rounded-full transition-colors ${demoAudioConfig.manualVadEnabled ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                        <div className={`w-3.5 h-3.5 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-[3px] ml-[3px] ${demoAudioConfig.manualVadEnabled ? 'translate-x-5' : 'translate-x-0'}`} />
+                      </div>
+                    </div>
+                  </label>
+                )}
+
+                {/* Lightweight Speaker Lock */}
+                <div className="pt-2 border-t border-white/5 space-y-2.5">
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div>
+                      <span className="text-xs text-white/70 font-medium block">Lock to My Voice</span>
+                      <span className="text-[9px] text-white/30 block">
+                        Filters non-matching talkers; stop/barge-in always allowed
+                      </span>
+                    </div>
+                    <div className="relative shrink-0 ml-3">
+                      <input
+                        type="checkbox"
+                        checked={demoAudioConfig.speakerLockEnabled}
+                        onChange={(e) =>
+                          setDemoAudioConfig(prev => ({ ...prev, speakerLockEnabled: e.target.checked }))
+                        }
+                        className="sr-only"
+                      />
+                      <div className={`w-12 h-6 rounded-full transition-colors ${demoAudioConfig.speakerLockEnabled ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                        <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${demoAudioConfig.speakerLockEnabled ? 'translate-x-6' : 'translate-x-0'}`} />
+                      </div>
+                    </div>
+                  </label>
+
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      disabled={isEnrollingVoiceprint}
+                      onClick={startVoiceprintEnrollment}
+                      className="flex-1 bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 hover:border-cyan-500/40 py-2 rounded-xl text-[10px] font-mono uppercase tracking-wider text-white/80 transition-all"
+                    >
+                      {isEnrollingVoiceprint
+                        ? `Recording ${Math.round(enrollmentProgress * 100)}%`
+                        : speakerProfile
+                          ? 'Re-Enroll Voice'
+                          : 'Enroll Voice (~3s)'}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!speakerProfile && !isEnrollingVoiceprint}
+                      onClick={resetVoiceprint}
+                      className="px-3 bg-white/5 hover:bg-red-500/15 disabled:opacity-40 border border-white/10 hover:border-red-500/40 py-2 rounded-xl text-[10px] font-mono uppercase tracking-wider text-white/70 hover:text-red-300 transition-all"
+                    >
+                      Reset Voiceprint
+                    </button>
+                  </div>
+                  {enrollmentNotice && (
+                    <p className="text-[9px] text-cyan-300/80">{enrollmentNotice}</p>
+                  )}
                 </div>
               </div>
 

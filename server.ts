@@ -1078,7 +1078,12 @@ async function startServer() {
     let isUserAudioStreaming = false;
     let latestUserInputText = "";
     let latestAiOutputText = "";
-    let storedSetupPayload: { memory: string; recentConversation: string; reconnectInstruction: string } | null = null;
+    let storedSetupPayload: {
+      memory: string;
+      recentConversation: string;
+      reconnectInstruction: string;
+      manualVad?: boolean;
+    } | null = null;
     let asrFallbackDropped = false;
     let currentAsrEnabledOptions: Array<"customVocabulary" | "languageCodes"> = [];
     const pendingToolCallIds = new Set<string>();
@@ -1192,6 +1197,18 @@ async function startServer() {
           session.sendRealtimeInput({
             audioStreamEnd: true,
           });
+        } else if (msg.type === "activityStart") {
+          lastAudioInputTime = Date.now();
+          isUserAudioStreaming = true;
+          session.sendRealtimeInput({
+            activityStart: {},
+          });
+        } else if (msg.type === "activityEnd") {
+          lastAudioInputTime = Date.now();
+          isUserAudioStreaming = false;
+          session.sendRealtimeInput({
+            activityEnd: {},
+          });
         } else if (msg.type === "text" && typeof msg.text === "string" && msg.text.trim()) {
           lastAudioInputTime = Date.now();
           isUserAudioStreaming = false;
@@ -1302,12 +1319,16 @@ async function startServer() {
               },
             },
             realtimeInputConfig: {
-              automaticActivityDetection: {
-                startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
-                endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-                prefixPaddingMs: 300,
-                silenceDurationMs: 1800,
-              },
+              automaticActivityDetection:
+                storedSetupPayload?.manualVad ||
+                /^(on|true|1|yes)$/i.test((process.env.LIVE_MANUAL_VAD || "").trim())
+                  ? { disabled: true }
+                  : {
+                      startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
+                      endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
+                      prefixPaddingMs: 300,
+                      silenceDurationMs: 1800,
+                    },
             },
             systemInstruction,
             tools: [{ functionDeclarations }],
@@ -1606,11 +1627,16 @@ async function startServer() {
       }
 
       if (msg.type === "setup") {
+        const manualVad = msg.manualVad === true;
         storedSetupPayload = {
           memory: typeof msg.memory === "string" ? msg.memory : "",
           recentConversation: typeof msg.recentConversation === "string" ? msg.recentConversation : "",
           reconnectInstruction: typeof msg.reconnectInstruction === "string" ? msg.reconnectInstruction : "",
+          manualVad,
         };
+        if (manualVad) {
+          console.log("[GeminiLiveServer] Manual VAD enabled for session (automaticActivityDetection.disabled=true)");
+        }
 
         if (sessionPromise || activeSession) return;
         await startUpstreamSession(false);
