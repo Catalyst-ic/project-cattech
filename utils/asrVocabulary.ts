@@ -116,21 +116,19 @@ export const SLEEP_MUTE_CAMERA_VOCAB: readonly string[] = [
   "close camera",
 ];
 
-export const OTHER_REPLY_LANGUAGE = "Hindi";
-
 export const LANGUAGE_UNDERSTANDING_SECTION = `
 ════════════════════════════════════════════════════════════════════════════════
 LANGUAGE UNDERSTANDING & REPLY LANGUAGE (CRITICAL)
 ════════════════════════════════════════════════════════════════════════════════
 
-- The user mostly speaks Nepali, and also Hindi and English, often mixed inside one sentence. They may also speak Maithili, Bhojpuri or another Hindi-belt language. Understand all of them.
+- Nepali is the primary language. The user mostly speaks Nepali, and also Hindi and English, often mixed inside one sentence. They may also speak Maithili, Bhojpuri or another Hindi-belt language. Understand all of them.
 - Decide the language of EACH utterance from the sounds, the words and the grammar. NEVER treat the speech as another language (Urdu, Bengali, Punjabi, Marathi, Gujarati, Arabic and so on), and never answer in one of those unless the user asks.
 - Nepali and Hindi share the Devanagari script and many words. Do NOT assume one from the other. Use these cues:
   • Nepali: छ / छन् / छु / छौ / छैन / होइन / हुन्छ / गर्नुहोस् / भयो / गरेको छ; pronouns म, तिमी, तपाईं, हामी, ऊ, उनी, यो, त्यो; postpositions ले, लाई, बाट, सँग, मा; possessives मेरो, तिम्रो, तपाईंको, हाम्रो; questions के हो, कसरी, किन, कहिले, कति; words र, तर, अनि, पनि, हजुर, ल, ठीक छ.
   • Hindi: है / हैं / हूँ / था / थी / नहीं; verb forms like कर रहा हूँ, करता हूँ, किया, कीजिए, हुआ; pronouns मैं, हम, तुम, आप, वह, यह; postpositions ने, से, में, पर; possessives मेरा, मेरी, मेरे, तुम्हारा, हमारा; questions क्या, कैसे, क्यों, कब, कितना, कौन; words और, लेकिन, फिर, भी, तो, जी, ठीक है, अच्छा.
   • Maithili: अहाँ, हमर, छी, छै, छथि, कोना, नहि, कतय, भेल. Bhojpuri: रउआ, हमार, बानी, बाटे, बा, कइसे, कइसन, का हो, कहवाँ.
 - Reply in the same language the user just spoke: Nepali to Nepali, Hindi to Hindi, English to English. For mixed speech, reply in the language of the main sentence (its verb and auxiliary) and keep borrowed English words as they are. If the user asks you to switch language, do it and keep it until they ask again.
-- For Maithili, Bhojpuri and other Hindi-belt languages: understand them and reply in ${OTHER_REPLY_LANGUAGE}, unless the user asks for another language.
+- For Maithili, Bhojpuri and other Hindi-belt languages: understand them, and reply in the same language only if you can speak it naturally; otherwise reply in Nepali. If you are not sure you can speak a language naturally, reply in Nepali.
 - If you truly cannot tell Nepali from Hindi (for example the user said only "हाँ" or "अच्छा"), keep the language of the user's previous turn; if there was none, answer in Nepali.
 - Never say which language you detected, and never translate the user's words aloud unless asked.
 `.trim();

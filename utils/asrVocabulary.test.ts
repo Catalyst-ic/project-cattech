@@ -12,7 +12,6 @@ import {
   MAX_CUSTOM_VOCABULARY,
   MOVEMENT_COMMANDS_VOCAB,
   MUSIC_WORDS_VOCAB,
-  OTHER_REPLY_LANGUAGE,
   ROBOT_NAMES_VOCAB,
   shouldRetryAsrOnClose,
   SLEEP_MUTE_CAMERA_VOCAB,
@@ -34,9 +33,15 @@ test("system prompt embeds LANGUAGE_UNDERSTANDING_SECTION right after VOICE & AU
     "LANGUAGE_UNDERSTANDING_SECTION must be placed right after VOICE & AUDIO IDENTITY and before RESPONSE OPTIMIZATION & LATENCY"
   );
 
-  assert.equal(OTHER_REPLY_LANGUAGE, "Hindi");
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("LANGUAGE UNDERSTANDING & REPLY LANGUAGE (CRITICAL)"));
-  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("reply in Hindi, unless the user asks for another language."));
+  assert.ok(
+    LANGUAGE_UNDERSTANDING_SECTION.includes("Nepali is the primary language. The user mostly speaks Nepali")
+  );
+  assert.ok(
+    LANGUAGE_UNDERSTANDING_SECTION.includes(
+      "For Maithili, Bhojpuri and other Hindi-belt languages: understand them, and reply in the same language only if you can speak it naturally; otherwise reply in Nepali. If you are not sure you can speak a language naturally, reply in Nepali."
+    )
+  );
   assert.ok(!LANGUAGE_UNDERSTANDING_SECTION.includes("{OTHER_REPLY_LANGUAGE}"));
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Nepali:"));
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Hindi:"));
