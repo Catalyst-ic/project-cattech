@@ -176,6 +176,19 @@ interface ServiceConfig {
     onCommandToolCall?: (toolName: string) => void;
     onEmptyOrNoSpeechModelTurn?: (reason: 'suppressed_non_speech' | 'empty_turn') => void;
     manualVad?: boolean;
+    personality?: CattechPersonality;
+}
+
+export type CattechPersonality = 'assistant' | 'pet';
+export const PERSONALITY_STORAGE_KEY = 'cattech_personality';
+
+export function readStoredPersonality(): CattechPersonality {
+    try {
+        const stored = localStorage.getItem(PERSONALITY_STORAGE_KEY);
+        return stored === 'pet' ? 'pet' : 'assistant';
+    } catch {
+        return 'assistant';
+    }
 }
 
 export class GeminiLiveService {
@@ -902,11 +915,14 @@ export class GeminiLiveService {
 
                     const reconnectInstruction = this.buildReconnectInstruction(isReconnection);
 
+                    const personality = readStoredPersonality();
+
                     this.websocket?.send(JSON.stringify({
                         type: "setup",
                         memory: storedMemory,
                         recentConversation,
                         reconnectInstruction,
+                        personality,
                         ...(this.config.manualVad ? { manualVad: true } : {}),
                     }));
                     this.hasSentSetupMessage = true;

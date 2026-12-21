@@ -2,8 +2,11 @@ import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { CatTechFace } from './components/CatTechFace';
 import {
   GeminiLiveService,
+  PERSONALITY_STORAGE_KEY,
+  readStoredPersonality,
   isStandaloneNoSpeechOutput,
   sanitizeTranscriptChunk,
+  type CattechPersonality,
   type MusicControlResult,
   type QueueControlResult
 } from './services/geminiLiveService';
@@ -217,6 +220,34 @@ const App: React.FC = () => {
       // Ignore storage errors
     }
   }, [voiceConfig]);
+
+  const [personality, setPersonality] = useState<CattechPersonality>(() => readStoredPersonality());
+  const personalityReconnectInFlightRef = useRef(false);
+
+  const handlePersonalityChange = useCallback(async (next: CattechPersonality) => {
+    if (next === personality) return;
+    setPersonality(next);
+    try {
+      localStorage.setItem(PERSONALITY_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors
+    }
+
+    const activeService = geminiServiceRef.current;
+    if (!activeService || !isSessionStartingOrActiveRef.current || personalityReconnectInFlightRef.current) {
+      return;
+    }
+
+    personalityReconnectInFlightRef.current = true;
+    try {
+      activeService.disconnect();
+      await activeService.connect();
+    } catch (err: any) {
+      console.warn('[App] Failed to reconnect after personality change:', err?.message || err);
+    } finally {
+      personalityReconnectInFlightRef.current = false;
+    }
+  }, [personality]);
 
   const [isConnecting, setIsConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -4677,8 +4708,32 @@ const App: React.FC = () => {
 
             <div className="overflow-y-auto custom-scrollbar p-6 space-y-8">
 
-              {/* VOICE SYNTHESIS SETTINGS */}
+              {/* PERSONALITY SELECTOR */}
               <div>
+                <div className="flex items-center gap-2 mb-3 text-[10px] font-mono text-cyan-400 opacity-80 uppercase tracking-widest font-semibold">
+                  <Activity size={12} />
+                  <span>Personality</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(['assistant', 'pet'] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => void handlePersonalityChange(mode)}
+                      className={`py-2.5 px-3 rounded-xl text-xs font-mono uppercase tracking-wider border transition-all ${
+                        personality === mode
+                          ? 'bg-cyan-500 text-black border-cyan-400 font-bold shadow-[0_0_15px_rgba(34,211,238,0.3)]'
+                          : 'bg-white/5 text-white/70 border-white/10 hover:bg-white/10 hover:text-white'
+                      }`}
+                    >
+                      {mode === 'assistant' ? 'Assistant' : 'Pet'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* VOICE SYNTHESIS SETTINGS */}
+              <div className="pt-6 border-t border-white/10">
                 <div className="flex items-center gap-2 mb-4 text-[10px] font-mono text-cyan-400 opacity-80 uppercase tracking-widest font-semibold">
                   <Volume2 size={12} />
                   <span>Voice Synthesis Engine</span>

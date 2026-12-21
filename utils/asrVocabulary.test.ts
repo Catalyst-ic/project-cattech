@@ -33,20 +33,21 @@ test("system prompt embeds LANGUAGE_UNDERSTANDING_SECTION right after VOICE & AU
     "LANGUAGE_UNDERSTANDING_SECTION must be placed right after VOICE & AUDIO IDENTITY and before RESPONSE OPTIMIZATION & LATENCY"
   );
 
-  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("LANGUAGE UNDERSTANDING & REPLY LANGUAGE (CRITICAL)"));
-  assert.ok(
-    LANGUAGE_UNDERSTANDING_SECTION.includes("Nepali is the primary language. The user mostly speaks Nepali")
-  );
-  assert.ok(
-    LANGUAGE_UNDERSTANDING_SECTION.includes(
-      "For Maithili, Bhojpuri and other Hindi-belt languages: understand them, and reply in the same language only if you can speak it naturally; otherwise reply in Nepali. If you are not sure you can speak a language naturally, reply in Nepali."
-    )
-  );
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("DEFAULT IS NEPALI"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("DEFAULT LANGUAGE: NEPALI"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("ONLY when spoken to in Hindi"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("ONLY when spoken to in English"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Hindi-derived"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Maithili, Bhojpuri, Punjabi"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Spanish, Korean, Chinese"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("DO NOT DRIFT INTO HINDI"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("IMMEDIATELY switch back to **Nepali**"));
   assert.ok(!LANGUAGE_UNDERSTANDING_SECTION.includes("{OTHER_REPLY_LANGUAGE}"));
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Nepali:"));
-  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Hindi:"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Hindi (switch ONLY when these are clearly present):"));
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Maithili:"));
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Bhojpuri:"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Punjabi:"));
 });
 
 test("buildCustomVocabulary trims, de-duplicates, drops empties, preserves priority, and caps at 100", () => {
@@ -73,6 +74,10 @@ test("buildCustomVocabulary trims, de-duplicates, drops empties, preserves prior
   assert.equal(new Set(defaults.map((item) => item.toLowerCase())).size, defaults.length);
   assert.equal(defaults[0], ROBOT_NAMES_VOCAB[0]);
   assert.ok(defaults.includes("क्याटटेक"));
+  assert.ok(
+    defaults.indexOf("क्याटटेक") < defaults.indexOf("कैटटेक"),
+    "Nepali spelling क्याटटेक should take priority over Hindi spelling कैटटेक"
+  );
   assert.ok(defaults.includes("अगाडि"));
   assert.ok(defaults.includes("गीत बजाउनुहोस्"));
   assert.ok(defaults.includes("गाना चलाओ"));
