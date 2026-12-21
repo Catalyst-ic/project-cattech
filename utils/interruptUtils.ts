@@ -167,7 +167,12 @@ export interface LastCompletedAiTurn {
 export type DuplicateCheckResult = 'duplicate' | 'distinct' | 'pending';
 
 export function normalizeDuplicateTurnText(text: string): string {
-  return text.trim().toLowerCase().replace(/\s+/g, ' ');
+  return text
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 export function isUnpromptedPostTurnWindow(
@@ -190,7 +195,7 @@ export function evaluateDuplicateAiPrefix(
   const normalizedPrefix = normalizeDuplicateTurnText(prefixText);
   if (!normalizedPrefix) return 'pending';
 
-  const lastNorm = lastTurn.normalized;
+  const lastNorm = normalizeDuplicateTurnText(lastTurn.normalized);
   if (!lastNorm) return 'distinct';
 
   if (lastTurn.hadNewAudioAfter && lastNorm.length < 28) {
@@ -213,6 +218,89 @@ export function evaluateDuplicateAiPrefix(
   }
 
   return 'pending';
+}
+
+function hasContiguousWordOverlap(sourceWords: string[], candidateWords: string[], span: number): boolean {
+  if (sourceWords.length < span || candidateWords.length < span) return false;
+  for (let i = 0; i <= candidateWords.length - span; i++) {
+    const phrase = candidateWords.slice(i, i + span).join(' ');
+    for (let j = 0; j <= sourceWords.length - span; j++) {
+      if (sourceWords.slice(j, j + span).join(' ') === phrase) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Catches repeated AI turns even when punctuation differs, a short filler opener
+ * was prepended (e.g. "Oh, ..."), a later sentence was repeated, or hangover/noise
+ * audio flipped `hadNewAudioAfter` before a verbatim repeat.
+ */
+export function isContainedOrRepeatedAiTurn(
+  lastTurn: LastCompletedAiTurn | null,
+  candidateText: string,
+  isTurnComplete: boolean,
+  nowMs: number = Date.now()
+): boolean {
+  if (!lastTurn || lastTurn.hadNewInputAfter) return false;
+  if (nowMs - lastTurn.at >= DUPLICATE_TURN_WINDOW_MS) return false;
+
+  const lastNorm = normalizeDuplicateTurnText(lastTurn.normalized);
+  const candNorm = normalizeDuplicateTurnText(candidateText);
+  if (!lastNorm || !candNorm) return false;
+
+  if (isTurnComplete) {
+    if (candNorm === lastNorm) return true;
+    const minLen = Math.min(candNorm.length, lastNorm.length);
+    const maxLen = Math.max(candNorm.length, lastNorm.length);
+    if (
+      lastNorm.length >= 6 &&
+      candNorm.length <= lastNorm.length + 12 &&
+      (lastNorm.includes(candNorm) || candNorm.includes(lastNorm)) &&
+      minLen >= Math.floor(maxLen * 0.7)
+    ) {
+      return true;
+    }
+
+    const lastWords = lastNorm.split(' ').filter(Boolean);
+    const candWords = candNorm.split(' ').filter(Boolean);
+    if (
+      lastWords.length >= 4 &&
+      candWords.length >= 4 &&
+      candWords.length <= lastWords.length + 3 &&
+      lastWords.length <= candWords.length + 4
+    ) {
+      const lastWordSet = new Set(lastWords);
+      let shared = 0;
+      for (const w of candWords) {
+        if (lastWordSet.has(w)) shared++;
+      }
+      if (shared / Math.max(lastWords.length, candWords.length) >= 0.8) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Streaming check for repeats that diverge in the first few characters (filler prefix / suffix repeat)
+  if (candNorm.length < 24) return false;
+  if (lastNorm.includes(candNorm)) return true;
+  if (lastNorm.length >= 24 && candNorm.includes(lastNorm) && candNorm.length <= lastNorm.length + 16) {
+    return true;
+  }
+  const lastWords = lastNorm.split(' ').filter(Boolean);
+  const candWords = candNorm.split(' ').filter(Boolean);
+  if (
+    lastWords.length >= 5 &&
+    candWords.length >= 5 &&
+    candNorm.length <= lastNorm.length + 20 &&
+    hasContiguousWordOverlap(lastWords, candWords, 5)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 export interface SoftInterruptTurnCompleteParams {

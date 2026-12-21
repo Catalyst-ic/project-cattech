@@ -3114,7 +3114,7 @@ const App: React.FC = () => {
                     turnHadCattechSpeakingRef.current = true;
                   }
                   if (geminiServiceRef.current && ctx.state === 'running') {
-                    geminiServiceRef.current.sendAudioChunk(frame512);
+                    geminiServiceRef.current.sendAudioChunk(frame512, decision.isSpeech);
                   }
                   isStreamingAudioTurnRef.current = true;
                   isUserSpeakingRef.current = true;
@@ -3554,7 +3554,7 @@ const App: React.FC = () => {
           }
         },
         onEmptyOrNoSpeechModelTurn: () => {
-          if (pendingInterruptRef.current) {
+          if (pendingInterruptRef.current || hasRealAiReplyAfterConfirmRef.current) {
             return;
           }
           const confirmed = lastConfirmedInterruptRef.current;
@@ -3645,6 +3645,9 @@ const App: React.FC = () => {
           if (!pendingInterruptRef.current) {
             latestUtteranceTranscriptRef.current = '';
             latestUtteranceFirstTranscriptAtRef.current = null;
+            if (hasRealAiReplyAfterConfirmRef.current) {
+              lastConfirmedInterruptRef.current = null;
+            }
             checkNoAudibleAudioPlayed();
             resetTurnAudioStats();
           }

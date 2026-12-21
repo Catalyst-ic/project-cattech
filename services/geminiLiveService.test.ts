@@ -675,7 +675,91 @@ test("handleServerMessage never logs suppressed <no speech> turns to [chat]", as
   }
 });
 
+test("handleServerMessage catches punctuation-variant & filler-prefixed repeats across hangover silence and backchannels, and clears lastUserInput on contextUpdate", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
 
+  let service: GeminiLiveService | null = null;
+  try {
+    const sentMessages: any[] = [];
+    const emittedCaptions: string[] = [];
+    let interruptedCount = 0;
+    let audioChunkCount = 0;
 
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {
+          audioChunkCount += 1;
+        },
+        onFaceUpdate: () => {},
+        onInterrupted: () => {
+          interruptedCount += 1;
+        },
+        onTurnComplete: () => {},
+        onModelText: (t) => emittedCaptions.push(t),
+      }
+    );
 
+    const svcInternal = service as unknown as {
+      websocket: { readyState: number; bufferedAmount: number; send: (s: string) => void };
+      isConnected: boolean;
+      hasSentSetup: boolean;
+      handleServerMessage: (data: unknown) => Promise<void>;
+    };
+    svcInternal.websocket = {
+      readyState: 1,
+      bufferedAmount: 0,
+      send: (raw: string) => {
+        try {
+          sentMessages.push(JSON.parse(raw));
+        } catch {
+          // ignore non-json
+        }
+      },
+    };
+    svcInternal.isConnected = true;
+    svcInternal.hasSentSetup = true;
 
+    const handle = svcInternal.handleServerMessage.bind(service);
+
+    // Turn 1: User asks, AI gives a short answer, turnComplete syncs context with cleared lastUserInput
+    await handle({ type: "inputTranscript", text: "Who is on the team?" });
+    await handle({ type: "outputTranscript", text: "Sure, it's Alex and Sam!" });
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "turnComplete" });
+
+    const contextUpdates = sentMessages.filter((m) => m.type === "contextUpdate");
+    assert.ok(contextUpdates.length >= 1, "must send contextUpdate on turnComplete");
+    assert.equal(
+      contextUpdates[contextUpdates.length - 1].lastUserInput,
+      "",
+      "contextUpdate after turnComplete must clear lastUserInput so renewal does not re-answer it"
+    );
+
+    // Post-turn hangover silence frames (hasActiveSpeech=false) + backchannel noise must NOT disable duplicate suppression
+    service.sendAudioChunk(new Float32Array(512), false);
+    await handle({ type: "inputTranscript", text: "mm-hmm" });
+
+    // Unprompted Turn 2 repeats Turn 1 with slightly different punctuation and filler prefix
+    await handle({ type: "outputTranscript", text: "Oh, sure, it's Alex and Sam." });
+    await handle({ type: "audio", data: btoa("\x03\x00\x04\x00") });
+    await handle({ type: "turnComplete" });
+
+    assert.ok(interruptedCount >= 1, "unprompted repeat after silence/backchannel must be suppressed");
+    assert.equal(audioChunkCount, 1, "repeated turn audio must not play after Turn 1");
+  } finally {
+    service?.disconnect();
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});

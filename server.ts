@@ -1257,7 +1257,7 @@ async function startServer() {
         if (latestUserInputText) {
           reconnectInstruction = `\n\n**CONTEXT UPDATE:** The active conversation session was renewed. The user was speaking to you and just said: "${latestUserInputText}". Respond directly to what they said in the context of the recent conversation above. Do not greet, apologize, or mention any reconnection.`;
         } else {
-          reconnectInstruction = `\n\n**CONTEXT UPDATE:** The active conversation session was renewed. Continue seamlessly based on the recent conversation above. Wait attentively for the user or continue naturally if you were speaking. Do not greet, apologize, or mention any reconnection.`;
+          reconnectInstruction = `\n\n**CONTEXT UPDATE:** The active conversation session was renewed. Wait silently and attentively until the user speaks again. Do not repeat anything from the recent conversation above, and do not greet, apologize, or mention any reconnection.`;
         }
       }
 
@@ -1541,7 +1541,7 @@ async function startServer() {
         if (storedSetupPayload && typeof msg.conversation === "string") {
           storedSetupPayload.recentConversation = msg.conversation;
         }
-        if (typeof msg.lastUserInput === "string" && msg.lastUserInput.trim()) {
+        if (typeof msg.lastUserInput === "string") {
           latestUserInputText = msg.lastUserInput.trim();
         }
         return;

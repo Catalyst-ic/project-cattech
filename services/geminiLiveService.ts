@@ -3,10 +3,12 @@ import { arrayBufferToBase64 } from "../utils/audioUtils";
 import {
     DUPLICATE_CHECK_AUDIO_HOLD_MS,
     evaluateDuplicateAiPrefix,
+    isContainedOrRepeatedAiTurn,
     isUnpromptedPostTurnWindow,
     LastCompletedAiTurn,
     normalizeDuplicateTurnText,
 } from "../utils/interruptUtils";
+import { hasLatinOrDevanagariLetters, isBackchannelOnlyTranscript } from "../utils/affect";
 
 const NON_SPEECH_MARKER_REGEX =
     /<[^>]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^>]*>|&lt;(?:(?!&gt;).)*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)(?:(?!&gt;).)*&gt;|＜[^＞]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^＞]*＞|\[[^\]]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^\]]*\]|\{[^}]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^}]*\}|\(\s*(?:no[\s_-]*(?:user[\s_-]*)?speech(?:[\s_-]*detected)?|no[\s_-]*audio|noise|silence(?:[\s_-]*detected)?|inaudible|unintelligible|pause|background[\s_-]+(?:noise|music)|music|static|cough|sigh|breath|thinking|thought)\s*\)|(?:<|\[|\{|\(|＜|&lt;)\s*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible)[^\n>\}\)\]＞]*$/gi;
@@ -361,7 +363,7 @@ export class GeminiLiveService {
         }
     }
 
-    sendAudioChunk(float32Data: Float32Array) {
+    sendAudioChunk(float32Data: Float32Array, hasActiveSpeech = true) {
         const int16Data = this.float32ToInt16(float32Data);
         const base64Audio = arrayBufferToBase64(int16Data.buffer as ArrayBuffer);
 
@@ -376,7 +378,7 @@ export class GeminiLiveService {
                 return;
             }
 
-            if (this.lastCompletedAiTurn) {
+            if (hasActiveSpeech && this.lastCompletedAiTurn) {
                 this.lastCompletedAiTurn.hadNewAudioAfter = true;
             }
 
@@ -1625,7 +1627,10 @@ export class GeminiLiveService {
                 return;
             }
             const dupDecision = evaluateDuplicateAiPrefix(this.lastCompletedAiTurn, cleanText);
-            if (dupDecision === 'duplicate') {
+            if (
+                dupDecision === 'duplicate' ||
+                isContainedOrRepeatedAiTurn(this.lastCompletedAiTurn, cleanText, false)
+            ) {
                 this.suppressDuplicateTurn = true;
                 this.duplicateTurnDecisionMade = true;
                 this.clearPendingDuplicateAudio();
@@ -1653,7 +1658,11 @@ export class GeminiLiveService {
             this.currentInputTranscript += data.text;
             const cleaned = stripIncompleteStreamingMarker(this.currentInputTranscript).trim();
             if (cleaned && !isStandaloneNoSpeechOutput(cleaned) && !isPendingNonSpeechPrefix(cleaned)) {
-                if (this.lastCompletedAiTurn) {
+                if (
+                    this.lastCompletedAiTurn &&
+                    hasLatinOrDevanagariLetters(cleaned) &&
+                    !isBackchannelOnlyTranscript(cleaned)
+                ) {
                     this.lastCompletedAiTurn.hadNewInputAfter = true;
                 }
                 this.lastUserInput = cleaned;
@@ -1700,7 +1709,10 @@ export class GeminiLiveService {
             }
 
             const dupDecision = evaluateDuplicateAiPrefix(this.lastCompletedAiTurn, cleanedForDisplay);
-            if (dupDecision === 'duplicate') {
+            if (
+                dupDecision === 'duplicate' ||
+                isContainedOrRepeatedAiTurn(this.lastCompletedAiTurn, cleanedForDisplay, false)
+            ) {
                 this.suppressDuplicateTurn = true;
                 this.duplicateTurnDecisionMade = true;
                 this.clearPendingDuplicateAudio();
@@ -1791,37 +1803,30 @@ export class GeminiLiveService {
 
             if (
                 this.lastCompletedAiTurn &&
-                isUnpromptedPostTurnWindow(this.lastCompletedAiTurn) &&
-                spokenTranscript
+                spokenTranscript &&
+                isContainedOrRepeatedAiTurn(this.lastCompletedAiTurn, spokenTranscript, true)
             ) {
-                const normFinal = normalizeDuplicateTurnText(spokenTranscript);
-                if (
-                    normFinal &&
-                    (this.lastCompletedAiTurn.normalized.startsWith(normFinal) ||
-                        normFinal.startsWith(this.lastCompletedAiTurn.normalized))
-                ) {
-                    this.clearPendingDuplicateAudio();
-                    this.clearPendingFaceUpdate();
-                    this.duplicateTurnDecisionMade = false;
-                    this.hasAudioStartedInTurn = false;
-                    this.hasSpeechOrTextInTurn = false;
-                    this.hasToolCallInTurn = false;
-                    this.currentInputTranscript = "";
-                    this.currentTurnTranscript = "";
-                    this.lastUserInput = "";
-                    this.lastAIResponse = "";
-                    this.isProcessingInput = false;
-                    this.reportedEmptyOrNoSpeechInTurn = false;
-                    this.lastLoggedUserTranscript = "";
-                    if (this.emittedCaptionInTurn) {
-                        this.emittedCaptionInTurn = false;
-                        this.config.onModelText?.("");
-                    }
-                    this.config.onInterrupted('suppressed');
-                    console.warn("[GeminiService] Suppressed short unprompted duplicate AI speech turn at turnComplete.");
-                    this.config.onTurnComplete();
-                    return;
+                this.clearPendingDuplicateAudio();
+                this.clearPendingFaceUpdate();
+                this.duplicateTurnDecisionMade = false;
+                this.hasAudioStartedInTurn = false;
+                this.hasSpeechOrTextInTurn = false;
+                this.hasToolCallInTurn = false;
+                this.currentInputTranscript = "";
+                this.currentTurnTranscript = "";
+                this.lastUserInput = "";
+                this.lastAIResponse = "";
+                this.isProcessingInput = false;
+                this.reportedEmptyOrNoSpeechInTurn = false;
+                this.lastLoggedUserTranscript = "";
+                if (this.emittedCaptionInTurn) {
+                    this.emittedCaptionInTurn = false;
+                    this.config.onModelText?.("");
                 }
+                this.config.onInterrupted('suppressed');
+                console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn at turnComplete.");
+                this.config.onTurnComplete();
+                return;
             }
 
             if (this.pendingDuplicateCheckAudio.length > 0) {
@@ -1890,19 +1895,22 @@ export class GeminiLiveService {
                 this.isInThinkingState = false;
             }
 
-            if (this.lastUserInput && !isStandaloneNoSpeechOutput(this.lastUserInput)) {
-                this.updateConversationContext("user", this.lastUserInput);
+            const completedUserInput = this.lastUserInput;
+            const completedAiResponse = this.lastAIResponse;
+            this.lastUserInput = "";
+            this.lastAIResponse = "";
+
+            if (completedUserInput && !isStandaloneNoSpeechOutput(completedUserInput)) {
+                this.updateConversationContext("user", completedUserInput);
             }
-            if (this.lastAIResponse && !isStandaloneNoSpeechOutput(this.lastAIResponse)) {
-                this.updateConversationContext("ai", this.lastAIResponse);
+            if (completedAiResponse && !isStandaloneNoSpeechOutput(completedAiResponse)) {
+                this.updateConversationContext("ai", completedAiResponse);
             }
 
             const wasEmptyTurn = !hadSpokenAudio && !spokenTranscript && !hadToolCall;
             const shouldReportEmpty = wasEmptyTurn && !this.reportedEmptyOrNoSpeechInTurn;
             this.reportedEmptyOrNoSpeechInTurn = false;
 
-            this.lastUserInput = "";
-            this.lastAIResponse = "";
             this.isProcessingInput = false;
 
             this.config.onTurnComplete();

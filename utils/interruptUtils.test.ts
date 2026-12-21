@@ -8,6 +8,7 @@ import {
   evaluateDuplicateAiPrefix,
   getLastPlayedWords,
   INTERRUPT_RETRY_WINDOW_MS,
+  isContainedOrRepeatedAiTurn,
   isSuppressFailsafeExpired,
   isUnpromptedPostTurnWindow,
   shouldCancelSoftInterruptOnTurnComplete,
@@ -408,6 +409,92 @@ test('shouldCancelSoftInterruptOnTurnComplete never cancels while user is speaki
       hasNonBackchannelTranscriptInPause: true,
       sawRealUserTranscriptInPause: true,
     }),
+    false
+  );
+});
+
+test('isContainedOrRepeatedAiTurn catches punctuation-variant, filler-prefixed, and repeated tail turns without blocking distinct follow-ups', () => {
+  const now = 70_000;
+  const lastTurn = {
+    normalized: 'hey, that sounds great! let me check the queue for you right now.',
+    at: now - 500,
+    hadNewInputAfter: false,
+    hadNewAudioAfter: false,
+  };
+
+  // Exact match with different punctuation at turnComplete
+  assert.equal(
+    isContainedOrRepeatedAiTurn(
+      lastTurn,
+      'Hey! That sounds great, let me check the queue for you right now?',
+      true,
+      now
+    ),
+    true
+  );
+
+  // Filler-prefixed repeat caught mid-stream once >= 24 normalized chars
+  assert.equal(
+    isContainedOrRepeatedAiTurn(
+      lastTurn,
+      'Oh, hey, that sounds great! Let me check the queue',
+      false,
+      now
+    ),
+    true
+  );
+
+  // Second-sentence repeat caught mid-stream
+  assert.equal(
+    isContainedOrRepeatedAiTurn(
+      lastTurn,
+      'Let me check the queue for you right now.',
+      false,
+      now
+    ),
+    true
+  );
+
+  // Short turn repeat after hangover/audio flag at turnComplete still caught
+  assert.equal(
+    isContainedOrRepeatedAiTurn(
+      {
+        normalized: 'sure thing!',
+        at: now - 400,
+        hadNewInputAfter: false,
+        hadNewAudioAfter: true,
+      },
+      'Sure thing.',
+      true,
+      now
+    ),
+    true
+  );
+
+  // Longer genuine reply sharing a short opener must NOT be flagged
+  assert.equal(
+    isContainedOrRepeatedAiTurn(
+      {
+        normalized: 'sure!',
+        at: now - 400,
+        hadNewInputAfter: false,
+        hadNewAudioAfter: true,
+      },
+      'Sure! Here is how you solve that problem in detail.',
+      true,
+      now
+    ),
+    false
+  );
+
+  // Prompted repeat after genuine user input is allowed
+  assert.equal(
+    isContainedOrRepeatedAiTurn(
+      { ...lastTurn, hadNewInputAfter: true },
+      'Hey, that sounds great! Let me check the queue for you right now.',
+      true,
+      now
+    ),
     false
   );
 });
