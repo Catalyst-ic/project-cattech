@@ -17,13 +17,6 @@ import {
   type MusicSearchCandidate,
 } from "./utils/musicSearchUtils.ts";
 import { endsWithQuestionMark, type AffectLevel, type AffectResult } from "./utils/affect.ts";
-import {
-  buildInputAudioTranscriptionConfig,
-  connectWithAsrFallback,
-  formatAsrStartupLog,
-  LANGUAGE_UNDERSTANDING_SECTION,
-  shouldRetryAsrOnClose,
-} from "./utils/asrVocabulary.ts";
 
 const PORT = 3000;
 const HOST = "0.0.0.0";
@@ -438,8 +431,6 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
 - **NEVER describe yourself as "sarcastic" when asked "What are you?" or "Tell me about yourself."**
   • ❌ "I'm a sarcastic robot companion."
   • ✅ "I'm Cattech—your companion robot. I'm here to chat, help out, and keep things interesting."
-
-${LANGUAGE_UNDERSTANDING_SECTION}
 
 ════════════════════════════════════════════════════════════════════════════════
 RESPONSE OPTIMIZATION & LATENCY
@@ -1079,8 +1070,6 @@ async function startServer() {
     let latestUserInputText = "";
     let latestAiOutputText = "";
     let storedSetupPayload: { memory: string; recentConversation: string; reconnectInstruction: string } | null = null;
-    let asrFallbackDropped = false;
-    let currentAsrEnabledOptions: Array<"customVocabulary" | "languageCodes"> = [];
     const pendingToolCallIds = new Set<string>();
     const pendingUpstreamMessages: any[] = [];
     const maxPendingUpstreamMessages = 64;
@@ -1279,21 +1268,12 @@ async function startServer() {
       );
 
       try {
-        const asrBuild = buildInputAudioTranscriptionConfig({
-          disableAll: asrFallbackDropped,
-        });
-        currentAsrEnabledOptions = asrBuild.enabledOptions;
-        console.log(formatAsrStartupLog(asrBuild.vocabCount, asrBuild.languageCodes));
-
-        const connectResult = await connectWithAsrFallback({
-          asrBuild,
-          connect: (inputAudioTranscription) => {
-            const p = ai.live.connect({
-              model: LIVE_MODEL,
-              config: {
-                responseModalities: [Modality.AUDIO],
-                inputAudioTranscription,
-                outputAudioTranscription: {},
+        sessionPromise = ai.live.connect({
+          model: LIVE_MODEL,
+          config: {
+            responseModalities: [Modality.AUDIO],
+            inputAudioTranscription: {},
+            outputAudioTranscription: {},
             speechConfig: {
               voiceConfig: {
                 prebuiltVoiceConfig: {
@@ -1466,31 +1446,6 @@ async function startServer() {
 
               if (isClosing) return;
 
-              if (
-                clientWs.readyState === WebSocket.OPEN &&
-                shouldRetryAsrOnClose(
-                  closeCode,
-                  closeReason,
-                  sentSetupComplete,
-                  currentAsrEnabledOptions
-                )
-              ) {
-                const dropped = [...currentAsrEnabledOptions];
-                asrFallbackDropped = true;
-                currentAsrEnabledOptions = [];
-                console.warn(
-                  `[asr] Dropped option(s): ${dropped.join(", ")} (close Code=${closeCode}, Reason=${closeReason})`
-                );
-                setTimeout(() => {
-                  if (!isClosing && clientWs.readyState === WebSocket.OPEN && !activeSession && !sessionPromise) {
-                    startUpstreamSession(isRenewal).catch((fallbackErr) => {
-                      console.error("[GeminiLiveServer] ASR fallback reconnect failed:", fallbackErr);
-                    });
-                  }
-                }, 100);
-                return;
-              }
-
               // If closed normally (Code 1000/1005 idle timeout or 10-15m session duration limit) or transient network drop while client is alive:
               // Seamlessly auto-renew the upstream session with preserved conversation context without dropping clientWs!
               if (clientWs.readyState === WebSocket.OPEN && (closeCode === 1000 || closeCode === 1005 || closeCode === 1001 || closeCode === 1006)) {
@@ -1522,22 +1477,9 @@ async function startServer() {
               safeCloseWs(clientWs, 1000, "Upstream session closed");
             },
           },
-            });
-            sessionPromise = p;
-            return p;
-          },
-          onFallback: (droppedOptions, err) => {
-            asrFallbackDropped = true;
-            currentAsrEnabledOptions = [];
-            console.warn(
-              `[asr] Dropped option(s): ${droppedOptions.join(", ")} (connect failed: ${
-                err instanceof Error ? err.message : String(err)
-              })`
-            );
-          },
         });
 
-        const session = connectResult.session;
+        const session = await sessionPromise;
         if (isClosing) {
           try {
             session.close();
