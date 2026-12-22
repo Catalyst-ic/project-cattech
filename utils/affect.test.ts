@@ -133,6 +133,21 @@ test('quickAffect handles user feelings across English, Hindi, and Nepali, and i
     level: 1,
     conf: 0.85,
   });
+  assert.deepEqual(quickAffect('tell me a joke', 'user'), {
+    emotion: 'playful',
+    level: 1,
+    conf: 0.85,
+  });
+  assert.deepEqual(quickAffect('चुट्किला भन', 'user'), {
+    emotion: 'playful',
+    level: 1,
+    conf: 0.85,
+  });
+  assert.deepEqual(quickAffect('that was so funny', 'model'), {
+    emotion: 'playful',
+    level: 1,
+    conf: 0.85,
+  });
   assert.deepEqual(quickAffect('I have great news, this is amazing!', 'user'), {
     emotion: 'happy',
     level: 2,

@@ -207,7 +207,7 @@ const ANGRY_RE =
   /(?:\b(?:angry|furious|frustrated|annoyed|irritated|hate)\b|(?:^|[^\p{L}\p{M}\p{N}])(?:गुस्सा|नाराज|रिस|रिसा|gussa|risa)(?=$|[^\p{L}\p{M}\p{N}]))/iu;
 
 const LAUGH_RE =
-  /(?:\b(?:haha(?:ha)*|hehe(?:he)*|lol|lmao|rofl)\b|(?:^|[^\p{L}\p{M}\p{N}])(?:हाहा(?:हा)*|हीही)(?=$|[^\p{L}\p{M}\p{N}]))/iu;
+  /(?:\b(?:haha(?:ha)*|hehe(?:he)*|lol|lmao|rofl|jokes?|funny|hilarious|kidding|teasing|make\s+me\s+laugh)\b|(?:^|[^\p{L}\p{M}\p{N}])(?:हाहा(?:हा)*|हीही|चुट्किला|चुटकुला|जोक|मजाक|रमाइलो|हँसाउ|हंसाओ|हंसो|हाँसो)(?=$|[^\p{L}\p{M}\p{N}]))/iu;
 
 const GREAT_NEWS_RE =
   /(?:\b(?:great\s+news|good\s+news|excited|amazing|awesome|wonderful|fantastic|thrilled|woohoo|yay)\b|(?:^|[^\p{L}\p{M}\p{N}])(?:खुसीको\s+खबर|अच्छी\s+खबर|बहुत\s+खुश|एकदम\s+खुसी|कमाल|बधाई)(?=$|[^\p{L}\p{M}\p{N}]))/iu;

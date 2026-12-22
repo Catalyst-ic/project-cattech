@@ -34,7 +34,6 @@ export interface DynamicFaceConfig {
 }
 
 export interface VoiceConfig {
-  pitch: number;    // Playback rate (speed/pitch linked). Default 1.0
   timbre: number;   // EQ HighShelf gain. Default 0
   robotic: number;  // Delay feedback mix. Default 0.0
   scramble: number; // Reserved for future granulization. Default 0.0

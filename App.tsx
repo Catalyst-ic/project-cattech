@@ -13,6 +13,10 @@ import {
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem } from './types';
 import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle } from 'lucide-react';
 import { analyzeVoiceBand, createVadState, downsampleBuffer, evaluateVoiceActivity, resetVadState } from './utils/audioUtils';
+import {
+  createStreamingTimeStretcher,
+  getVoicePlaybackParams,
+} from './utils/petVoice';
 import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
 import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack } from './services/musicSearchService';
@@ -196,23 +200,28 @@ const App: React.FC = () => {
     edgeDistance: undefined
   });
 
-  // Voice Configuration State
+  // Voice Configuration State (pitch & speed are now automatic per personality mode)
   const [voiceConfig, setVoiceConfig] = useState<VoiceConfig>(() => {
     const fallback: VoiceConfig = {
-      pitch: 1.0,      // Default human-like
       timbre: 0,       // Default neutral
       robotic: 0.0,    // Default no effect
       scramble: 0.0    // Default clean
     };
     try {
       const saved = localStorage.getItem("cattech_voice_config");
-      return saved ? { ...fallback, ...JSON.parse(saved) } : fallback;
+      if (!saved) return fallback;
+      const parsed = JSON.parse(saved) as Partial<VoiceConfig>;
+      return {
+        timbre: typeof parsed.timbre === 'number' && Number.isFinite(parsed.timbre) ? parsed.timbre : fallback.timbre,
+        robotic: typeof parsed.robotic === 'number' && Number.isFinite(parsed.robotic) ? parsed.robotic : fallback.robotic,
+        scramble: typeof parsed.scramble === 'number' && Number.isFinite(parsed.scramble) ? parsed.scramble : fallback.scramble,
+      };
     } catch {
       return fallback;
     }
   });
 
-  // Persist Voice Config
+  // Persist Voice Config (strips any legacy saved `pitch` override automatically)
   useEffect(() => {
     try {
       localStorage.setItem("cattech_voice_config", JSON.stringify(voiceConfig));
@@ -223,14 +232,32 @@ const App: React.FC = () => {
 
   const [personality, setPersonality] = useState<CattechPersonality>(() => readStoredPersonality());
   const personalityReconnectInFlightRef = useRef(false);
+  const petTimeStretcherRef = useRef(createStreamingTimeStretcher());
+  const petLastSampleRateRef = useRef<number>(24000);
+  const petIdleNextTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const petIdleStepTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+  const petIdleRunningRef = useRef(false);
+  const cancelPetIdleRef = useRef<(restoreFace?: boolean) => void>(() => {});
 
   const handlePersonalityChange = useCallback(async (next: CattechPersonality) => {
     if (next === personality) return;
+    cancelPetIdleRef.current(true);
+    petTimeStretcherRef.current.reset();
     setPersonality(next);
     try {
       localStorage.setItem(PERSONALITY_STORAGE_KEY, next);
     } catch {
       // Ignore storage errors
+    }
+
+    if (!musicActiveRef.current && latestFaceRef.current.emotion !== EmoEmotion.NAP) {
+      const nextResting = { emotion: EmoEmotion.NEUTRAL, dynamicConfig: { label: 'NEUTRAL' } };
+      lastGeminiFaceRef.current = nextResting;
+      setEmoState(prev =>
+        prev.emotion === EmoEmotion.NAP || prev.musicState?.isActive
+          ? prev
+          : { ...prev, emotion: nextResting.emotion, dynamicConfig: nextResting.dynamicConfig }
+      );
     }
 
     const activeService = geminiServiceRef.current;
@@ -375,6 +402,11 @@ const App: React.FC = () => {
   const accentRestoreTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const obstacleActiveRef = useRef<boolean>(false);
   const isStandbyRef = useRef<boolean>(false);
+  const modelCalledFaceInTurnRef = useRef<boolean>(false);
+  const modelAffectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const modelAffectInFlightRef = useRef<boolean>(false);
+  const modelAffectTurnEpochRef = useRef<number>(0);
+  const lastModelAffectPhraseRef = useRef<string>('');
   const questionActiveRef = useRef<{
     qIndex: number;
     startedAt: number;
@@ -794,6 +826,7 @@ const App: React.FC = () => {
     isStreamingAudioTurnRef.current = true;
     isUserSpeakingRef.current = true;
     wasUserSpeakingRef.current = true;
+    cancelPetIdleRef.current(true);
     lastInteractionTimeRef.current = Date.now();
     lastVoiceActivityTimeRef.current = Date.now();
     setEmoState(prev => (prev.isListening ? prev : { ...prev, isListening: true, isThinking: false }));
@@ -1252,6 +1285,9 @@ const App: React.FC = () => {
     } else if (emotionHint === EmoEmotion.SAD) {
       delayMs = 6000;
     }
+    if (readStoredPersonality() === 'pet') {
+      delayMs += 5000;
+    }
 
     emotionSettleTimerRef.current = setTimeout(() => {
       emotionSettleTimerRef.current = null;
@@ -1327,6 +1363,171 @@ const App: React.FC = () => {
       questionOffTimerRef.current = null;
     }
   }, []);
+
+  const restoreLastModelFace = useCallback(() => {
+    if (musicActiveRef.current) return;
+    const last = lastGeminiFaceRef.current;
+    if (!last || latestFaceRef.current.emotion === EmoEmotion.NAP) return;
+    swapEmotion(last.emotion, last.dynamicConfig ?? { label: String(last.emotion).toUpperCase() }, {
+      guard: prev =>
+        prev.isConnected &&
+        !prev.musicState?.isActive &&
+        prev.emotion !== EmoEmotion.NAP,
+    });
+  }, [swapEmotion]);
+
+  const cancelPetIdleBehavior = useCallback((restoreFace = true) => {
+    if (petIdleNextTimerRef.current) {
+      clearTimeout(petIdleNextTimerRef.current);
+      petIdleNextTimerRef.current = null;
+    }
+    if (petIdleStepTimersRef.current.length > 0) {
+      for (const timer of petIdleStepTimersRef.current) {
+        clearTimeout(timer);
+      }
+      petIdleStepTimersRef.current = [];
+    }
+    const wasRunning = petIdleRunningRef.current;
+    petIdleRunningRef.current = false;
+    if (wasRunning && restoreFace) {
+      restoreLastModelFace();
+    }
+  }, [restoreLastModelFace]);
+
+  useEffect(() => {
+    cancelPetIdleRef.current = cancelPetIdleBehavior;
+  }, [cancelPetIdleBehavior]);
+
+  useEffect(() => {
+    const canRunIdle =
+      personality === 'pet' &&
+      readStoredPersonality() === 'pet' &&
+      emoState.isConnected &&
+      !emoState.isSpeaking &&
+      !emoState.isListening &&
+      !emoState.musicState?.isActive &&
+      emoState.emotion !== EmoEmotion.NAP;
+
+    if (!canRunIdle) {
+      cancelPetIdleBehavior(personality !== 'pet' ? true : false);
+      return;
+    }
+
+    let disposed = false;
+
+    const isStillIdle = () =>
+      !disposed &&
+      readStoredPersonality() === 'pet' &&
+      !isAISpeakingRef.current &&
+      audioSourcesRef.current.length === 0 &&
+      !isUserSpeakingRef.current &&
+      !musicActiveRef.current &&
+      latestFaceRef.current.emotion !== EmoEmotion.NAP;
+
+    const scheduleStep = (fn: () => void, ms: number) => {
+      const id = setTimeout(() => {
+        petIdleStepTimersRef.current = petIdleStepTimersRef.current.filter(t => t !== id);
+        if (!isStillIdle()) {
+          cancelPetIdleBehavior(false);
+          return;
+        }
+        fn();
+      }, ms);
+      petIdleStepTimersRef.current.push(id);
+    };
+
+    const setIdleFace = (emotion: EmoEmotion, config: DynamicFaceConfig) => {
+      swapEmotion(emotion, config, {
+        guard: prev =>
+          prev.isConnected &&
+          !prev.isSpeaking &&
+          !prev.isListening &&
+          !prev.musicState?.isActive &&
+          prev.emotion !== EmoEmotion.NAP,
+      });
+    };
+
+    const pickBehavior = (): 'look_around' | 'yawn' | 'breathe' => {
+      const idleMs = Date.now() - lastInteractionTimeRef.current;
+      const sleepyBias = idleMs >= 60_000;
+      const weights: Array<{ id: 'look_around' | 'yawn' | 'breathe'; w: number }> = sleepyBias
+        ? [
+            { id: 'yawn', w: 4 },
+            { id: 'breathe', w: 4 },
+            { id: 'look_around', w: 1 },
+          ]
+        : [
+            { id: 'breathe', w: 3 },
+            { id: 'look_around', w: 2 },
+          ];
+      const total = weights.reduce((acc, item) => acc + item.w, 0);
+      let roll = Math.random() * total;
+      for (const item of weights) {
+        roll -= item.w;
+        if (roll <= 0) return item.id;
+      }
+      return 'breathe';
+    };
+
+    const runBehavior = () => {
+      if (!isStillIdle()) {
+        cancelPetIdleBehavior(false);
+        return;
+      }
+      const behavior = pickBehavior();
+      petIdleRunningRef.current = true;
+      let durationMs = 2000;
+
+      if (behavior === 'look_around') {
+        durationMs = 2400;
+        setIdleFace(EmoEmotion.DYNAMIC, { label: 'neutral', animation: 'tilt_left' });
+        scheduleStep(() => {
+          setIdleFace(EmoEmotion.DYNAMIC, { label: 'neutral', animation: 'tilt_right' });
+        }, 1200);
+      } else if (behavior === 'yawn') {
+        durationMs = 2000;
+        setIdleFace(EmoEmotion.DYNAMIC, { label: 'sleepy', eyeShape: 'squint', mouthType: 'open' });
+      } else {
+        durationMs = 2800;
+        setIdleFace(EmoEmotion.DYNAMIC, { label: 'neutral', animation: 'breathe' });
+      }
+
+      scheduleStep(() => {
+        petIdleRunningRef.current = false;
+        restoreLastModelFace();
+        scheduleNext();
+      }, durationMs);
+    };
+
+    const scheduleNext = () => {
+      if (disposed) return;
+      if (petIdleNextTimerRef.current) {
+        clearTimeout(petIdleNextTimerRef.current);
+      }
+      const delayMs = 8000 + Math.random() * 17000;
+      petIdleNextTimerRef.current = setTimeout(() => {
+        petIdleNextTimerRef.current = null;
+        runBehavior();
+      }, delayMs);
+    };
+
+    scheduleNext();
+
+    return () => {
+      disposed = true;
+      cancelPetIdleBehavior(false);
+    };
+  }, [
+    personality,
+    emoState.isConnected,
+    emoState.isSpeaking,
+    emoState.isListening,
+    emoState.musicState?.isActive,
+    emoState.emotion === EmoEmotion.NAP,
+    cancelPetIdleBehavior,
+    restoreLastModelFace,
+    swapEmotion,
+  ]);
 
   const resetQuestionFace = useCallback(() => {
     clearQuestionOffTimer();
@@ -1685,10 +1886,32 @@ const App: React.FC = () => {
     [clearActivePlaybackState]
   );
 
-  const scheduleBufferOnOutputCtx = useCallback((ctx: AudioContext, buffer: AudioBuffer) => {
+  const scheduleBufferOnOutputCtx = useCallback((ctx: AudioContext, buffer: AudioBuffer, skipTimeStretch = false) => {
     if (!buffer || buffer.length === 0 || ctx.state !== 'running') return;
 
-    const channelData = buffer.getChannelData(0);
+    // Automatic voice preset: Pet mode uses Emo/Looi-style higher pitch + natural/bouncy speed;
+    // Assistant mode stays completely untouched at 1.0x pitch and 1.0x speed.
+    const voiceParams = getVoicePlaybackParams(readStoredPersonality());
+    const targetPitch = Math.max(0.5, Math.min(2.0, voiceParams.pitch));
+    const targetSpeed = Math.max(0.5, Math.min(2.0, voiceParams.speed));
+    let playBuffer = buffer;
+
+    if (voiceParams.usePetPreset && !skipTimeStretch) {
+      petLastSampleRateRef.current = buffer.sampleRate;
+      const stretchFactor = targetPitch / targetSpeed;
+      const stretched = petTimeStretcherRef.current.process(
+        buffer.getChannelData(0),
+        stretchFactor,
+        buffer.sampleRate
+      );
+      if (stretched.length === 0) {
+        return;
+      }
+      playBuffer = ctx.createBuffer(1, stretched.length, buffer.sampleRate);
+      playBuffer.getChannelData(0).set(stretched);
+    }
+
+    const channelData = playBuffer.getChannelData(0);
     let peak = 0;
     for (let i = 0; i < channelData.length; i++) {
       const abs = Math.abs(channelData[i]);
@@ -1734,16 +1957,16 @@ const App: React.FC = () => {
       turnAudioCompletedRef.current = false;
     }
 
-    // USE VOICE CONFIG
+    // USE VOICE CONFIG (timbre/robotic only; pitch/speed come from personality preset above)
     const config = voiceConfigRef.current;
-    const safePitch = Math.max(0.5, Math.min(2.0, Number(config.pitch) || 1.0));
+    const safePitch = targetPitch;
     const safeTimbre = Math.max(-12, Math.min(12, Number(config.timbre) || 0));
     const safeRobotic = Math.max(0, Math.min(0.95, Number(config.robotic) || 0));
 
     const source = ctx.createBufferSource();
-    source.buffer = buffer;
+    source.buffer = playBuffer;
 
-    // 1. PITCH / SPEED
+    // 1. PITCH / SPEED (Pet mode plays stretched buffer at PET_VOICE_PITCH => net speed = PET_VOICE_SPEED)
     source.playbackRate.value = safePitch;
 
     // 2. TIMBRE (EQ)
@@ -1825,7 +2048,7 @@ const App: React.FC = () => {
       });
     }
 
-    const scaledDuration = buffer.duration / safePitch;
+    const scaledDuration = playBuffer.duration / safePitch;
     nextStartTimeRef.current += scaledDuration;
     turnAudioScheduledEndCtxTimeRef.current = nextStartTimeRef.current;
 
@@ -1957,6 +2180,21 @@ const App: React.FC = () => {
     };
   }, [clearActivePlaybackState, flushPendingOutputBuffers]);
 
+  const flushPetTimeStretcher = useCallback(() => {
+    if (readStoredPersonality() !== 'pet') {
+      petTimeStretcherRef.current.reset();
+      return;
+    }
+    const tail = petTimeStretcherRef.current.flush();
+    if (tail.length === 0) return;
+    const ctx = outputAudioContextRef.current;
+    if (!ctx || ctx.state !== 'running') return;
+    const sampleRate = petLastSampleRateRef.current || ctx.sampleRate || 24000;
+    const tailBuffer = ctx.createBuffer(1, tail.length, sampleRate);
+    tailBuffer.getChannelData(0).set(tail);
+    scheduleBufferOnOutputCtx(ctx, tailBuffer, true);
+  }, [scheduleBufferOnOutputCtx]);
+
   // Synthetic Voice Tester for Settings
   const handleVoiceTest = useCallback((type: 'greeting' | 'chirp') => {
     const ctx = ensureOutputAudioContext();
@@ -1979,11 +2217,13 @@ const App: React.FC = () => {
       }
 
       playAudioBuffer(buffer);
+      flushPetTimeStretcher();
     });
-  }, [ensureOutputAudioContext, playAudioBuffer, unlockOutputAudio]);
+  }, [ensureOutputAudioContext, flushPetTimeStretcher, playAudioBuffer, unlockOutputAudio]);
 
   const stopAudioPlayback = useCallback((reason: 'stop' | 'interrupt' = 'stop') => {
     clearEmotionSettleTimer();
+    petTimeStretcherRef.current.reset();
     pendingOutputBuffersRef.current = [];
     clearActivePlaybackState(reason, {
       stopSources: true,
@@ -2004,6 +2244,13 @@ const App: React.FC = () => {
     if (affectDebounceTimerRef.current) {
       clearTimeout(affectDebounceTimerRef.current);
       affectDebounceTimerRef.current = null;
+    }
+    modelCalledFaceInTurnRef.current = false;
+    modelAffectTurnEpochRef.current += 1;
+    lastModelAffectPhraseRef.current = '';
+    if (modelAffectTimerRef.current) {
+      clearTimeout(modelAffectTimerRef.current);
+      modelAffectTimerRef.current = null;
     }
     aiTurnCompletedRef.current = true;
     liveAIResponseRef.current = '';
@@ -2574,6 +2821,7 @@ const App: React.FC = () => {
     const epoch = ++musicSearchEpochRef.current;
     const wasAlreadyActive = musicActiveRef.current;
     musicActiveRef.current = true;
+    cancelPetIdleRef.current(true);
     musicCurrentQueryRef.current = cleanQuery;
     if (meta?.mode) musicModeRef.current = meta.mode;
 
@@ -3242,6 +3490,7 @@ const App: React.FC = () => {
                   isStreamingAudioTurnRef.current = true;
                   isUserSpeakingRef.current = true;
                   wasUserSpeakingRef.current = true;
+                  cancelPetIdleRef.current(true);
                   lastVoiceActivityTimeRef.current = now;
                   lastInteractionTimeRef.current = now;
                   voicedMsInTurnRef.current += frameDurationMs;
@@ -3369,13 +3618,14 @@ const App: React.FC = () => {
                   }
 
                   const currentEmotion = latestFaceRef.current.emotion;
+                  const isPetTurnStart = readStoredPersonality() === 'pet';
                   if (
                     !gateActive &&
                     currentEmotion !== EmoEmotion.NEUTRAL &&
                     currentEmotion !== EmoEmotion.SLEEPY &&
                     !musicActiveRef.current &&
                     !explicitAffectActiveRef.current &&
-                    (currentEmotion === EmoEmotion.NAP || now - lastFaceUpdateAtRef.current > 2500)
+                    (currentEmotion === EmoEmotion.NAP || (!isPetTurnStart && now - lastFaceUpdateAtRef.current > 2500))
                   ) {
                     if (accentRestoreTimerRef.current) {
                       clearTimeout(accentRestoreTimerRef.current);
@@ -3413,6 +3663,7 @@ const App: React.FC = () => {
                   isStreamingAudioTurnRef.current = true;
                   isUserSpeakingRef.current = true;
                   wasUserSpeakingRef.current = true;
+                  cancelPetIdleRef.current(true);
                   lastVoiceActivityTimeRef.current = now;
                   lastInteractionTimeRef.current = now;
                   voicedMsInTurnRef.current = Math.max(
@@ -3429,6 +3680,7 @@ const App: React.FC = () => {
                   isStreamingAudioTurnRef.current = true;
                   isUserSpeakingRef.current = true;
                   wasUserSpeakingRef.current = true;
+                  cancelPetIdleRef.current(true);
                   lastInteractionTimeRef.current = now;
                   if (decision.isSpeech) {
                     lastVoiceActivityTimeRef.current = now;
@@ -3610,6 +3862,7 @@ const App: React.FC = () => {
           demoAudioConfigRef.current.holdToTalkEnabled && demoAudioConfigRef.current.manualVadEnabled
         ),
         onAudioData: (buffer) => {
+          cancelPetIdleRef.current(true);
           if (
             pendingInterruptRef.current &&
             (serverSentInterruptedDuringPauseRef.current || aiTurnCompletedRef.current)
@@ -3808,6 +4061,86 @@ const App: React.FC = () => {
             }
             liveAIResponseRef.current = validText;
             setLiveAIResponse(validText);
+
+            if (
+              !modelCalledFaceInTurnRef.current &&
+              isSessionStartingOrActiveRef.current &&
+              !musicActiveRef.current &&
+              latestFaceRef.current.emotion !== EmoEmotion.NAP &&
+              !isStandbyRef.current &&
+              !obstacleActiveRef.current
+            ) {
+              const latestModelPhrase = extractLatestPhrase(validText).trim();
+              const normModelPhrase = latestModelPhrase.toLowerCase().replace(/\s+/g, ' ');
+              if (normModelPhrase && normModelPhrase !== lastModelAffectPhraseRef.current) {
+                const fastModel = quickAffect(latestModelPhrase, 'model');
+                if (fastModel && fastModel.emotion !== 'neutral') {
+                  lastModelAffectPhraseRef.current = normModelPhrase;
+                  const intensity: DynamicFaceConfig['intensity'] =
+                    readStoredPersonality() === 'pet'
+                      ? 'strong'
+                      : fastModel.level === 0 ? 'soft' : fastModel.level === 2 ? 'strong' : 'normal';
+                  const nextConfig: DynamicFaceConfig = { label: fastModel.emotion, intensity };
+                  lastGeminiFaceRef.current = { emotion: EmoEmotion.DYNAMIC, dynamicConfig: nextConfig };
+                  geminiFaceEpochRef.current += 1;
+                  applyFaceUpdateSmoothly(EmoEmotion.DYNAMIC, nextConfig);
+                } else if (countWords(latestModelPhrase) >= 3 && !modelAffectInFlightRef.current) {
+                  if (modelAffectTimerRef.current) {
+                    clearTimeout(modelAffectTimerRef.current);
+                  }
+                  const scheduledModelEpoch = modelAffectTurnEpochRef.current;
+                  modelAffectTimerRef.current = setTimeout(() => {
+                    modelAffectTimerRef.current = null;
+                    if (
+                      scheduledModelEpoch !== modelAffectTurnEpochRef.current ||
+                      modelCalledFaceInTurnRef.current ||
+                      musicActiveRef.current ||
+                      latestFaceRef.current.emotion === EmoEmotion.NAP ||
+                      isStandbyRef.current ||
+                      obstacleActiveRef.current
+                    ) {
+                      return;
+                    }
+                    lastModelAffectPhraseRef.current = normModelPhrase;
+                    modelAffectInFlightRef.current = true;
+                    void fetch('/api/affect', {
+                      method: 'POST',
+                      headers: { 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ text: latestModelPhrase, speaker: 'model' }),
+                    })
+                      .then(async (res) => {
+                        if (res.status === 204 || !res.ok) return null;
+                        return (await res.json()) as AffectResult;
+                      })
+                      .then((remote) => {
+                        if (!remote || remote.conf < 0.6 || remote.emotion === 'neutral') return;
+                        if (
+                          scheduledModelEpoch !== modelAffectTurnEpochRef.current ||
+                          modelCalledFaceInTurnRef.current ||
+                          musicActiveRef.current ||
+                          latestFaceRef.current.emotion === EmoEmotion.NAP ||
+                          isStandbyRef.current ||
+                          obstacleActiveRef.current
+                        ) {
+                          return;
+                        }
+                        const intensity: DynamicFaceConfig['intensity'] =
+                          readStoredPersonality() === 'pet' && remote.level >= 1
+                            ? 'strong'
+                            : remote.level === 0 ? 'soft' : remote.level === 2 ? 'strong' : 'normal';
+                        const nextConfig: DynamicFaceConfig = { label: remote.emotion, intensity };
+                        lastGeminiFaceRef.current = { emotion: EmoEmotion.DYNAMIC, dynamicConfig: nextConfig };
+                        geminiFaceEpochRef.current += 1;
+                        applyFaceUpdateSmoothly(EmoEmotion.DYNAMIC, nextConfig);
+                      })
+                      .catch(() => {})
+                      .finally(() => {
+                        modelAffectInFlightRef.current = false;
+                      });
+                  }, 250);
+                }
+              }
+            }
           };
           applyReplayedModelTextRef.current = applyModelText;
 
@@ -3839,6 +4172,17 @@ const App: React.FC = () => {
           applyModelText(cleanText);
         },
         onFaceUpdate: (emotion, config) => {
+          cancelPetIdleRef.current(false);
+          const isExplicitNeutral =
+            emotion === EmoEmotion.NEUTRAL ||
+            (emotion === EmoEmotion.DYNAMIC && (!config?.label || config.label.toLowerCase() === 'neutral'));
+          if (!isExplicitNeutral) {
+            modelCalledFaceInTurnRef.current = true;
+            if (modelAffectTimerRef.current) {
+              clearTimeout(modelAffectTimerRef.current);
+              modelAffectTimerRef.current = null;
+            }
+          }
           if (musicActiveRef.current) {
             return;
           }
@@ -3860,6 +4204,7 @@ const App: React.FC = () => {
           applyFaceUpdateSmoothly(emotion, config);
         },
         onCommandToolCall: () => {
+          cancelPetIdleRef.current(true);
           pendingContinueAfterPlaybackRef.current = null;
           if (pendingInterruptRef.current) {
             serverSentReplyOrToolDuringPauseRef.current = true;
@@ -3953,6 +4298,14 @@ const App: React.FC = () => {
           }
           const prevTurnAlreadyCompleted = aiTurnCompletedRef.current;
           aiTurnCompletedRef.current = true;
+          flushPetTimeStretcher();
+          modelCalledFaceInTurnRef.current = false;
+          modelAffectTurnEpochRef.current += 1;
+          lastModelAffectPhraseRef.current = '';
+          if (modelAffectTimerRef.current) {
+            clearTimeout(modelAffectTimerRef.current);
+            modelAffectTimerRef.current = null;
+          }
           clearSuppressInterruptedTurn('turn_complete', { boundaryAt });
           lastUserAffectPhraseRef.current = '';
           if (!pendingInterruptRef.current) {
@@ -4202,7 +4555,7 @@ const App: React.FC = () => {
       geminiFaceEpochRef.current = 0;
       lastAccentAtRef.current = 0;
 
-      setEmoState(prev => ({ ...prev, isConnected: true, emotion: EmoEmotion.HAPPY, dynamicConfig: { label: 'HAPPY' } }));
+      setEmoState(prev => ({ ...prev, isConnected: true, emotion: EmoEmotion.HAPPY, dynamicConfig: { label: 'HAPPY', intensity: readStoredPersonality() === 'pet' ? 'strong' : undefined } }));
       setTimeout(() => {
         setEmoState(prev =>
           prev.isConnected && prev.emotion === EmoEmotion.HAPPY && prev.dynamicConfig?.label === 'HAPPY'
@@ -4230,6 +4583,7 @@ const App: React.FC = () => {
       outputGainRef.current = null;
       outputAnalyserRef.current = null;
       outputLevelRef.current = 0;
+      petTimeStretcherRef.current.reset();
       pendingOutputBuffersRef.current = [];
       resetTurnAudioStats();
       if (speakingWatchdogTimerRef.current) {
@@ -4255,6 +4609,7 @@ const App: React.FC = () => {
 
   const endSession = (e?: React.MouseEvent, preserveError = false) => {
     if (e) e.stopPropagation();
+    cancelPetIdleRef.current(false);
     isSessionStartingOrActiveRef.current = false;
     isAISpeakingRef.current = false;
     echoCooldownUntilRef.current = 0;
@@ -4290,6 +4645,14 @@ const App: React.FC = () => {
       clearTimeout(affectDebounceTimerRef.current);
       affectDebounceTimerRef.current = null;
     }
+    if (modelAffectTimerRef.current) {
+      clearTimeout(modelAffectTimerRef.current);
+      modelAffectTimerRef.current = null;
+    }
+    modelCalledFaceInTurnRef.current = false;
+    modelAffectInFlightRef.current = false;
+    modelAffectTurnEpochRef.current += 1;
+    lastModelAffectPhraseRef.current = '';
     affectInFlightRef.current = false;
     userAffectEpochRef.current += 1;
     lastUserAffectPhraseRef.current = '';
@@ -4332,6 +4695,7 @@ const App: React.FC = () => {
       try { source.disconnect(); } catch {}
     });
     audioSourcesRef.current = [];
+    petTimeStretcherRef.current.reset();
     nextStartTimeRef.current = 0;
     geminiServiceRef.current = null;
     isUserSpeakingRef.current = false;
@@ -4740,22 +5104,6 @@ const App: React.FC = () => {
                 </div>
 
                 <div className="space-y-6">
-                  {/* Pitch & Speed */}
-                  <div>
-                    <div className="flex justify-between mb-2">
-                      <label className="text-xs text-white/70 font-medium">Cute Factor (Pitch & Speed)</label>
-                      <span className="text-xs font-mono text-cyan-400">{Math.round(voiceConfig.pitch * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min="0.8" max="1.5" step="0.05"
-                      value={voiceConfig.pitch}
-                      onChange={(e) => setVoiceConfig(prev => ({ ...prev, pitch: parseFloat(e.target.value) }))}
-                      className="w-full h-1 bg-white/10 rounded-lg appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:bg-cyan-400 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:transition-transform [&::-webkit-slider-thumb]:hover:scale-125"
-                    />
-                    <p className="text-[9px] text-white/30 mt-1">Adjusts playback rate. Higher = cuter/faster.</p>
-                  </div>
-
                   {/* Timbre */}
                   <div>
                     <div className="flex justify-between mb-2">
