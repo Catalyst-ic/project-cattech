@@ -1,6 +1,8 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowUpToLine,
+  ChevronDown,
+  ChevronUp,
   GripVertical,
   Loader2,
   Maximize2,
@@ -8,11 +10,14 @@ import {
   Music,
   Pause,
   Play,
+  RotateCcw,
+  RotateCw,
+  Send,
   SkipForward,
   Square,
   X,
 } from 'lucide-react';
-import { MusicState } from '../types';
+import { MusicPlaybackRequest, MusicState, VideoChatMessage } from '../types';
 import {
   cleanTrackTitle,
   getCachedClientTrack,
@@ -24,6 +29,7 @@ import {
   normalizeQueueMetaKey,
   setCachedQueueMeta,
 } from '../utils/musicQueueUtils';
+import { formatVideoDuration } from '../utils/videoSearchUtils';
 
 interface YTPlayerOptions {
   width?: string | number;
@@ -177,7 +183,11 @@ interface MusicStageProps {
   volume?: number;
   duckGain?: number;
   isSpeaking?: boolean;
+  isListening?: boolean;
+  isMicMuted?: boolean;
   isQueueOpen?: boolean;
+  videoMessages?: VideoChatMessage[];
+  onAskAboutVideo?: (question: string, currentTimeSec: number) => void;
   onPlaybackError: () => void;
   onTrackEnded: () => void;
   onStop?: () => void;
@@ -199,7 +209,12 @@ const DUCK_RELEASE_RAMP_MS = 500;
 export const MusicStage: React.FC<MusicStageProps> = ({
   musicState,
   duckGain = 1,
+  isSpeaking = false,
+  isListening = false,
+  isMicMuted = false,
   isQueueOpen = false,
+  videoMessages = [],
+  onAskAboutVideo,
   onPlaybackError,
   onTrackEnded,
   onStop,
@@ -215,6 +230,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 }) => {
   const {
     isActive,
+    mediaType,
     songName,
     artist,
     genre,
@@ -225,9 +241,13 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     durationSec,
     coverArtUrl,
     startOffset,
+    playbackRequest,
     queue,
     mode,
     isVideoFullscreen,
+    description,
+    publishedAt,
+    chapters,
   } = musicState;
 
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
@@ -266,6 +286,9 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   const [coverError, setCoverError] = useState(false);
   const [backdropLoaded, setBackdropLoaded] = useState(false);
   const [backdropError, setBackdropError] = useState(false);
+  const [questionDraft, setQuestionDraft] = useState('');
+  const [showFullDescription, setShowFullDescription] = useState(false);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
   const [, setQueueMetaVersion] = useState(0);
   const [queueCoverErrors, setQueueCoverErrors] = useState<Record<string, boolean>>({});
   const [dragState, setDragState] = useState<{ fromIndex: number; dropIndex: number } | null>(null);
@@ -296,6 +319,72 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 
   const isVideoFullscreenRef = useRef(Boolean(isVideoFullscreen));
   isVideoFullscreenRef.current = Boolean(isVideoFullscreen);
+
+  const currentTimeSecRef = useRef(0);
+  currentTimeSecRef.current = currentTimeSec;
+
+  const durationSecRef = useRef(0);
+  durationSecRef.current = playerDurationSec > 0 ? playerDurationSec : (durationSec || 0);
+
+  const pendingPlaybackRequestRef = useRef<MusicPlaybackRequest | null>(null);
+  const lastHandledPlaybackNonceRef = useRef<number>(0);
+
+  const executePlaybackRequest = (player: YTPlayerInstance, req: MusicPlaybackRequest) => {
+    try {
+      if (req.action === 'pause') {
+        setShowTapToPlay(false);
+        setShowLoadingBadge(false);
+        player.pauseVideo();
+        setPlaybackStatus('paused');
+        return;
+      }
+      if (req.action === 'resume') {
+        setShowTapToPlay(false);
+        player.playVideo();
+        return;
+      }
+      if (req.action === 'restart') {
+        loadedStartOffsetRef.current = 0;
+        setCurrentTimeSec(0);
+        setShowTapToPlay(false);
+        player.seekTo(0, true);
+        player.playVideo();
+        return;
+      }
+      if (req.action === 'seek') {
+        const dur = (() => {
+          try {
+            return player.getDuration?.() || durationSecRef.current || 0;
+          } catch {
+            return durationSecRef.current || 0;
+          }
+        })();
+        let targetSec = 0;
+        if (typeof req.offsetSeconds === 'number' && Number.isFinite(req.offsetSeconds)) {
+          const cur = (() => {
+            try {
+              return player.getCurrentTime?.() ?? currentTimeSecRef.current;
+            } catch {
+              return currentTimeSecRef.current;
+            }
+          })();
+          targetSec = Math.max(0, cur + req.offsetSeconds);
+        } else if (typeof req.seconds === 'number' && Number.isFinite(req.seconds)) {
+          targetSec = Math.max(0, req.seconds);
+        }
+        if (dur > 0) {
+          targetSec = Math.min(dur, targetSec);
+        }
+        loadedStartOffsetRef.current = targetSec;
+        setCurrentTimeSec(targetSec);
+        setShowTapToPlay(false);
+        player.seekTo(targetSec, true);
+        player.playVideo();
+      }
+    } catch {
+      // Ignore transient YouTube IFrame command errors
+    }
+  };
 
   const clearVolumeTimers = () => {
     if (volumeRampTimerRef.current) {
@@ -616,6 +705,11 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             } catch {
               setPlaybackStatus('loading');
             }
+            if (pendingPlaybackRequestRef.current) {
+              const pendingReq = pendingPlaybackRequestRef.current;
+              pendingPlaybackRequestRef.current = null;
+              executePlaybackRequest(player, pendingReq);
+            }
           },
           onStateChange: (event) => {
             if (isCancelledRef.current) return;
@@ -931,6 +1025,26 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     }
   }, [isActive, videoId, startOffset]);
 
+  // Execute explicit playback commands (pause, resume, restart from start, seek)
+  useEffect(() => {
+    if (!isActive) {
+      pendingPlaybackRequestRef.current = null;
+      return;
+    }
+    if (!playbackRequest || playbackRequest.nonce === lastHandledPlaybackNonceRef.current) {
+      return;
+    }
+    lastHandledPlaybackNonceRef.current = playbackRequest.nonce;
+
+    const player = playerRef.current;
+    if (player && playerReadyRef.current && hasLoadedVideoRef.current) {
+      pendingPlaybackRequestRef.current = null;
+      executePlaybackRequest(player, playbackRequest);
+    } else {
+      pendingPlaybackRequestRef.current = playbackRequest;
+    }
+  }, [isActive, playbackRequest?.nonce]);
+
   // Initial-start watchdog: prompt Tap To Play if unstarted, or try next candidate ONLY if initial playback stalls
   useEffect(() => {
     if (!isActive || !videoId || playbackStatus !== 'loading' || showTapToPlay || hasPlayedCurrentRef.current) {
@@ -1011,22 +1125,62 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isActive, isVideoFullscreen, onToggleVideoFullscreen]);
 
+  useEffect(() => {
+    setShowFullDescription(false);
+  }, [videoId]);
+
+  useEffect(() => {
+    if (mediaType === 'video' && !isVideoFullscreen && videoMessages.length > 0) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+    }
+  }, [mediaType, isVideoFullscreen, videoMessages.length, videoMessages[videoMessages.length - 1]?.text]);
+
   if (!isActive) return null;
 
+  const isVideoMode = mediaType === 'video';
+  const isVideoCompanionMode = isVideoMode && !isVideoFullscreen;
   const isPlaying = playbackStatus === 'playing';
   const isPaused = playbackStatus === 'paused';
   const queueItems = queue ?? [];
   const hasQueue = queueItems.length > 0;
   const visibleQueueItems = queueItems.slice(0, 5);
   const remainingQueueCount = Math.max(0, queueItems.length - 5);
-  const showQueuePanel = Boolean(isActive && !isVideoFullscreen && isQueueOpen);
+  const showQueuePanel = Boolean(isActive && !isVideoMode && !isVideoFullscreen && isQueueOpen);
   const totalSec = playerDurationSec > 0 ? playerDurationSec : (durationSec || 0);
   const progressPct = totalSec > 0 ? Math.min(100, Math.max(0, (currentTimeSec / totalSec) * 100)) : 0;
   const metaParts = [album, year, genre].filter((part): part is string => Boolean(part && part.trim()));
+  const publishedYear =
+    typeof publishedAt === 'string' && /^\d{4}/.test(publishedAt)
+      ? publishedAt.slice(0, 4)
+      : '';
+  const videoMetaParts = [
+    artist?.trim(),
+    totalSec > 0 ? formatVideoDuration(totalSec) : '',
+    publishedYear,
+  ].filter(Boolean);
+  const videoChapters = Array.isArray(chapters) ? chapters : [];
+  const activeChapterIndex = (() => {
+    let idx = -1;
+    for (let i = 0; i < videoChapters.length; i++) {
+      if (currentTimeSec + 0.5 >= videoChapters[i].timeSec) {
+        idx = i;
+      } else {
+        break;
+      }
+    }
+    return idx;
+  })();
   const nextQueueDisplay = hasQueue ? getQueueItemDisplay(queueItems[0]) : null;
   const nextQueueTitle = nextQueueDisplay?.title || '';
   const showCoverBackdrop = Boolean(coverArtUrl && !backdropError);
   const showCardCover = Boolean(coverArtUrl && !coverError);
+  const companionStatusLabel = isMicMuted
+    ? 'Mic muted'
+    : isSpeaking
+      ? 'Speaking'
+      : isListening
+        ? 'Listening'
+        : 'Ready';
 
   const handleRowPointerDown = (e: React.PointerEvent, fromIndex: number) => {
     e.stopPropagation();
@@ -1270,10 +1424,58 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     }
   };
 
+  const handleSeekToSeconds = (seconds: number) => {
+    const player = playerRef.current;
+    const clamped = totalSec > 0 ? Math.min(totalSec, Math.max(0, seconds)) : Math.max(0, seconds);
+    setCurrentTimeSec(clamped);
+    loadedStartOffsetRef.current = clamped;
+    if (!player || !playerReadyRef.current) return;
+    try {
+      player.seekTo(clamped, true);
+      player.playVideo();
+    } catch {
+      // Ignore seek errors while buffering
+    }
+  };
+
+  const handleSeekRelative = (e: React.MouseEvent, deltaSec: number) => {
+    e.stopPropagation();
+    const player = playerRef.current;
+    let base = currentTimeSec;
+    try {
+      const liveTime = player?.getCurrentTime?.();
+      if (typeof liveTime === 'number' && Number.isFinite(liveTime)) {
+        base = liveTime;
+      }
+    } catch {
+      // Fallback to state timestamp
+    }
+    handleSeekToSeconds(base + deltaSec);
+  };
+
+  const handleSubmitQuestion = (e: React.FormEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const q = questionDraft.trim();
+    if (!q) return;
+    setQuestionDraft('');
+    onAskAboutVideo?.(q, currentTimeSec);
+  };
+
+  const handleQuickPrompt = (prompt: string) => {
+    onAskAboutVideo?.(prompt, currentTimeSec);
+  };
+
+  const quickPrompts = ['Summarize', 'Key points', 'Explain this part'];
+
   return (
-    <div className={`absolute inset-0 pointer-events-none ${isVideoFullscreen ? 'z-40' : 'z-20'} overflow-hidden transition-opacity duration-300 ease-out`}>
-      {/* Ambient Background Glow */}
-      {!isVideoFullscreen && (
+    <div
+      className={`absolute inset-0 ${
+        isVideoCompanionMode ? 'pointer-events-auto z-30' : 'pointer-events-none'
+      } ${isVideoFullscreen ? 'z-40' : isVideoCompanionMode ? 'z-30' : 'z-20'} overflow-hidden transition-opacity duration-300 ease-out`}
+    >
+      {/* Slot 0: Ambient Music Background Glow (hidden in video modes) */}
+      {!isVideoMode && !isVideoFullscreen ? (
         showCoverBackdrop ? (
           <img
             key={coverArtUrl}
@@ -1289,10 +1491,10 @@ export const MusicStage: React.FC<MusicStageProps> = ({
         ) : (
           <div className="absolute inset-0 bg-gradient-to-t from-indigo-950/90 via-transparent to-transparent z-0 transition-opacity duration-300 ease-out" />
         )
-      )}
+      ) : null}
 
-      {/* Desktop Left-Edge Queue Panel (>=1000px landscape) */}
-      {isDesktopSidePanel && !isVideoFullscreen && (
+      {/* Slot 1: Desktop Left-Edge Queue Panel (>=1000px landscape, music only) */}
+      {isDesktopSidePanel && !isVideoMode && !isVideoFullscreen ? (
         <div
           aria-hidden={!showQueuePanel}
           onClick={(e) => e.stopPropagation()}
@@ -1344,10 +1546,10 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             </div>
           )}
         </div>
-      )}
+      ) : null}
 
-      {/* Portrait / <1000px Queue Bottom Sheet */}
-      {!isDesktopSidePanel && !isVideoFullscreen && (
+      {/* Slot 2: Portrait / <1000px Queue Bottom Sheet (music only) */}
+      {!isDesktopSidePanel && !isVideoMode && !isVideoFullscreen ? (
         <>
           <div
             aria-hidden={!showQueuePanel}
@@ -1411,209 +1613,277 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             )}
           </div>
         </>
-      )}
+      ) : null}
 
-      {/* Viewport Dock: Loading Pill + (Now Playing Card + Video Tile beside it on >=640px, stacked on portrait) */}
-      <div className="absolute inset-0 p-4 sm:p-6 z-30 flex flex-col items-center justify-end gap-3 pointer-events-none">
-        {!isVideoFullscreen && showLoadingBadge && (
+      {/* Slot 3: Main Layout Shell (stable ancestor for persistent playerContainerRef) */}
+      <div
+        onClick={isVideoCompanionMode ? (e) => e.stopPropagation() : undefined}
+        className={
+          isVideoCompanionMode
+            ? 'fixed inset-0 bg-[#050608] z-30 flex flex-col overflow-hidden pointer-events-auto'
+            : 'absolute inset-0 p-4 sm:p-6 z-30 flex flex-col items-center justify-end gap-3 pointer-events-none'
+        }
+      >
+        {/* Child 0: Loading Indicator */}
+        {!isVideoFullscreen && !isVideoCompanionMode && showLoadingBadge ? (
           <div className="flex items-center gap-2 text-cyan-300 font-mono text-[10px] tracking-widest bg-black/50 px-3.5 py-1.5 rounded-full backdrop-blur-md border border-cyan-400/25 transition-opacity duration-200 ease-out">
             <Loader2 className="w-3 h-3 animate-spin text-cyan-400" />
             <span>LOADING STREAM...</span>
           </div>
-        )}
+        ) : null}
 
-        <div className="w-[min(94vw,940px)] flex flex-col-reverse sm:flex-row items-center sm:items-end justify-center gap-3 pointer-events-none">
-          {/* Now Playing Glass Card */}
-          <div
-            onClick={(e) => e.stopPropagation()}
-            className={`${
-              isVideoFullscreen ? 'hidden' : 'w-full sm:flex-1 sm:max-w-[720px] min-w-0'
-            } rounded-3xl bg-black/40 backdrop-blur-xl border border-white/10 shadow-[0_20px_50px_rgba(0,0,0,0.65)] p-4 pointer-events-auto transition-opacity duration-300 ease-out`}
-          >
-          <div className="flex items-center gap-4">
-            {/* Cover Art (96x96) */}
-            <div className="w-24 h-24 shrink-0 rounded-2xl overflow-hidden shadow-lg border border-white/10 bg-white/5 flex items-center justify-center">
-              {showCardCover ? (
-                <img
-                  src={coverArtUrl}
-                  alt={songName || 'Album cover'}
-                  referrerPolicy="no-referrer"
-                  onError={() => setCoverError(true)}
-                  className="w-full h-full object-cover"
-                />
-              ) : (
-                <Music className="w-8 h-8 text-white/40" aria-hidden="true" />
-              )}
+        {/* Child 1: Video Companion Header Bar */}
+        {isVideoCompanionMode ? (
+          <header className="h-14 shrink-0 px-4 sm:px-6 border-b border-white/10 bg-[#080a0f] flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3 min-w-0">
+              <span className="text-sm font-semibold tracking-tight text-white whitespace-nowrap shrink-0">
+                Video Companion
+              </span>
+              <span className="text-white/25 hidden sm:inline" aria-hidden="true">·</span>
+              <span className="text-xs text-white/60 truncate hidden sm:inline">
+                {songName || 'YouTube Video'}
+              </span>
             </div>
 
-            {/* Text & Progress Column */}
-            <div className="flex-1 min-w-0 flex flex-col justify-center">
-              <div className="flex items-center gap-2 mb-0.5">
-                <span className="font-mono text-[10px] tracking-[0.2em] uppercase text-cyan-300/80">
-                  NOW PLAYING
-                </span>
-                <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
-                  {[0, 1, 2, 3].map((barIdx) => (
-                    <span
-                      key={barIdx}
-                      className="w-[2px] h-full rounded-full bg-cyan-400 origin-bottom"
-                      style={{
-                        animation: isPlaying
-                          ? `music-eq ${0.65 + barIdx * 0.14}s ease-in-out ${barIdx * 0.12}s infinite`
-                          : 'none',
-                        transform: isPlaying ? undefined : `scaleY(${0.35 + (barIdx % 2) * 0.25})`,
-                      }}
+            <div className="flex items-center gap-2 shrink-0 pr-24 sm:pr-28">
+              <span className="text-xs text-white/55 whitespace-nowrap shrink-0 hidden md:inline mr-2">
+                {companionStatusLabel}
+              </span>
+              <button
+                type="button"
+                aria-label="Enter fullscreen video"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onToggleVideoFullscreen?.(true);
+                }}
+                className="h-9 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white/85 hover:text-white border border-white/10 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer"
+              >
+                <Maximize2 size={14} />
+                <span>Fullscreen</span>
+              </button>
+              <button
+                type="button"
+                aria-label="Close video"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStop?.();
+                }}
+                className="h-9 px-3 rounded-lg bg-red-500/15 hover:bg-red-500/25 text-red-200 border border-red-400/25 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors duration-150 cursor-pointer"
+              >
+                <Square size={12} fill="currentColor" />
+                <span>Close</span>
+              </button>
+            </div>
+          </header>
+        ) : null}
+
+        {/* Child 2: Content Row / Grid */}
+        <div
+          className={
+            isVideoCompanionMode
+              ? 'flex-1 min-h-0 flex flex-col lg:grid lg:grid-cols-[minmax(0,1.65fr)_minmax(340px,1fr)] overflow-hidden'
+              : 'w-[min(94vw,940px)] flex flex-col-reverse sm:flex-row items-center sm:items-end justify-center gap-3 pointer-events-none'
+          }
+        >
+          {/* Child 2.0: Music Now Playing Card (Music Mode docked only) */}
+          {!isVideoMode && !isVideoFullscreen ? (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="w-full sm:flex-1 sm:max-w-[720px] min-w-0 rounded-3xl bg-black/40 backdrop-blur-xl border border-white/10 shadow-[0_20px_50px_rgba(0,0,0,0.65)] p-4 pointer-events-auto transition-opacity duration-300 ease-out"
+            >
+              <div className="flex items-center gap-4">
+                <div className="w-24 h-24 shrink-0 rounded-2xl overflow-hidden shadow-lg border border-white/10 bg-white/5 flex items-center justify-center">
+                  {showCardCover ? (
+                    <img
+                      src={coverArtUrl}
+                      alt={songName || 'Album cover'}
+                      referrerPolicy="no-referrer"
+                      onError={() => setCoverError(true)}
+                      className="w-full h-full object-cover"
                     />
-                  ))}
-                </span>
-              </div>
-
-              <div className="text-xl font-semibold text-white truncate leading-tight">
-                {songName || 'Unknown Track'}
-              </div>
-
-              <div className="text-sm text-white/70 truncate">
-                {artist || 'Unknown Artist'}
-              </div>
-
-              {metaParts.length > 0 && (
-                <div className="text-[11px] uppercase tracking-wider text-white/45 truncate mt-0.5">
-                  {metaParts.join(' · ')}
+                  ) : (
+                    <Music className="w-8 h-8 text-white/40" aria-hidden="true" />
+                  )}
                 </div>
-              )}
 
-              {/* Seekable Progress Row */}
-              <div className="mt-2 flex items-center gap-2.5">
-                <span className="font-mono text-[10px] text-white/50 tabular-nums shrink-0">
-                  {formatTime(currentTimeSec)}
-                </span>
-                <div
-                  role="slider"
-                  aria-label="Seek track progress"
-                  aria-valuemin={0}
-                  aria-valuemax={Math.round(totalSec)}
-                  aria-valuenow={Math.round(currentTimeSec)}
-                  tabIndex={0}
-                  onClick={handleSeek}
-                  className="flex-1 h-5 flex items-center cursor-pointer pointer-events-auto"
-                >
-                  <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                <div className="flex-1 min-w-0 flex flex-col justify-center">
+                  <div className="flex items-center gap-2 mb-0.5">
+                    <span className="font-mono text-[10px] tracking-[0.2em] uppercase text-cyan-300/80">
+                      NOW PLAYING
+                    </span>
+                    <span className="flex items-end gap-[2px] h-2.5" aria-hidden="true">
+                      {[0, 1, 2, 3].map((barIdx) => (
+                        <span
+                          key={barIdx}
+                          className="w-[2px] h-full rounded-full bg-cyan-400 origin-bottom"
+                          style={{
+                            animation: isPlaying
+                              ? `music-eq ${0.65 + barIdx * 0.14}s ease-in-out ${barIdx * 0.12}s infinite`
+                              : 'none',
+                            transform: isPlaying ? undefined : `scaleY(${0.35 + (barIdx % 2) * 0.25})`,
+                          }}
+                        />
+                      ))}
+                    </span>
+                  </div>
+
+                  <div className="text-xl font-semibold text-white truncate leading-tight">
+                    {songName || 'Unknown Track'}
+                  </div>
+
+                  <div className="text-sm text-white/70 truncate">
+                    {artist || 'Unknown Artist'}
+                  </div>
+
+                  {metaParts.length > 0 && (
+                    <div className="text-[11px] uppercase tracking-wider text-white/45 truncate mt-0.5">
+                      {metaParts.join(' · ')}
+                    </div>
+                  )}
+
+                  <div className="mt-2 flex items-center gap-2.5">
+                    <span className="font-mono text-[10px] text-white/50 tabular-nums shrink-0">
+                      {formatTime(currentTimeSec)}
+                    </span>
                     <div
-                      className="h-full rounded-full bg-cyan-400 transition-opacity duration-200 ease-out"
-                      style={{ width: `${progressPct}%` }}
-                    />
+                      role="slider"
+                      aria-label="Seek track progress"
+                      aria-valuemin={0}
+                      aria-valuemax={Math.round(totalSec)}
+                      aria-valuenow={Math.round(currentTimeSec)}
+                      tabIndex={0}
+                      onClick={handleSeek}
+                      className="flex-1 h-5 flex items-center cursor-pointer pointer-events-auto"
+                    >
+                      <div className="w-full h-1.5 rounded-full bg-white/10 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-cyan-400 transition-opacity duration-200 ease-out"
+                          style={{ width: `${progressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                    <span className="font-mono text-[10px] text-white/50 tabular-nums shrink-0">
+                      {formatTime(totalSec)}
+                    </span>
                   </div>
                 </div>
-                <span className="font-mono text-[10px] text-white/50 tabular-nums shrink-0">
-                  {formatTime(totalSec)}
-                </span>
-              </div>
-            </div>
 
-            {/* Playback Controls + Queue Pill */}
-            <div className="flex flex-col lg:flex-row items-end lg:items-center gap-2 shrink-0">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  aria-label={isPlaying ? 'Pause music' : 'Play music'}
-                  onClick={handleTogglePlayPause}
-                  className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
-                >
-                  {isPlaying && !isPaused ? (
-                    <Pause size={18} fill="currentColor" />
+                <div className="flex flex-col lg:flex-row items-end lg:items-center gap-2 shrink-0">
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      aria-label={isPlaying ? 'Pause music' : 'Play music'}
+                      onClick={handleTogglePlayPause}
+                      className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center shadow-[0_0_20px_rgba(34,211,238,0.35)] transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+                    >
+                      {isPlaying && !isPaused ? (
+                        <Pause size={18} fill="currentColor" />
+                      ) : (
+                        <Play size={18} fill="currentColor" className="ml-0.5" />
+                      )}
+                    </button>
+
+                    {hasQueue && (
+                      <button
+                        type="button"
+                        aria-label="Next song"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onNext?.();
+                        }}
+                        className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+                      >
+                        <SkipForward size={18} fill="currentColor" />
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      aria-label="Stop music"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onStop?.();
+                      }}
+                      className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
+                    >
+                      <Square size={16} fill="currentColor" />
+                    </button>
+                  </div>
+
+                  {hasQueue ? (
+                    <button
+                      type="button"
+                      aria-expanded={isQueueOpen}
+                      aria-label={`Toggle queue (${queueItems.length} songs)`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleQueueOpen?.();
+                      }}
+                      className={`px-3 py-1.5 rounded-full text-[11px] font-medium tracking-wide border transition-colors duration-200 ease-out cursor-pointer pointer-events-auto whitespace-nowrap ${
+                        isQueueOpen
+                          ? 'bg-cyan-400/20 text-cyan-200 border-cyan-400/40 hover:bg-cyan-400/30'
+                          : 'bg-white/10 text-white/80 border-white/15 hover:bg-white/20'
+                      }`}
+                    >
+                      Queue ({queueItems.length})
+                    </button>
                   ) : (
-                    <Play size={18} fill="currentColor" className="ml-0.5" />
+                    <button
+                      type="button"
+                      aria-expanded={isQueueOpen}
+                      aria-label="Queue empty"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isQueueOpen) onCloseQueue?.();
+                      }}
+                      className="px-3 py-1.5 rounded-full text-[11px] font-medium text-white/30 bg-white/[0.04] border border-white/10 cursor-default pointer-events-auto whitespace-nowrap"
+                    >
+                      Queue empty
+                    </button>
                   )}
-                </button>
-
-                {hasQueue && (
-                  <button
-                    type="button"
-                    aria-label="Next song"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onNext?.();
-                    }}
-                    className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
-                  >
-                    <SkipForward size={18} fill="currentColor" />
-                  </button>
-                )}
-
-                <button
-                  type="button"
-                  aria-label="Stop music"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onStop?.();
-                  }}
-                  className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/30 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer pointer-events-auto"
-                >
-                  <Square size={16} fill="currentColor" />
-                </button>
+                </div>
               </div>
 
-              {hasQueue ? (
-                <button
-                  type="button"
-                  aria-expanded={isQueueOpen}
-                  aria-label={`Toggle queue (${queueItems.length} songs)`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onToggleQueueOpen?.();
-                  }}
-                  className={`px-3 py-1.5 rounded-full text-[11px] font-medium tracking-wide border transition-colors duration-200 ease-out cursor-pointer pointer-events-auto whitespace-nowrap ${
-                    isQueueOpen
-                      ? 'bg-cyan-400/20 text-cyan-200 border-cyan-400/40 hover:bg-cyan-400/30'
-                      : 'bg-white/10 text-white/80 border-white/15 hover:bg-white/20'
-                  }`}
-                >
-                  Queue ({queueItems.length})
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  aria-expanded={isQueueOpen}
-                  aria-label="Queue empty"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isQueueOpen) onCloseQueue?.();
-                  }}
-                  className="px-3 py-1.5 rounded-full text-[11px] font-medium text-white/30 bg-white/[0.04] border border-white/10 cursor-default pointer-events-auto whitespace-nowrap"
-                >
-                  Queue empty
-                </button>
+              {hasQueue && (
+                <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2 text-xs text-cyan-300/80">
+                  <span className="truncate">Up next: {nextQueueTitle || queueItems[0].query}</span>
+                  {queueItems.length > 1 && (
+                    <span className="shrink-0 font-mono text-[11px] text-cyan-300/70">
+                      +{queueItems.length - 1} more
+                    </span>
+                  )}
+                </div>
               )}
             </div>
-          </div>
+          ) : null}
 
-          {hasQueue && (
-            <div className="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-2 text-xs text-cyan-300/80">
-              <span className="truncate">Up next: {nextQueueTitle || queueItems[0].query}</span>
-              {queueItems.length > 1 && (
-                <span className="shrink-0 font-mono text-[11px] text-cyan-300/70">
-                  +{queueItems.length - 1} more
-                </span>
-              )}
-            </div>
-          )}
-          </div>
-
-          {/* Visible YouTube Video Tile beside the Song Card (or Fullscreen when expanded) */}
-          <div className={isVideoFullscreen ? 'contents' : 'shrink-0 flex flex-col items-center gap-1'}>
+          {/* Child 2.1: Persistent Video Column (same fiber slot in ALL 3 modes) */}
+          <div
+            className={
+              isVideoCompanionMode
+                ? 'flex flex-col min-h-0 shrink-0 max-h-[54vh] lg:max-h-none lg:flex-1 overflow-y-auto p-4 sm:p-6 gap-4'
+                : isVideoFullscreen
+                  ? 'contents'
+                  : 'shrink-0 flex flex-col items-center gap-1'
+            }
+          >
+            {/* Child 2.1.0: Persistent YouTube Player Container */}
             <div
               data-testid="youtube-player-container"
               onClick={(e) => e.stopPropagation()}
               className={
                 isVideoFullscreen
                   ? 'fixed inset-0 w-screen h-screen bg-black z-40 pointer-events-auto'
-                  : 'relative w-[200px] h-[200px] rounded-2xl overflow-hidden border border-white/10 bg-black/80 shadow-[0_20px_50px_rgba(0,0,0,0.65)] pointer-events-auto'
+                  : isVideoCompanionMode
+                    ? 'relative w-full aspect-video rounded-2xl overflow-hidden border border-white/10 bg-black shadow-[0_24px_60px_rgba(0,0,0,0.7)] shrink-0 pointer-events-auto'
+                    : 'relative w-[200px] h-[200px] rounded-2xl overflow-hidden border border-white/10 bg-black/80 shadow-[0_20px_50px_rgba(0,0,0,0.65)] pointer-events-auto'
               }
             >
               <div
                 ref={playerContainerRef}
                 className="w-full h-full [&_iframe]:w-full [&_iframe]:h-full [&_iframe]:block"
               />
+
               {showTapToPlay && (
                 <div className="absolute inset-0 flex items-center justify-center bg-black/75 backdrop-blur-sm z-10 transition-opacity duration-200 ease-out">
                   <button
@@ -1630,7 +1900,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
                 </div>
               )}
 
-              {!isVideoFullscreen && (
+              {!isVideoFullscreen && !isVideoCompanionMode && (
                 <button
                   type="button"
                   aria-label="Fullscreen video"
@@ -1647,18 +1917,33 @@ export const MusicStage: React.FC<MusicStageProps> = ({
               {isVideoFullscreen && (
                 <div
                   onClick={(e) => e.stopPropagation()}
-                  className="fixed bottom-6 right-6 z-50 flex items-center gap-2 p-2 rounded-full bg-black/70 backdrop-blur-xl border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.75)] pointer-events-auto"
+                  className="fixed bottom-6 right-6 z-50 flex items-center gap-2 p-2 rounded-full bg-black/75 backdrop-blur-xl border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.75)] pointer-events-auto"
                 >
-                  <div className="hidden sm:flex flex-col max-w-[180px] pl-3 pr-1">
-                    <span className="text-xs font-semibold text-white truncate">{songName || 'Unknown Track'}</span>
-                    <span className="text-[10px] text-white/60 truncate">{artist || 'Unknown Artist'}</span>
+                  <div className="hidden sm:flex flex-col max-w-[200px] pl-3 pr-1">
+                    <span className="text-xs font-semibold text-white truncate">
+                      {songName || (isVideoMode ? 'YouTube Video' : 'Unknown Track')}
+                    </span>
+                    <span className="text-[10px] text-white/60 truncate">
+                      {artist || (isVideoMode ? 'YouTube' : 'Unknown Artist')}
+                    </span>
                   </div>
+
+                  {isVideoMode && (
+                    <button
+                      type="button"
+                      aria-label="Rewind 10 seconds"
+                      onClick={(e) => handleSeekRelative(e, -10)}
+                      className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0"
+                    >
+                      <RotateCcw size={16} />
+                    </button>
+                  )}
 
                   <button
                     type="button"
-                    aria-label={isPlaying ? 'Pause music' : 'Play music'}
+                    aria-label={isPlaying ? 'Pause' : 'Play'}
                     onClick={handleTogglePlayPause}
-                    className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                    className="w-11 h-11 rounded-full bg-cyan-400 hover:bg-cyan-300 text-black flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer shrink-0"
                   >
                     {isPlaying && !isPaused ? (
                       <Pause size={18} fill="currentColor" />
@@ -1667,7 +1952,18 @@ export const MusicStage: React.FC<MusicStageProps> = ({
                     )}
                   </button>
 
-                  {hasQueue && (
+                  {isVideoMode && (
+                    <button
+                      type="button"
+                      aria-label="Forward 10 seconds"
+                      onClick={(e) => handleSeekRelative(e, 10)}
+                      className="w-10 h-10 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0"
+                    >
+                      <RotateCw size={16} />
+                    </button>
+                  )}
+
+                  {!isVideoMode && hasQueue && (
                     <button
                       type="button"
                       aria-label="Next song"
@@ -1675,7 +1971,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
                         e.stopPropagation();
                         onNext?.();
                       }}
-                      className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                      className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/10 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer shrink-0"
                     >
                       <SkipForward size={18} fill="currentColor" />
                     </button>
@@ -1683,34 +1979,283 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 
                   <button
                     type="button"
-                    aria-label="Exit fullscreen video"
+                    aria-label={isVideoMode ? 'Exit fullscreen to Video Companion' : 'Exit fullscreen video'}
                     onClick={(e) => {
                       e.stopPropagation();
                       onToggleVideoFullscreen?.(false);
                     }}
-                    className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/15 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                    className="w-11 h-11 rounded-full bg-white/10 hover:bg-white/20 text-white border border-white/15 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer shrink-0"
                   >
                     <Minimize2 size={18} />
                   </button>
 
                   <button
                     type="button"
-                    aria-label="Stop music"
+                    aria-label={isVideoMode ? 'Stop video' : 'Stop music'}
                     onClick={(e) => {
                       e.stopPropagation();
                       onStop?.();
                     }}
-                    className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/35 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer"
+                    className="w-11 h-11 rounded-full bg-red-500/20 hover:bg-red-500/35 text-red-300 border border-red-400/30 flex items-center justify-center transition-colors duration-200 ease-out active:scale-95 cursor-pointer shrink-0"
                   >
                     <Square size={16} fill="currentColor" />
                   </button>
                 </div>
               )}
             </div>
-            {!isVideoFullscreen && (
+
+            {/* Child 2.1.1: Video Companion Details, Transport Bar, Chapters & Description */}
+            {isVideoCompanionMode ? (
+              <div className="flex flex-col gap-4 pb-2">
+                <div className="flex flex-col gap-1">
+                  <h1 className="text-lg sm:text-xl font-semibold text-white leading-snug tracking-tight">
+                    {songName || 'YouTube Video'}
+                  </h1>
+                  {videoMetaParts.length > 0 && (
+                    <p className="text-xs text-white/55 tabular-nums">
+                      {videoMetaParts.join(' · ')}
+                    </p>
+                  )}
+                </div>
+
+                {/* Seek Bar + Transport Controls */}
+                <div className="flex flex-col gap-2.5 pb-4 border-b border-white/10">
+                  <div className="flex items-center gap-3">
+                    <span className="font-mono text-[11px] text-white/55 tabular-nums shrink-0">
+                      {formatVideoDuration(currentTimeSec)}
+                    </span>
+                    <div
+                      role="slider"
+                      aria-label="Seek video progress"
+                      aria-valuemin={0}
+                      aria-valuemax={Math.round(totalSec)}
+                      aria-valuenow={Math.round(currentTimeSec)}
+                      tabIndex={0}
+                      onClick={handleSeek}
+                      className="flex-1 h-6 flex items-center cursor-pointer"
+                    >
+                      <div className="w-full h-1.5 rounded-full bg-white/12 overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-cyan-400"
+                          style={{ width: `${progressPct}%` }}
+                        />
+                      </div>
+                    </div>
+                    <span className="font-mono text-[11px] text-white/55 tabular-nums shrink-0">
+                      {formatVideoDuration(totalSec)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        aria-label="Rewind 10 seconds"
+                        onClick={(e) => handleSeekRelative(e, -10)}
+                        className="h-10 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white/85 border border-white/10 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      >
+                        <RotateCcw size={14} />
+                        <span className="tabular-nums">-10s</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label={isPlaying ? 'Pause video' : 'Play video'}
+                        onClick={handleTogglePlayPause}
+                        className="h-10 px-4 rounded-lg bg-cyan-400 hover:bg-cyan-300 text-black text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      >
+                        {isPlaying && !isPaused ? (
+                          <>
+                            <Pause size={15} fill="currentColor" />
+                            <span>Pause</span>
+                          </>
+                        ) : (
+                          <>
+                            <Play size={15} fill="currentColor" />
+                            <span>Play</span>
+                          </>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        aria-label="Forward 10 seconds"
+                        onClick={(e) => handleSeekRelative(e, 10)}
+                        className="h-10 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white/85 border border-white/10 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                      >
+                        <span className="tabular-nums">+10s</span>
+                        <RotateCw size={14} />
+                      </button>
+                    </div>
+
+                    {showLoadingBadge && (
+                      <span className="text-xs text-cyan-300/80 flex items-center gap-1.5 whitespace-nowrap shrink-0">
+                        <Loader2 size={13} className="animate-spin" />
+                        <span>Buffering</span>
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                {/* Parsed Clickable Chapters */}
+                {videoChapters.length > 0 && (
+                  <div className="flex flex-col gap-2 pb-4 border-b border-white/10">
+                    <span className="text-[11px] font-medium uppercase tracking-[0.16em] text-white/45">
+                      Chapters
+                    </span>
+                    <div className="flex flex-col divide-y divide-white/[0.06]">
+                      {videoChapters.map((ch, idx) => {
+                        const isActiveChapter = idx === activeChapterIndex;
+                        return (
+                          <button
+                            key={`${ch.timeSec}-${idx}`}
+                            type="button"
+                            onClick={() => handleSeekToSeconds(ch.timeSec)}
+                            className={`w-full py-2 px-2 -mx-2 rounded-lg flex items-center gap-3 text-left transition-colors cursor-pointer ${
+                              isActiveChapter
+                                ? 'bg-cyan-400/10 text-cyan-200'
+                                : 'text-white/75 hover:bg-white/[0.05] hover:text-white'
+                            }`}
+                          >
+                            <span
+                              className={`font-mono text-xs tabular-nums shrink-0 w-14 ${
+                                isActiveChapter ? 'text-cyan-300' : 'text-white/45'
+                              }`}
+                            >
+                              {formatVideoDuration(ch.timeSec)}
+                            </span>
+                            <span className="text-xs sm:text-sm truncate">{ch.label}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Expandable Description */}
+                {description && description.trim().length > 0 && (
+                  <div className="flex flex-col gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setShowFullDescription((prev) => !prev)}
+                      className="flex items-center justify-between text-left text-[11px] font-medium uppercase tracking-[0.16em] text-white/45 hover:text-white/75 transition-colors cursor-pointer py-1"
+                    >
+                      <span>Description</span>
+                      {showFullDescription ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                    </button>
+                    <p
+                      className={`text-xs sm:text-sm text-white/65 leading-relaxed whitespace-pre-line ${
+                        showFullDescription ? '' : 'line-clamp-3'
+                      }`}
+                    >
+                      {description}
+                    </p>
+                  </div>
+                )}
+              </div>
+            ) : null}
+
+            {/* Child 2.1.2: Music Docked Label */}
+            {!isVideoMode && !isVideoFullscreen ? (
               <span className="font-mono text-[9px] tracking-widest text-white/40 uppercase">VIDEO</span>
-            )}
+            ) : null}
           </div>
+
+          {/* Child 2.2: Video Companion AI Q&A Panel */}
+          {isVideoCompanionMode ? (
+            <aside className="flex-1 min-h-0 flex flex-col border-t lg:border-t-0 lg:border-l border-white/10 bg-[#080a0f] overflow-hidden">
+              <div className="px-4 sm:px-5 py-3 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+                <div className="flex flex-col min-w-0">
+                  <span className="text-sm font-semibold text-white">Ask about this video</span>
+                  <span className="text-xs text-white/50 truncate">
+                    Talk by voice or type a question below
+                  </span>
+                </div>
+                <span className="text-[11px] font-medium text-cyan-300/85 whitespace-nowrap shrink-0">
+                  {companionStatusLabel}
+                </span>
+              </div>
+
+              {/* Scrollable Q&A Feed */}
+              <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-5 py-4 flex flex-col gap-3">
+                {videoMessages.length === 0 ? (
+                  <div className="my-auto flex flex-col items-start gap-2 max-w-sm py-6">
+                    <p className="text-sm text-white/75 leading-relaxed">
+                      Exit fullscreen anytime to talk through what you are watching.
+                    </p>
+                    <p className="text-xs text-white/45 leading-relaxed">
+                      Questions use this video&apos;s title, channel, chapters, description, and your current timestamp.
+                    </p>
+                  </div>
+                ) : (
+                  videoMessages.map((msg) => (
+                    <div
+                      key={msg.id}
+                      className={`flex flex-col gap-1 ${
+                        msg.role === 'user' ? 'items-end' : 'items-start'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 px-1">
+                        <span className="text-[11px] font-medium text-white/45">
+                          {msg.role === 'user' ? 'You' : 'Cattech'}
+                        </span>
+                        {typeof msg.timestampSec === 'number' && msg.timestampSec > 0 && (
+                          <span className="text-[10px] font-mono text-white/35 tabular-nums">
+                            {formatVideoDuration(msg.timestampSec)}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className={`max-w-[90%] rounded-2xl px-3.5 py-2.5 text-sm leading-relaxed whitespace-pre-wrap ${
+                          msg.role === 'user'
+                            ? 'bg-cyan-400/15 text-cyan-50 border border-cyan-400/25'
+                            : 'bg-white/[0.06] text-white/90 border border-white/10'
+                        }`}
+                      >
+                        {msg.text}
+                      </div>
+                    </div>
+                  ))
+                )}
+                <div ref={chatEndRef} />
+              </div>
+
+              {/* Quick Prompts + Typed Input */}
+              <div className="shrink-0 border-t border-white/10 px-4 sm:px-5 py-3 flex flex-col gap-2.5 bg-[#06080c]">
+                <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
+                  {quickPrompts.map((prompt) => (
+                    <button
+                      key={prompt}
+                      type="button"
+                      onClick={() => handleQuickPrompt(prompt)}
+                      className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-white/75 hover:text-white border border-white/10 text-xs font-medium whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+                    >
+                      {prompt}
+                    </button>
+                  ))}
+                </div>
+
+                <form onSubmit={handleSubmitQuestion} className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={questionDraft}
+                    onChange={(e) => setQuestionDraft(e.target.value)}
+                    placeholder="Ask about this video..."
+                    aria-label="Ask about this video"
+                    className="flex-1 min-w-0 h-11 px-3.5 rounded-xl bg-white/[0.06] border border-white/12 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-cyan-400/60 transition-colors"
+                  />
+                  <button
+                    type="submit"
+                    disabled={!questionDraft.trim()}
+                    aria-label="Send question"
+                    className="w-11 h-11 rounded-xl bg-cyan-400 hover:bg-cyan-300 disabled:bg-white/10 disabled:text-white/30 text-black flex items-center justify-center shrink-0 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                  >
+                    <Send size={16} />
+                  </button>
+                </form>
+              </div>
+            </aside>
+          ) : null}
         </div>
       </div>
 

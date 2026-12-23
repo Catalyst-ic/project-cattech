@@ -9,6 +9,13 @@ import {
     normalizeDuplicateTurnText,
 } from "../utils/interruptUtils";
 import { hasLatinOrDevanagariLetters, isBackchannelOnlyTranscript } from "../utils/affect";
+import {
+    readStoredPetPersonaConfig,
+    resolveEffectivePetPersonaConfig,
+    type PetPersonaConfig,
+} from "../utils/petPersona";
+import type { WebSearchSource } from "../utils/webSearchUtils";
+export type { WebSearchSource };
 
 const NON_SPEECH_MARKER_REGEX =
     /<[^>]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^>]*>|&lt;(?:(?!&gt;).)*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)(?:(?!&gt;).)*&gt;|＜[^＞]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^＞]*＞|\[[^\]]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^\]]*\]|\{[^}]*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible|pause|music|static|background|cough|sigh|breath|thinking|thought)[^}]*\}|\(\s*(?:no[\s_-]*(?:user[\s_-]*)?speech(?:[\s_-]*detected)?|no[\s_-]*audio|noise|silence(?:[\s_-]*detected)?|inaudible|unintelligible|pause|background[\s_-]+(?:noise|music)|music|static|cough|sigh|breath|thinking|thought)\s*\)|(?:<|\[|\{|\(|＜|&lt;)\s*(?:no[\s_-]*(?:user[\s_-]*)?speech|no[\s_-]*audio|noise|silence|inaudible|unintelligible)[^\n>\}\)\]＞]*$/gi;
@@ -110,10 +117,13 @@ function isConfirmedNoSpeechTurnText(rawText: string): boolean {
 }
 
 export interface MusicControlResult {
-    status: 'playing' | 'stopped' | 'not_found' | 'superseded' | 'error';
+    status: 'playing' | 'stopped' | 'not_found' | 'needs_confirmation' | 'superseded' | 'error';
     title?: string;
     artist?: string;
     queueLength?: number;
+    reason?: 'no_title_match';
+    hasAlternatives?: boolean;
+    candidateCount?: number;
 }
 
 export type QueueControlAction =
@@ -144,6 +154,79 @@ export interface QueueControlResult {
     removed?: string | null;
 }
 
+export type PlaybackControlAction = 'pause' | 'resume' | 'restart' | 'seek';
+
+export interface PlaybackControlArgs {
+    seconds?: number;
+    offset_seconds?: number;
+}
+
+export interface PlaybackControlResult {
+    status: 'paused' | 'playing' | 'restarted' | 'seeked' | 'no_active_song' | 'error';
+    nowPlaying?: string | null;
+}
+
+export interface VideoControlResult {
+    status: 'playing' | 'not_found' | 'needs_confirmation' | 'superseded' | 'error';
+    title?: string;
+    channel?: string;
+    durationSec?: number;
+    description?: string;
+    chapters?: Array<{ timeSec: number; label: string }>;
+    reason?: 'no_title_match';
+    hasAlternatives?: boolean;
+    candidateCount?: number;
+}
+
+export type MediaOptionsAction = 'show' | 'select' | 'dismiss';
+
+export interface MediaOptionsArgs {
+    search_query?: string;
+    media_type?: 'music' | 'video';
+}
+
+export interface MediaOptionsResult {
+    status: 'shown' | 'playing' | 'dismissed' | 'empty' | 'not_found' | 'invalid_index' | 'error';
+    count?: number;
+    mediaType?: 'music' | 'video';
+    options?: Array<{ index: number; title: string; subtitle: string; durationSec?: number }>;
+    title?: string;
+}
+
+export type AppControlSetting =
+    | 'captions'
+    | 'status_overlay'
+    | 'settings_panel'
+    | 'camera_enabled'
+    | 'noise_suppression'
+    | 'auto_gain_control'
+    | 'mic_muted';
+
+export interface AppControlArgs {
+    action: 'get_state' | 'set_setting';
+    setting?: AppControlSetting;
+    enabled?: boolean;
+}
+
+export interface AppControlResult {
+    status: 'ok' | 'invalid_setting' | 'error';
+    state?: Record<string, unknown>;
+    error?: string;
+}
+
+export interface WebSearchArgs {
+    query: string;
+    urls?: string[];
+}
+
+export interface WebSearchResult {
+    status: 'ok' | 'error';
+    answer?: string;
+    sources?: WebSearchSource[];
+    cached?: boolean;
+    error?: string;
+}
+
 interface ServiceConfig {
     onAudioData: (buffer: AudioBuffer) => void;
     onInputTranscript?: (text: string) => void;
@@ -157,6 +240,9 @@ interface ServiceConfig {
     onRobotControl?: (action: string, duration?: number) => Promise<void>;
     onToggleMute?: (muted: boolean) => void;
     onToggleCamera?: (active: boolean) => void;
+    onAppControl?: (
+        args: AppControlArgs
+    ) => Promise<AppControlResult | void> | AppControlResult | void;
     onMusicControl?: (action: 'start' | 'stop', metadata?: {
         search_query?: string;
         tempo?: number;
@@ -166,15 +252,36 @@ interface ServiceConfig {
         mode?: 'original' | 'karaoke';
         start_offset?: number;
         queue?: string[];
+        confirmed?: boolean;
     }) => Promise<MusicControlResult | void> | MusicControlResult | void;
     onQueueControl?: (
         action: QueueControlAction,
         args?: QueueControlArgs
     ) => Promise<QueueControlResult | void> | QueueControlResult | void;
+    onPlaybackControl?: (
+        action: PlaybackControlAction,
+        args?: PlaybackControlArgs
+    ) => Promise<PlaybackControlResult | void> | PlaybackControlResult | void;
+    onVideoPlay?: (metadata: {
+        search_query: string;
+        start_offset?: number;
+        confirmed?: boolean;
+    }) => Promise<VideoControlResult | void> | VideoControlResult | void;
+    onMediaOptions?: (
+        action: MediaOptionsAction,
+        index?: number,
+        args?: MediaOptionsArgs
+    ) => Promise<MediaOptionsResult | void> | MediaOptionsResult | void;
     onVideoControl?: (fullscreen: boolean) => void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
+    onWebSearch?: (
+        args: WebSearchArgs
+    ) => Promise<WebSearchResult | void> | WebSearchResult | void;
     onCommandToolCall?: (toolName: string) => void;
-    onEmptyOrNoSpeechModelTurn?: (reason: 'suppressed_non_speech' | 'empty_turn') => void;
+    onEmptyOrNoSpeechModelTurn?: (
+        reason: 'suppressed_non_speech' | 'empty_turn',
+        info?: { userTranscript?: string }
+    ) => void;
     manualVad?: boolean;
     personality?: CattechPersonality;
 }
@@ -438,6 +545,23 @@ export class GeminiLiveService {
             this.sendMessageWhenReady(msg);
         } catch (e) {
             console.error("Failed to send text", e);
+        }
+    }
+
+    sendPetPersonaUpdate(config: PetPersonaConfig) {
+        if (readStoredPersonality() !== "pet") {
+            return;
+        }
+        const resolved = resolveEffectivePetPersonaConfig("pet", config).config;
+        if (this.websocket?.readyState === WebSocket.OPEN) {
+            try {
+                this.websocket.send(JSON.stringify({
+                    type: "petPersonaUpdate",
+                    petPersona: resolved,
+                }));
+            } catch {
+                // Ignore socket write errors
+            }
         }
     }
 
@@ -916,6 +1040,10 @@ export class GeminiLiveService {
                     const reconnectInstruction = this.buildReconnectInstruction(isReconnection);
 
                     const personality = readStoredPersonality();
+                    const petPersona =
+                        personality === "pet"
+                            ? resolveEffectivePetPersonaConfig("pet", readStoredPetPersonaConfig()).config
+                            : undefined;
 
                     this.websocket?.send(JSON.stringify({
                         type: "setup",
@@ -923,6 +1051,7 @@ export class GeminiLiveService {
                         recentConversation,
                         reconnectInstruction,
                         personality,
+                        ...(petPersona ? { petPersona } : {}),
                         ...(this.config.manualVad ? { manualVad: true } : {}),
                     }));
                     this.hasSentSetupMessage = true;
@@ -1225,14 +1354,22 @@ export class GeminiLiveService {
                         "control_robot",
                         "mute_microphone",
                         "toggle_camera",
+                        "app_control",
                         "find_song_timestamps",
                         "start_music_performance",
+                        "play_youtube_video",
+                        "show_media_options",
                         "music_queue_control",
                         "music_video_control",
+                        "music_playback_control",
                         "stop_music_performance",
                         "check_edge_sensors",
+                        "search_web",
                     ].includes(fc.name)
                 ) {
+                    if (this.lastCompletedAiTurn) {
+                        this.lastCompletedAiTurn.hadNewInputAfter = true;
+                    }
                     this.duplicateTurnDecisionMade = true;
                     this.flushPendingDuplicateAudio();
                     this.config.onCommandToolCall?.(fc.name);
@@ -1376,6 +1513,46 @@ export class GeminiLiveService {
                             id: fc.id,
                             name: fc.name
                         });
+                    } else if (fc.name === 'app_control') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const action = rawArgs.action === 'set_setting' ? 'set_setting' : 'get_state';
+                        const validSettings: AppControlSetting[] = [
+                            'captions',
+                            'status_overlay',
+                            'settings_panel',
+                            'camera_enabled',
+                            'noise_suppression',
+                            'auto_gain_control',
+                            'mic_muted',
+                        ];
+                        const rawSetting = typeof rawArgs.setting === 'string' ? rawArgs.setting.trim() : undefined;
+                        const setting = validSettings.includes(rawSetting as AppControlSetting)
+                            ? (rawSetting as AppControlSetting)
+                            : undefined;
+                        const enabled = typeof rawArgs.enabled === 'boolean' ? rawArgs.enabled : undefined;
+
+                        let appResult: AppControlResult = { status: 'error' };
+                        if (this.config.onAppControl) {
+                            try {
+                                const resolved = await this.config.onAppControl({ action, setting, enabled });
+                                if (resolved && typeof resolved === 'object') {
+                                    appResult = resolved;
+                                } else {
+                                    appResult = { status: 'ok' };
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] app_control handler error:', err);
+                                appResult = { status: 'error' };
+                            }
+                        }
+                        if (action === 'set_setting' && appResult.status === 'ok' && setting) {
+                            this.lastAIResponse += ` [Setting ${setting}: ${enabled ? 'ON' : 'OFF'}]`;
+                        }
+                        toolResponses.push({
+                            response: { result: appResult },
+                            id: fc.id,
+                            name: fc.name
+                        });
                     } else if (fc.name === 'find_song_timestamps') {
                         const args = (fc.args || {}) as any;
                         const songQuery = typeof args.song === 'string' ? args.song.trim() : '';
@@ -1415,9 +1592,11 @@ export class GeminiLiveService {
                         const queryKey = rawQuery.toLowerCase().replace(/\s+/g, ' ');
                         const mode = args.mode === 'karaoke' ? 'karaoke' : 'original';
                         const startOffset = typeof args.start_offset === 'number' ? args.start_offset : 0;
+                        const confirmed = args.confirmed === true;
                         const now = Date.now();
 
                         if (
+                            !confirmed &&
                             this.lastMusicToolStart &&
                             queryKey &&
                             this.lastMusicToolStart.queryKey === queryKey &&
@@ -1445,16 +1624,146 @@ export class GeminiLiveService {
                                 key: args.key || "C Major",
                                 mode,
                                 start_offset: startOffset,
-                                queue: Array.isArray(args.queue) ? args.queue : undefined
+                                queue: Array.isArray(args.queue) ? args.queue : undefined,
+                                confirmed,
                             });
                             if (resolved) {
                                 musicResult = resolved;
                             }
                         }
-                        this.lastAIResponse += ` [Searching Music: ${rawQuery}]`;
+                        if (musicResult.status === 'needs_confirmation') {
+                            this.lastMusicToolStart = null;
+                        } else {
+                            this.lastAIResponse += ` [Searching Music: ${rawQuery}]`;
+                        }
 
                         toolResponses.push({
                             response: { result: musicResult },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'play_youtube_video') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const rawQuery = typeof rawArgs.search_query === 'string' ? rawArgs.search_query.trim() : '';
+                        const startOffset =
+                            typeof rawArgs.start_offset === 'number' && Number.isFinite(rawArgs.start_offset)
+                                ? Math.max(0, rawArgs.start_offset)
+                                : 0;
+                        const confirmed = rawArgs.confirmed === true;
+
+                        let videoResult: VideoControlResult = { status: 'not_found' };
+                        if (rawQuery && this.config.onVideoPlay) {
+                            try {
+                                const resolved = await this.config.onVideoPlay({
+                                    search_query: rawQuery,
+                                    start_offset: startOffset,
+                                    ...(confirmed ? { confirmed: true } : {}),
+                                });
+                                if (resolved && typeof resolved === 'object') {
+                                    videoResult = resolved;
+                                } else {
+                                    videoResult = { status: 'playing', title: rawQuery };
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] play_youtube_video handler error:', err);
+                                videoResult = { status: 'error' };
+                            }
+                        }
+
+                        if (videoResult.status === 'playing') {
+                            this.lastAIResponse += ` [Playing Video: ${videoResult.title || rawQuery}]`;
+                        }
+
+                        toolResponses.push({
+                            response: { result: videoResult },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'show_media_options') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const rawAction = String(rawArgs.action || '').toLowerCase();
+                        const action: MediaOptionsAction =
+                            rawAction === 'select' ? 'select' : rawAction === 'dismiss' ? 'dismiss' : 'show';
+                        const rawIndex = rawArgs.index;
+                        const index =
+                            typeof rawIndex === 'number' && Number.isFinite(rawIndex)
+                                ? Math.round(rawIndex)
+                                : typeof rawIndex === 'string' && rawIndex.trim() !== '' && Number.isFinite(Number(rawIndex))
+                                    ? Math.round(Number(rawIndex))
+                                    : undefined;
+
+                        const searchQuery =
+                            typeof rawArgs.search_query === 'string' && rawArgs.search_query.trim()
+                                ? rawArgs.search_query.trim()
+                                : undefined;
+                        const rawMediaType = String(rawArgs.media_type || '').toLowerCase();
+                        const mediaType: 'music' | 'video' | undefined =
+                            rawMediaType === 'music' ? 'music' : rawMediaType === 'video' ? 'video' : undefined;
+                        const forwardedArgs: MediaOptionsArgs | undefined =
+                            searchQuery || mediaType
+                                ? {
+                                      ...(searchQuery ? { search_query: searchQuery } : {}),
+                                      ...(mediaType ? { media_type: mediaType } : {}),
+                                  }
+                                : undefined;
+
+                        let optionsResult: MediaOptionsResult = { status: 'empty' };
+                        if (this.config.onMediaOptions) {
+                            try {
+                                const res = forwardedArgs
+                                    ? await this.config.onMediaOptions(action, index, forwardedArgs)
+                                    : await this.config.onMediaOptions(action, index);
+                                if (res && typeof res === 'object') {
+                                    optionsResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] show_media_options handler error:', err);
+                                optionsResult = { status: 'error' };
+                            }
+                        }
+
+                        toolResponses.push({
+                            response: { result: optionsResult },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'search_web') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const query = typeof rawArgs.query === 'string' ? rawArgs.query.trim() : '';
+                        const urls = Array.isArray(rawArgs.urls)
+                            ? rawArgs.urls.filter((u): u is string => typeof u === 'string' && u.trim().length > 0).slice(0, 5)
+                            : undefined;
+
+                        let webResult: WebSearchResult = {
+                            status: 'error',
+                            error: 'Web search is not available right now.',
+                        };
+                        if (!query) {
+                            webResult = { status: 'error', error: 'A search query is required.' };
+                        } else if (this.config.onWebSearch) {
+                            try {
+                                const res = await this.config.onWebSearch({
+                                    query,
+                                    ...(urls && urls.length > 0 ? { urls } : {}),
+                                });
+                                if (res && typeof res === 'object') {
+                                    webResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] search_web handler error:', err);
+                                webResult = {
+                                    status: 'error',
+                                    error: 'Web search failed unexpectedly.',
+                                };
+                            }
+                        }
+
+                        if (webResult.status === 'ok') {
+                            this.lastAIResponse += ` [Searched Web: ${query.slice(0, 60)}]`;
+                        }
+
+                        toolResponses.push({
+                            response: { result: webResult },
                             id: fc.id,
                             name: fc.name
                         });
@@ -1506,6 +1815,45 @@ export class GeminiLiveService {
                         }
                         toolResponses.push({
                             response: { result: { status: 'ok', fullscreen } },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'music_playback_control') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const rawAction = typeof rawArgs.action === 'string' ? rawArgs.action.toLowerCase().trim() : '';
+                        const action: PlaybackControlAction =
+                            rawAction === 'pause' ||
+                            rawAction === 'resume' ||
+                            rawAction === 'restart' ||
+                            rawAction === 'seek'
+                                ? rawAction
+                                : 'restart';
+                        const toFiniteNum = (v: unknown): number | undefined => {
+                            if (typeof v === 'number' && Number.isFinite(v)) return v;
+                            if (typeof v === 'string' && v.trim() !== '' && Number.isFinite(Number(v))) {
+                                return Number(v);
+                            }
+                            return undefined;
+                        };
+                        const forwardedArgs: PlaybackControlArgs = {
+                            seconds: toFiniteNum(rawArgs.seconds),
+                            offset_seconds: toFiniteNum(rawArgs.offset_seconds),
+                        };
+
+                        let playbackResult: PlaybackControlResult = { status: action === 'pause' ? 'paused' : action === 'restart' ? 'restarted' : action === 'seek' ? 'seeked' : 'playing' };
+                        if (this.config.onPlaybackControl) {
+                            try {
+                                const res = await this.config.onPlaybackControl(action, forwardedArgs);
+                                if (res && typeof res === 'object') {
+                                    playbackResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] music_playback_control handler error:', err);
+                                playbackResult = { status: 'error' };
+                            }
+                        }
+                        toolResponses.push({
+                            response: { result: playbackResult },
                             id: fc.id,
                             name: fc.name
                         });
@@ -1616,6 +1964,24 @@ export class GeminiLiveService {
                         if (!this.pendingDuplicateAudioFlushTimerId) {
                             this.pendingDuplicateAudioFlushTimerId = setTimeout(() => {
                                 this.pendingDuplicateAudioFlushTimerId = null;
+                                const bufferedText = (this.currentTurnTranscript || this.lastAIResponse || "").trim();
+                                if (
+                                    bufferedText &&
+                                    isContainedOrRepeatedAiTurn(this.lastCompletedAiTurn, bufferedText, false)
+                                ) {
+                                    this.suppressDuplicateTurn = true;
+                                    this.duplicateTurnDecisionMade = true;
+                                    if (this.lastCompletedAiTurn && !this.lastCompletedAiTurn.hadNewInputAfter) {
+                                        this.lastCompletedAiTurn.at = Date.now();
+                                    }
+                                    this.clearPendingDuplicateAudio();
+                                    this.clearPendingFaceUpdate();
+                                    this.emittedCaptionInTurn = false;
+                                    this.config.onModelText?.("");
+                                    this.config.onInterrupted('suppressed');
+                                    console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
+                                    return;
+                                }
                                 if (!this.suppressDuplicateTurn && !this.suppressNonSpeechTurn) {
                                     this.duplicateTurnDecisionMade = true;
                                     this.flushPendingDuplicateAudio();
@@ -1674,6 +2040,9 @@ export class GeminiLiveService {
             ) {
                 this.suppressDuplicateTurn = true;
                 this.duplicateTurnDecisionMade = true;
+                if (this.lastCompletedAiTurn && !this.lastCompletedAiTurn.hadNewInputAfter) {
+                    this.lastCompletedAiTurn.at = Date.now();
+                }
                 this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 this.emittedCaptionInTurn = false;
@@ -1682,13 +2051,20 @@ export class GeminiLiveService {
                 console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
                 return;
             }
-            if (dupDecision === 'distinct' && !this.duplicateTurnDecisionMade) {
+            const normTextForHold = normalizeDuplicateTurnText(cleanText);
+            const wordCountForHold = normTextForHold ? normTextForHold.split(' ').length : 0;
+            const shouldWaitForMoreText =
+                isUnpromptedPostTurnWindow(this.lastCompletedAiTurn) &&
+                !this.hasToolCallInTurn &&
+                wordCountForHold < 3 &&
+                normTextForHold.length < 18;
+            if (dupDecision === 'distinct' && !this.duplicateTurnDecisionMade && !shouldWaitForMoreText) {
                 this.duplicateTurnDecisionMade = true;
                 this.flushPendingDuplicateAudio();
             }
             this.hasSpeechOrTextInTurn = true;
             this.lastAIResponse = cleanText;
-            if (dupDecision === 'distinct') {
+            if (dupDecision === 'distinct' && !shouldWaitForMoreText) {
                 this.emittedCaptionInTurn = true;
                 this.config.onModelText?.(this.lastAIResponse);
             }
@@ -1756,6 +2132,9 @@ export class GeminiLiveService {
             ) {
                 this.suppressDuplicateTurn = true;
                 this.duplicateTurnDecisionMade = true;
+                if (this.lastCompletedAiTurn && !this.lastCompletedAiTurn.hadNewInputAfter) {
+                    this.lastCompletedAiTurn.at = Date.now();
+                }
                 this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 this.emittedCaptionInTurn = false;
@@ -1764,13 +2143,20 @@ export class GeminiLiveService {
                 console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
                 return;
             }
-            if (dupDecision === 'distinct' && !this.duplicateTurnDecisionMade) {
+            const normDispForHold = normalizeDuplicateTurnText(cleanedForDisplay);
+            const dispWordCountForHold = normDispForHold ? normDispForHold.split(' ').length : 0;
+            const shouldHoldForParaphrase =
+                isUnpromptedPostTurnWindow(this.lastCompletedAiTurn) &&
+                !this.hasToolCallInTurn &&
+                dispWordCountForHold < 3 &&
+                normDispForHold.length < 18;
+            if (dupDecision === 'distinct' && !this.duplicateTurnDecisionMade && !shouldHoldForParaphrase) {
                 this.duplicateTurnDecisionMade = true;
                 this.flushPendingDuplicateAudio();
             }
 
             this.hasSpeechOrTextInTurn = true;
-            if (dupDecision === 'distinct') {
+            if (dupDecision === 'distinct' && !shouldHoldForParaphrase) {
                 this.emittedCaptionInTurn = true;
                 this.config.onModelText?.(cleanedForDisplay);
             }
@@ -1814,6 +2200,12 @@ export class GeminiLiveService {
                     this.logChatLine("cattech", suppressedAiText, hadAudioOrText);
                 }
                 this.lastLoggedUserTranscript = "";
+                const droppedUserTranscript = this.lastUserInput.trim();
+                const hasRealDroppedTranscript = Boolean(
+                    wasSuppressedNonSpeech &&
+                    droppedUserTranscript &&
+                    !isStandaloneNoSpeechOutput(droppedUserTranscript)
+                );
                 const shouldReport = wasSuppressedNonSpeech && !this.reportedEmptyOrNoSpeechInTurn;
                 this.reportedEmptyOrNoSpeechInTurn = false;
                 this.suppressDuplicateTurn = false;
@@ -1833,8 +2225,11 @@ export class GeminiLiveService {
                     this.config.onModelText?.("");
                 }
                 this.config.onTurnComplete();
-                if (shouldReport) {
-                    this.config.onEmptyOrNoSpeechModelTurn?.('suppressed_non_speech');
+                if (shouldReport || hasRealDroppedTranscript) {
+                    this.config.onEmptyOrNoSpeechModelTurn?.(
+                        'suppressed_non_speech',
+                        hasRealDroppedTranscript ? { userTranscript: droppedUserTranscript } : undefined
+                    );
                 }
                 return;
             }
@@ -1847,6 +2242,9 @@ export class GeminiLiveService {
                 spokenTranscript &&
                 isContainedOrRepeatedAiTurn(this.lastCompletedAiTurn, spokenTranscript, true)
             ) {
+                if (!this.lastCompletedAiTurn.hadNewInputAfter) {
+                    this.lastCompletedAiTurn.at = Date.now();
+                }
                 this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 this.duplicateTurnDecisionMade = false;
@@ -1949,14 +2347,21 @@ export class GeminiLiveService {
             }
 
             const wasEmptyTurn = !hadSpokenAudio && !spokenTranscript && !hadToolCall;
-            const shouldReportEmpty = wasEmptyTurn && !this.reportedEmptyOrNoSpeechInTurn;
+            const hasRealCompletedUserInput = Boolean(
+                completedUserInput && !isStandaloneNoSpeechOutput(completedUserInput)
+            );
+            const shouldReportEmpty =
+                wasEmptyTurn && (!this.reportedEmptyOrNoSpeechInTurn || hasRealCompletedUserInput);
             this.reportedEmptyOrNoSpeechInTurn = false;
 
             this.isProcessingInput = false;
 
             this.config.onTurnComplete();
             if (shouldReportEmpty) {
-                this.config.onEmptyOrNoSpeechModelTurn?.('empty_turn');
+                this.config.onEmptyOrNoSpeechModelTurn?.(
+                    'empty_turn',
+                    hasRealCompletedUserInput ? { userTranscript: completedUserInput } : undefined
+                );
             }
         }
     }

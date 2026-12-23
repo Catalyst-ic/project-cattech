@@ -4,6 +4,8 @@ import {
   DEFAULT_DEMO_AUDIO_CONFIG,
   DEFAULT_PTT_PRE_ROLL_MS,
   DEFAULT_SPEAKER_LOCK_THRESHOLD,
+  MIC_HIGHPASS_HZ,
+  MIC_LOWPASS_HZ,
   resolveInitialDemoAudioConfig,
   sanitizeDemoAudioConfig,
   buildAudioConstraints,
@@ -13,9 +15,12 @@ import {
 } from './demoMode';
 
 describe('demoMode config and env defaults', () => {
-  it('defaults to existing behavior when no env vars are set', () => {
+  it('defaults to existing behavior and widens capture filter to 70-7500 Hz with noiseSuppression off', () => {
+    assert.equal(MIC_HIGHPASS_HZ, 70);
+    assert.equal(MIC_LOWPASS_HZ, 7500);
     const cfg = resolveInitialDemoAudioConfig({});
     assert.deepEqual(cfg, DEFAULT_DEMO_AUDIO_CONFIG);
+    assert.equal(cfg.noiseSuppression, false);
     assert.equal(cfg.autoGainControl, true);
     assert.equal(cfg.selectedMicDeviceId, '');
     assert.equal(cfg.holdToTalkEnabled, false);
@@ -26,26 +31,31 @@ describe('demoMode config and env defaults', () => {
 
   it('parses explicit env flags safely and falls back on unrecognized values', () => {
     const cfg = resolveInitialDemoAudioConfig({
+      VITE_DEMO_NOISE_SUPPRESSION: 'true',
       VITE_DEMO_AUTO_GAIN_CONTROL: 'false',
       VITE_DEMO_HOLD_TO_TALK: '1',
       VITE_DEMO_MANUAL_VAD: 'yes',
       VITE_DEMO_SPEAKER_LOCK: 'on',
     });
+    assert.equal(cfg.noiseSuppression, true);
     assert.equal(cfg.autoGainControl, false);
     assert.equal(cfg.holdToTalkEnabled, true);
     assert.equal(cfg.manualVadEnabled, true);
     assert.equal(cfg.speakerLockEnabled, true);
 
     const fallback = resolveInitialDemoAudioConfig({
+      VITE_DEMO_NOISE_SUPPRESSION: 'maybe',
       VITE_DEMO_AUTO_GAIN_CONTROL: 'maybe',
       VITE_DEMO_HOLD_TO_TALK: '   ',
     });
+    assert.equal(fallback.noiseSuppression, false);
     assert.equal(fallback.autoGainControl, true);
     assert.equal(fallback.holdToTalkEnabled, false);
   });
 
   it('sanitizes persisted config fragments and clamps speakerLockThreshold', () => {
     const clean = sanitizeDemoAudioConfig({
+      noiseSuppression: true,
       autoGainControl: false,
       selectedMicDeviceId: '  mic-123  ',
       holdToTalkEnabled: true,
@@ -53,6 +63,7 @@ describe('demoMode config and env defaults', () => {
       speakerLockEnabled: true,
       speakerLockThreshold: 1.5,
     });
+    assert.equal(clean.noiseSuppression, true);
     assert.equal(clean.autoGainControl, false);
     assert.equal(clean.selectedMicDeviceId, 'mic-123');
     assert.equal(clean.holdToTalkEnabled, true);
@@ -68,15 +79,29 @@ describe('demoMode config and env defaults', () => {
 });
 
 describe('buildAudioConstraints', () => {
-  it('preserves echoCancellation, noiseSuppression, mono channelCount, and AGC setting', () => {
+  it('preserves echoCancellation, configurable noiseSuppression, mono channelCount, and AGC setting', () => {
     const c = buildAudioConstraints({ autoGainControl: false, selectedMicDeviceId: 'usb-mic' });
     assert.deepEqual(c, {
       audio: {
         echoCancellation: true,
-        noiseSuppression: true,
+        noiseSuppression: false,
         autoGainControl: false,
         channelCount: 1,
         deviceId: { ideal: 'usb-mic' },
+      },
+    });
+
+    const withNs = buildAudioConstraints({
+      noiseSuppression: true,
+      autoGainControl: true,
+      selectedMicDeviceId: '',
+    });
+    assert.deepEqual(withNs, {
+      audio: {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+        channelCount: 1,
       },
     });
   });

@@ -6,7 +6,9 @@ import type { AudioTranscriptionConfig } from "@google/genai";
 import {
   buildCustomVocabulary,
   buildInputAudioTranscriptionConfig,
+  CASUAL_TEEN_NEPALI_VOCAB,
   connectWithAsrFallback,
+  DEFAULT_ASR_LANGUAGE_CODES,
   formatAsrStartupLog,
   LANGUAGE_UNDERSTANDING_SECTION,
   MAX_CUSTOM_VOCABULARY,
@@ -48,6 +50,9 @@ test("system prompt embeds LANGUAGE_UNDERSTANDING_SECTION right after VOICE & AU
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Maithili:"));
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Bhojpuri:"));
   assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Punjabi:"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("MIXED SPEECH, TEEN NEPALI & CODE-SWITCHING:"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("Nepali teen speech"));
+  assert.ok(LANGUAGE_UNDERSTANDING_SECTION.includes("म / छ / छैन / र / अनि / होइन"));
 });
 
 test("buildCustomVocabulary trims, de-duplicates, drops empties, preserves priority, and caps at 100", () => {
@@ -87,24 +92,30 @@ test("buildCustomVocabulary trims, de-duplicates, drops empties, preserves prior
   assert.ok(MOVEMENT_COMMANDS_VOCAB.length > 0);
   assert.ok(MUSIC_WORDS_VOCAB.length > 0);
   assert.ok(SLEEP_MUTE_CAMERA_VOCAB.length > 0);
+  assert.ok(CASUAL_TEEN_NEPALI_VOCAB.length > 0);
+  assert.ok(defaults.includes("छैन"));
+  assert.ok(defaults.includes("अनि"));
+  assert.ok(defaults.includes("यार"));
+  assert.ok(defaults.includes("vibe"));
+  assert.equal(defaults.length, MAX_CUSTOM_VOCABULARY);
 });
 
 test("buildInputAudioTranscriptionConfig handles every env combination", () => {
-  // Default: customVocabulary on, languageCodes off
+  // Default: customVocabulary on, languageCodes defaults to ne-NP,hi-IN,en-IN
   const defaultBuild = buildInputAudioTranscriptionConfig({ env: {} });
   assert.ok(Array.isArray(defaultBuild.config.customVocabulary));
   assert.ok(defaultBuild.vocabCount > 0 && defaultBuild.vocabCount <= 100);
-  assert.equal(defaultBuild.config.languageCodes, undefined);
-  assert.deepEqual(defaultBuild.languageCodes, []);
-  assert.deepEqual(defaultBuild.enabledOptions, ["customVocabulary"]);
+  assert.deepEqual(defaultBuild.config.languageCodes, [...DEFAULT_ASR_LANGUAGE_CODES]);
+  assert.deepEqual(defaultBuild.languageCodes, ["ne-NP", "hi-IN", "en-IN"]);
+  assert.deepEqual(defaultBuild.enabledOptions, ["customVocabulary", "languageCodes"]);
   assert.equal(
     formatAsrStartupLog(defaultBuild.vocabCount, defaultBuild.languageCodes),
-    `[asr] vocab=${defaultBuild.vocabCount} languageCodes=none`
+    `[asr] vocab=${defaultBuild.vocabCount} languageCodes=ne-NP,hi-IN,en-IN`
   );
 
-  // ASR_CUSTOM_VOCAB=off, no language codes
+  // ASR_CUSTOM_VOCAB=off and ASR_LANGUAGE_CODES=off disables both
   const allOffBuild = buildInputAudioTranscriptionConfig({
-    env: { ASR_CUSTOM_VOCAB: "off" },
+    env: { ASR_CUSTOM_VOCAB: "off", ASR_LANGUAGE_CODES: "off" },
   });
   assert.deepEqual(allOffBuild.config, {});
   assert.equal(allOffBuild.vocabCount, 0);
@@ -164,7 +175,7 @@ test("connectWithAsrFallback retries once without new ASR options on failure and
   assert.deepEqual(okRes.droppedOptions, []);
   assert.equal(okRes.session.id, "session-ok");
 
-  // Case 2: First connect fails with new ASR options -> retries once with {} and logs dropped options
+  // Case 2: First connect fails with both options -> stages fallback keeping languageCodes first
   const retryConfigs: AudioTranscriptionConfig[] = [];
   const droppedLogs: string[][] = [];
   const fallbackRes = await connectWithAsrFallback({
@@ -172,9 +183,9 @@ test("connectWithAsrFallback retries once without new ASR options on failure and
     connect: async (cfg) => {
       retryConfigs.push(cfg);
       if (retryConfigs.length === 1) {
-        throw new Error("Invalid argument: unsupported inputAudioTranscription option");
+        throw new Error("Invalid argument: unsupported customVocabulary option");
       }
-      return { id: "session-fallback" };
+      return { id: "session-lang-only" };
     },
     onFallback: (dropped) => {
       droppedLogs.push(dropped);
@@ -182,10 +193,33 @@ test("connectWithAsrFallback retries once without new ASR options on failure and
   });
   assert.equal(retryConfigs.length, 2);
   assert.ok(retryConfigs[0].customVocabulary && retryConfigs[0].languageCodes);
-  assert.deepEqual(retryConfigs[1], {});
-  assert.deepEqual(droppedLogs, [["customVocabulary", "languageCodes"]]);
-  assert.deepEqual(fallbackRes.droppedOptions, ["customVocabulary", "languageCodes"]);
-  assert.equal(fallbackRes.session.id, "session-fallback");
+  assert.equal(retryConfigs[1].customVocabulary, undefined);
+  assert.deepEqual(retryConfigs[1].languageCodes, ["ne-NP", "hi-IN", "en-IN"]);
+  assert.deepEqual(droppedLogs, [["customVocabulary"]]);
+  assert.deepEqual(fallbackRes.droppedOptions, ["customVocabulary"]);
+  assert.equal(fallbackRes.session.id, "session-lang-only");
+
+  // Case 2b: Both customVocabulary and languageCodes fail -> drops all options as final fallback
+  const fullRetryConfigs: AudioTranscriptionConfig[] = [];
+  const fullDroppedLogs: string[][] = [];
+  const fullFallbackRes = await connectWithAsrFallback({
+    asrBuild,
+    connect: async (cfg) => {
+      fullRetryConfigs.push(cfg);
+      if (fullRetryConfigs.length <= 2) {
+        throw new Error("Invalid argument: unsupported inputAudioTranscription option");
+      }
+      return { id: "session-fallback" };
+    },
+    onFallback: (dropped) => {
+      fullDroppedLogs.push(dropped);
+    },
+  });
+  assert.equal(fullRetryConfigs.length, 3);
+  assert.deepEqual(fullRetryConfigs[2], {});
+  assert.deepEqual(fullDroppedLogs, [["customVocabulary"], ["customVocabulary", "languageCodes"]]);
+  assert.deepEqual(fullFallbackRes.droppedOptions, ["customVocabulary", "languageCodes"]);
+  assert.equal(fullFallbackRes.session.id, "session-fallback");
 
   // Case 3: No new ASR options enabled -> throws immediately without retrying
   const emptyBuild = buildInputAudioTranscriptionConfig({ disableAll: true });

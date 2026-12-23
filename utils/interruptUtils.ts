@@ -233,10 +233,43 @@ function hasContiguousWordOverlap(sourceWords: string[], candidateWords: string[
   return false;
 }
 
+function shareWordStem(a: string, b: string): boolean {
+  if (a === b) return true;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  // Handle short inflectional suffixes (e.g. Nepali "कुन"/"कुनै", "गीत"/"गीतको").
+  return shorter.length >= 3 && longer.startsWith(shorter) && longer.length - shorter.length <= 3;
+}
+
+function countFuzzyUniqueMatches(sourceWords: string[], candidateWords: string[]): number {
+  const used = new Set<number>();
+  let shared = 0;
+  for (const cw of candidateWords) {
+    for (let i = 0; i < sourceWords.length; i++) {
+      if (!used.has(i) && shareWordStem(sourceWords[i], cw)) {
+        used.add(i);
+        shared += 1;
+        break;
+      }
+    }
+  }
+  return shared;
+}
+
+function isUnpromptedParaphrase(lastWords: string[], candWords: string[]): boolean {
+  const minWords = Math.min(lastWords.length, candWords.length);
+  const maxWords = Math.max(lastWords.length, candWords.length);
+  if (minWords < 3 || maxWords > minWords + 4) return false;
+  const shared = countFuzzyUniqueMatches(lastWords, candWords);
+  if (shared / maxWords >= 0.6) return true;
+  return hasContiguousWordOverlap(lastWords, candWords, 2) && shared / minWords >= 0.6;
+}
+
 /**
  * Catches repeated AI turns even when punctuation differs, a short filler opener
- * was prepended (e.g. "Oh, ..."), a later sentence was repeated, or hangover/noise
- * audio flipped `hadNewAudioAfter` before a verbatim repeat.
+ * was prepended (e.g. "Oh, ..."), a later sentence was repeated, hangover/noise
+ * audio flipped `hadNewAudioAfter` before a verbatim repeat, or the model
+ * paraphrased the exact same question/prompt with no new user speech.
  */
 export function isContainedOrRepeatedAiTurn(
   lastTurn: LastCompletedAiTurn | null,
@@ -251,6 +284,10 @@ export function isContainedOrRepeatedAiTurn(
   const candNorm = normalizeDuplicateTurnText(candidateText);
   if (!lastNorm || !candNorm) return false;
 
+  const lastWords = lastNorm.split(' ').filter(Boolean);
+  const candWords = candNorm.split(' ').filter(Boolean);
+  const strictlyUnprompted = !lastTurn.hadNewAudioAfter;
+
   if (isTurnComplete) {
     if (candNorm === lastNorm) return true;
     const minLen = Math.min(candNorm.length, lastNorm.length);
@@ -264,8 +301,6 @@ export function isContainedOrRepeatedAiTurn(
       return true;
     }
 
-    const lastWords = lastNorm.split(' ').filter(Boolean);
-    const candWords = candNorm.split(' ').filter(Boolean);
     if (
       lastWords.length >= 4 &&
       candWords.length >= 4 &&
@@ -281,7 +316,16 @@ export function isContainedOrRepeatedAiTurn(
         return true;
       }
     }
+
+    if (strictlyUnprompted && isUnpromptedParaphrase(lastWords, candWords)) {
+      return true;
+    }
     return false;
+  }
+
+  // Streaming check for unprompted paraphrases that diverge on the first word
+  if (strictlyUnprompted && candWords.length >= 4 && isUnpromptedParaphrase(lastWords, candWords)) {
+    return true;
   }
 
   // Streaming check for repeats that diverge in the first few characters (filler prefix / suffix repeat)
@@ -290,8 +334,6 @@ export function isContainedOrRepeatedAiTurn(
   if (lastNorm.length >= 24 && candNorm.includes(lastNorm) && candNorm.length <= lastNorm.length + 16) {
     return true;
   }
-  const lastWords = lastNorm.split(' ').filter(Boolean);
-  const candWords = candNorm.split(' ').filter(Boolean);
   if (
     lastWords.length >= 5 &&
     candWords.length >= 5 &&
@@ -324,4 +366,38 @@ export function shouldCancelSoftInterruptOnTurnComplete(
   return params.serverSentInterruptedDuringPause || params.prevTurnAlreadyCompleted;
 }
 
+export interface DroppedUserTurnParams {
+  transcript: string;
+  musicActive: boolean;
+  isVideoFullscreen: boolean;
+  isNapMode: boolean;
+  isBackchannelOnly: boolean;
+  hasLetters: boolean;
+  lastRetriedTranscript: string;
+  lastRetriedAt: number;
+  now: number;
+  cooldownMs?: number;
+}
 
+export function shouldRetryDroppedUserTurn(params: DroppedUserTurnParams): boolean {
+  if (params.musicActive || params.isVideoFullscreen || params.isNapMode) return false;
+  const trimmed = params.transcript.trim();
+  if (!trimmed || !params.hasLetters || params.isBackchannelOnly) return false;
+  const words = trimmed.split(/\s+/).filter(Boolean);
+  if (words.length < 2 && trimmed.replace(/\s+/g, "").length < 4) return false;
+  const cooldown = params.cooldownMs ?? 15_000;
+  const normalized = trimmed.toLowerCase().replace(/\s+/g, " ");
+  if (
+    params.lastRetriedTranscript &&
+    params.lastRetriedTranscript === normalized &&
+    params.now - params.lastRetriedAt < cooldown
+  ) {
+    return false;
+  }
+  return true;
+}
+
+export function buildDroppedUserTurnRetryInstruction(transcript: string): string {
+  const safe = transcript.trim().slice(0, 300);
+  return `[SYSTEM NOTE: Your previous turn produced no audible reply to real user speech.] The user just said: "${safe}". Respond briefly and naturally in their language right now (even if they canceled or changed their mind, acknowledge it briefly).`;
+}

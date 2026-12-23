@@ -116,6 +116,26 @@ export const SLEEP_MUTE_CAMERA_VOCAB: readonly string[] = [
   "close camera",
 ];
 
+export const CASUAL_TEEN_NEPALI_VOCAB: readonly string[] = [
+  "छैन",
+  "होइन",
+  "अनि",
+  "हैन",
+  "यार",
+  "के छ",
+  "कस्तो छ",
+  "मलाई",
+  "तिमी",
+  "bro",
+  "vibe",
+];
+
+export const DEFAULT_ASR_LANGUAGE_CODES: readonly string[] = [
+  "ne-NP",
+  "hi-IN",
+  "en-IN",
+];
+
 export const LANGUAGE_UNDERSTANDING_SECTION = `
 ════════════════════════════════════════════════════════════════════════════════
 LANGUAGE UNDERSTANDING & REPLY LANGUAGE (CRITICAL — DEFAULT IS NEPALI)
@@ -138,7 +158,9 @@ LANGUAGE UNDERSTANDING & REPLY LANGUAGE (CRITICAL — DEFAULT IS NEPALI)
   • Maithili: अहाँ, हमर, छी, छै, छथि, कोना, नहि, कतय, भेल.
   • Bhojpuri: रउआ, हमार, बानी, बाटे, बा, कइसे, कइसन, का हो, कहवाँ.
   • Punjabi: ਤੁਸੀਂ, ਮੈਂ, ਹਾਂ, ਕੀ, ਕਿਵੇਂ, ਕਿੱਥੇ, ਠੀਕ ਹੈ / तुसी, मैनू, की, किवें, किथे, सत श्री अकाल.
-- **MIXED SPEECH & SWITCHING:**
+- **MIXED SPEECH, TEEN NEPALI & CODE-SWITCHING:**
+  • Expect **Nepali teen speech**: faster pacing, casual phrasing/particles (छ, छैन, होइन, अनि, र, म, तँ, तिमी, हैन, नि, त, यार, खै, ल, के छ), and natural code-switched English words (like bro, yaar, actually, literally, chill, vibe, music, play, test, okay) inside Nepali sentences.
+  • NEVER normalize, rewrite, or drift Nepali grammar (**म / छ / छैन / र / अनि / होइन**) into Hindi (**मैं / है / हैं / और / नहीं / में**) just because speech is fast or mixed with English.
   • Nepali + English mixed sentence → reply in **Nepali** (keeping common borrowed English terms natural if helpful).
   • Hindi + English mixed sentence → reply in **Hindi** only if the main sentence verb/grammar is unmistakably Hindi; otherwise reply in **Nepali**.
   • Once a user speaks Nepali again after speaking Hindi or English, IMMEDIATELY switch back to **Nepali**.
@@ -156,6 +178,7 @@ export function buildCustomVocabulary(
     MOVEMENT_COMMANDS_VOCAB,
     MUSIC_WORDS_VOCAB,
     SLEEP_MUTE_CAMERA_VOCAB,
+    CASUAL_TEEN_NEPALI_VOCAB,
   ],
   maxItems: number = MAX_CUSTOM_VOCABULARY
 ): string[] {
@@ -195,10 +218,15 @@ export interface BuildAsrConfigOptions {
 }
 
 function parseLanguageCodesEnv(raw: string | undefined): string[] {
-  if (typeof raw !== "string") return [];
+  if (typeof raw !== "string") return [...DEFAULT_ASR_LANGUAGE_CODES];
+  const trimmedRaw = raw.trim();
+  if (!trimmedRaw) return [...DEFAULT_ASR_LANGUAGE_CODES];
+  const lower = trimmedRaw.toLowerCase();
+  if (lower === "off" || lower === "none" || lower === "false") return [];
+
   const seen = new Set<string>();
   const codes: string[] = [];
-  for (const part of raw.split(",")) {
+  for (const part of trimmedRaw.split(",")) {
     const trimmed = part.trim();
     if (!trimmed) continue;
     const key = trimmed.toLowerCase();
@@ -299,6 +327,38 @@ export async function connectWithAsrFallback<TSession>(params: {
     if (asrBuild.enabledOptions.length === 0) {
       throw err;
     }
+
+    // Staged fallback: if both options were enabled, try dropping customVocabulary
+    // first so Nepali/Hindi/English languageCodes hints stay active for live speech.
+    if (
+      asrBuild.enabledOptions.includes("customVocabulary") &&
+      asrBuild.enabledOptions.includes("languageCodes") &&
+      asrBuild.config.languageCodes?.length
+    ) {
+      const langOnlyConfig: AudioTranscriptionConfig = {
+        languageCodes: [...asrBuild.config.languageCodes],
+      };
+      onFallback?.(["customVocabulary"], err);
+      try {
+        const session = await connect(langOnlyConfig);
+        return {
+          session,
+          droppedOptions: ["customVocabulary"],
+          usedConfig: langOnlyConfig,
+        };
+      } catch (secondErr) {
+        const droppedOptions = [...asrBuild.enabledOptions];
+        onFallback?.(droppedOptions, secondErr);
+        const fallbackConfig: AudioTranscriptionConfig = {};
+        const session = await connect(fallbackConfig);
+        return {
+          session,
+          droppedOptions,
+          usedConfig: fallbackConfig,
+        };
+      }
+    }
+
     const droppedOptions = [...asrBuild.enabledOptions];
     onFallback?.(droppedOptions, err);
     const fallbackConfig: AudioTranscriptionConfig = {};

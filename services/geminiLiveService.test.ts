@@ -763,3 +763,507 @@ test("handleServerMessage catches punctuation-variant & filler-prefixed repeats 
     (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
   }
 });
+
+test("handleServerMessage forwards music_playback_control pause, resume, restart, and seek actions", async () => {
+  const sentPayloads: any[] = [];
+  const calls: Array<{ action: string; args?: Record<string, unknown> }> = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onPlaybackControl: (action, args) => {
+      calls.push({ action, args: args ? { ...args } : undefined });
+      const statusMap = {
+        pause: "paused",
+        resume: "playing",
+        restart: "restarted",
+        seek: "seeked",
+      } as const;
+      return { status: statusMap[action], nowPlaying: "Yellow" };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      { id: "pb-1", name: "music_playback_control", args: { action: "pause" } },
+      { id: "pb-2", name: "music_playback_control", args: { action: "resume" } },
+      { id: "pb-3", name: "music_playback_control", args: { action: "restart" } },
+      { id: "pb-4", name: "music_playback_control", args: { action: "seek", offset_seconds: -10 } },
+    ],
+  });
+
+  assert.equal(calls.length, 4);
+  assert.equal(calls[0].action, "pause");
+  assert.equal(calls[1].action, "resume");
+  assert.equal(calls[2].action, "restart");
+  assert.equal(calls[3].action, "seek");
+  assert.equal(calls[3].args?.offset_seconds, -10);
+
+  assert.equal(sentPayloads.length, 1);
+  assert.deepEqual(sentPayloads[0].functionResponses[0].response.result, { status: "paused", nowPlaying: "Yellow" });
+  assert.deepEqual(sentPayloads[0].functionResponses[2].response.result, { status: "restarted", nowPlaying: "Yellow" });
+  assert.deepEqual(sentPayloads[0].functionResponses[3].response.result, { status: "seeked", nowPlaying: "Yellow" });
+});
+
+test("handleServerMessage forwards play_youtube_video and returns video metadata", async () => {
+  const sentPayloads: any[] = [];
+  const calls: Array<{ search_query: string; start_offset?: number }> = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onVideoPlay: async (metadata) => {
+      calls.push(metadata);
+      return {
+        status: "playing",
+        title: "Quantum Computers Explained",
+        channel: "Kurzgesagt",
+        durationSec: 432,
+        description: "0:00 Intro\n1:30 Qubits",
+        chapters: [
+          { timeSec: 0, label: "Intro" },
+          { timeSec: 90, label: "Qubits" },
+        ],
+      };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      { id: "vid-1", name: "play_youtube_video", args: { search_query: "Kurzgesagt quantum computers", start_offset: 15 } },
+    ],
+  });
+
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], { search_query: "Kurzgesagt quantum computers", start_offset: 15 });
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].functionResponses[0].name, "play_youtube_video");
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.status, "playing");
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.title, "Quantum Computers Explained");
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.chapters.length, 2);
+});
+
+test("handleServerMessage forwards app_control get_state and set_setting actions", async () => {
+  const sentPayloads: any[] = [];
+  const state: Record<string, unknown> = {
+    captions: true,
+    status_overlay: true,
+    settings_panel: false,
+  };
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onAppControl: ({ action, setting, enabled }) => {
+      if (action === "get_state") {
+        return { status: "ok", state: { ...state } };
+      }
+      if (!setting || typeof enabled !== "boolean") {
+        return { status: "invalid_setting", state: { ...state } };
+      }
+      state[setting] = enabled;
+      return { status: "ok", state: { ...state } };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      { id: "ac-1", name: "app_control", args: { action: "get_state" } },
+      { id: "ac-2", name: "app_control", args: { action: "set_setting", setting: "captions", enabled: false } },
+    ],
+  });
+
+  assert.equal(sentPayloads.length, 1);
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.state.captions, true);
+  assert.equal(sentPayloads[0].functionResponses[1].response.result.state.captions, false);
+  assert.equal(state.captions, false);
+});
+
+test("handleServerMessage suppresses chained unprompted Nepali paraphrase retries and refreshes the window", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+
+  let service: GeminiLiveService | null = null;
+  try {
+    let audioChunkCount = 0;
+    const emittedCaptions: string[] = [];
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {
+          audioChunkCount += 1;
+        },
+        onFaceUpdate: () => {},
+        onInterrupted: () => {},
+        onTurnComplete: () => {},
+        onModelText: (t) => emittedCaptions.push(t),
+      }
+    );
+
+    const svcInternal = service as unknown as {
+      handleServerMessage: (data: unknown) => Promise<void>;
+      lastCompletedAiTurn: { normalized: string; at: number; hadNewInputAfter: boolean; hadNewAudioAfter: boolean } | null;
+    };
+    const handle = svcInternal.handleServerMessage.bind(service);
+
+    // Turn 1: user speaks, Cattech asks which song
+    await handle({ type: "inputTranscript", text: "मैले तिमीलाई भने त, मेरो मनको लाइब्रेरी प्ले गर।" });
+    await handle({ type: "outputTranscript", text: "कुन गीत बजाउने, नाम भन न!" });
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "turnComplete" });
+    assert.equal(audioChunkCount, 1);
+
+    // Turn 2: unprompted paraphrase arrives word-by-word with audio BEFORE text
+    await handle({ type: "audio", data: btoa("\x03\x00\x04\x00") });
+    await handle({ type: "outputTranscript", text: "मलाई " });
+    assert.equal(audioChunkCount, 1, "short 1-word prefix must not flush unprompted audio before paraphrase check");
+    await handle({ type: "outputTranscript", text: "कुनै खास गीत भन न!" });
+    await handle({ type: "audio", data: btoa("\x05\x00\x06\x00") });
+    await handle({ type: "turnComplete" });
+    assert.equal(audioChunkCount, 1, "unprompted paraphrase must leak zero audio chunks");
+
+    // Simulate that the suppressed retry happened and pushed lastCompletedAiTurn.at forward
+    assert.ok(svcInternal.lastCompletedAiTurn);
+    const refreshedAt = svcInternal.lastCompletedAiTurn.at;
+    svcInternal.lastCompletedAiTurn.at = refreshedAt - 2500;
+
+    // Turn 3: another unprompted suffix repeat arrives -> still suppressed!
+    await handle({ type: "audio", data: btoa("\x07\x00\x08\x00") });
+    await handle({ type: "outputTranscript", text: "कुनै खास गीत भन न!" });
+    await handle({ type: "turnComplete" });
+    assert.equal(audioChunkCount, 1, "chained unprompted retry must remain suppressed");
+    assert.ok(svcInternal.lastCompletedAiTurn.at > refreshedAt - 2500, "suppression must refresh window timestamp");
+
+    // Turn 4: real user input unblocks reply
+    await handle({ type: "inputTranscript", text: "नाई" });
+    await handle({ type: "outputTranscript", text: "एउटा गीत छान न!" });
+    await handle({ type: "audio", data: btoa("\x09\x00\x0a\x00") });
+    await handle({ type: "turnComplete" });
+    assert.equal(audioChunkCount, 2, "prompted reply after real user speech must play");
+  } finally {
+    service?.disconnect();
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+
+test("handleServerMessage forwards confirmed flag and bypasses music dedupe after needs_confirmation", async () => {
+  const sentPayloads: any[] = [];
+  const musicCalls: Array<{ query?: string; confirmed?: boolean }> = [];
+  const videoCalls: Array<{ query: string; confirmed?: boolean }> = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onMusicControl: (action, meta) => {
+      if (action === "start") {
+        musicCalls.push({ query: meta?.search_query, confirmed: meta?.confirmed });
+        if (!meta?.confirmed) {
+          return {
+            status: "needs_confirmation",
+            title: "Random Unrelated Song",
+            artist: "Someone Else",
+            reason: "no_title_match",
+          };
+        }
+        return {
+          status: "playing",
+          title: "Random Unrelated Song",
+          artist: "Someone Else",
+        };
+      }
+      return { status: "stopped" };
+    },
+    onVideoPlay: (meta) => {
+      videoCalls.push({ query: meta.search_query, confirmed: meta.confirmed });
+      if (!meta.confirmed) {
+        return {
+          status: "needs_confirmation",
+          title: "Pasta Cooking Guide",
+          channel: "Chef",
+          reason: "no_title_match",
+        };
+      }
+      return {
+        status: "playing",
+        title: "Pasta Cooking Guide",
+        channel: "Chef",
+      };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [{ id: "m-1", name: "start_music_performance", args: { search_query: "xyz", mode: "original" } }],
+  });
+  await handle({
+    type: "toolCall",
+    functionCalls: [{ id: "m-2", name: "start_music_performance", args: { search_query: "xyz", mode: "original", confirmed: true } }],
+  });
+  await handle({
+    type: "toolCall",
+    functionCalls: [{ id: "v-1", name: "play_youtube_video", args: { search_query: "xyz" } }],
+  });
+  await handle({
+    type: "toolCall",
+    functionCalls: [{ id: "v-2", name: "play_youtube_video", args: { search_query: "xyz", confirmed: true } }],
+  });
+
+  assert.deepEqual(musicCalls, [
+    { query: "xyz", confirmed: false },
+    { query: "xyz", confirmed: true },
+  ]);
+  assert.deepEqual(videoCalls, [
+    { query: "xyz", confirmed: undefined },
+    { query: "xyz", confirmed: true },
+  ]);
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.status, "needs_confirmation");
+  assert.equal(sentPayloads[1].functionResponses[0].response.result.status, "playing");
+  assert.equal(sentPayloads[2].functionResponses[0].response.result.status, "needs_confirmation");
+  assert.equal(sentPayloads[3].functionResponses[0].response.result.status, "playing");
+});
+
+test("handleServerMessage forwards show_media_options show, select, dismiss, and direct search args", async () => {
+  const sentPayloads: any[] = [];
+  const calls: Array<{ action: string; index?: number; args?: { search_query?: string; media_type?: string } }> = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onMediaOptions: (action, index, args) => {
+      calls.push({ action, index, ...(args ? { args } : {}) });
+      if (action === "show") {
+        return {
+          status: "shown",
+          count: 5,
+          mediaType: args?.media_type || "video",
+          options: [{ index: 1, title: "First", subtitle: "Creator" }],
+        };
+      }
+      if (action === "select") {
+        return { status: "playing", title: `Option ${index}` };
+      }
+      return { status: "dismissed" };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      { id: "mo-1", name: "show_media_options", args: { action: "show" } },
+      { id: "mo-2", name: "show_media_options", args: { action: "select", index: "2" } },
+      { id: "mo-3", name: "show_media_options", args: { action: "dismiss" } },
+      {
+        id: "mo-4",
+        name: "show_media_options",
+        args: { action: "show", search_query: " Nepali vlog ", media_type: "video" },
+      },
+    ],
+  });
+
+  assert.deepEqual(calls, [
+    { action: "show", index: undefined },
+    { action: "select", index: 2 },
+    { action: "dismiss", index: undefined },
+    { action: "show", index: undefined, args: { search_query: "Nepali vlog", media_type: "video" } },
+  ]);
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.status, "shown");
+  assert.equal(sentPayloads[0].functionResponses[1].response.result.status, "playing");
+  assert.equal(sentPayloads[0].functionResponses[2].response.result.status, "dismissed");
+  assert.equal(sentPayloads[0].functionResponses[3].response.result.status, "shown");
+});
+
+test("handleServerMessage forwards search_web query and validated string urls", async () => {
+  const sentPayloads: any[] = [];
+  const calls: Array<{ query: string; urls?: string[] }> = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onWebSearch: async (args) => {
+      calls.push(args);
+      return {
+        status: "ok",
+        answer: "Kathmandu is sunny and 24°C today.",
+        sources: [{ url: "https://example.com/weather", title: "Example Weather", hostname: "example.com" }],
+      };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      {
+        id: "ws-1",
+        name: "search_web",
+        args: {
+          query: "  weather in Kathmandu  ",
+          urls: ["https://example.com/weather", 123, "", "https://example.org/a", "https://example.org/b", "https://example.org/c", "https://example.org/d", "https://example.org/e"],
+        },
+      },
+      {
+        id: "ws-2",
+        name: "search_web",
+        args: { query: "   " },
+      },
+    ],
+  });
+
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    query: "weather in Kathmandu",
+    urls: [
+      "https://example.com/weather",
+      "https://example.org/a",
+      "https://example.org/b",
+      "https://example.org/c",
+      "https://example.org/d",
+    ],
+  });
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.status, "ok");
+  assert.equal(sentPayloads[0].functionResponses[1].response.result.status, "error");
+});
+
+test("handleServerMessage forwards late userTranscript when <no speech> preceded inputTranscript in the same turn", async () => {
+  const origWebSocket = (globalThis as unknown as Record<string, unknown>).WebSocket;
+  (globalThis as unknown as Record<string, unknown>).WebSocket = { OPEN: 1 };
+  const origLocalStorage = (globalThis as unknown as Record<string, unknown>).localStorage;
+  (globalThis as unknown as Record<string, unknown>).localStorage = {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {},
+  };
+
+  let service: GeminiLiveService | null = null;
+  try {
+    const emptyEvents: Array<{ reason: string; userTranscript?: string }> = [];
+    const userTranscript = "Could you play me class 12 English? Okay, just never mind.";
+
+    service = new GeminiLiveService(
+      {
+        state: "running",
+        createBuffer: () => ({ getChannelData: () => new Float32Array(2) }),
+      } as unknown as AudioContext,
+      {
+        onAudioData: () => {},
+        onFaceUpdate: () => {},
+        onInterrupted: () => {},
+        onTurnComplete: () => {},
+        onEmptyOrNoSpeechModelTurn: (reason, info) => {
+          emptyEvents.push({ reason, ...(info?.userTranscript ? { userTranscript: info.userTranscript } : {}) });
+        },
+      }
+    );
+
+    const handle = (service as unknown as {
+      handleServerMessage: (data: unknown) => Promise<void>;
+    }).handleServerMessage.bind(service);
+
+    await handle({ type: "audio", data: btoa("\x01\x00\x02\x00") });
+    await handle({ type: "outputTranscript", text: "<no speech>" });
+    await handle({ type: "inputTranscript", text: userTranscript });
+    await handle({ type: "turnComplete" });
+
+    assert.ok(
+      emptyEvents.some(
+        (evt) => evt.reason === "suppressed_non_speech" && evt.userTranscript === userTranscript
+      ),
+      `Expected suppressed_non_speech with userTranscript, got: ${JSON.stringify(emptyEvents)}`
+    );
+  } finally {
+    service?.disconnect();
+    (globalThis as unknown as Record<string, unknown>).WebSocket = origWebSocket;
+    (globalThis as unknown as Record<string, unknown>).localStorage = origLocalStorage;
+  }
+});
+

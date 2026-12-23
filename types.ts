@@ -46,8 +46,30 @@ export interface QueueItem {
   coverUrl?: string;
 }
 
+export type MusicPlaybackAction = 'pause' | 'resume' | 'restart' | 'seek';
+
+export interface MusicPlaybackRequest {
+  action: MusicPlaybackAction;
+  seconds?: number;
+  offsetSeconds?: number;
+  nonce: number;
+}
+
+export interface VideoChapter {
+  timeSec: number;
+  label: string;
+}
+
+export interface VideoChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  timestampSec?: number;
+}
+
 export interface MusicState {
   isActive: boolean;
+  mediaType?: 'music' | 'video';
   songName?: string;
   artist?: string;
   tempo?: number;
@@ -61,12 +83,16 @@ export interface MusicState {
   durationSec?: number;
   mode?: 'original' | 'karaoke';
   startOffset?: number;
+  playbackRequest?: MusicPlaybackRequest;
   queue?: QueueItem[];
   history?: QueueItem[];
   currentQuery?: string;
   album?: string;
   year?: string;
   isVideoFullscreen?: boolean;
+  description?: string;
+  publishedAt?: string;
+  chapters?: VideoChapter[];
 }
 
 export interface EmoState {

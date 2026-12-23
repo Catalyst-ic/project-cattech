@@ -1,9 +1,12 @@
+import type { MediaPickerCandidate, VideoChapter } from "../utils/videoSearchUtils";
+
 export interface MusicSearchTrack {
     title: string;
     artist: string;
     coverUrl?: string;
     videoId: string;
     candidates: string[];
+    candidateItems?: MediaPickerCandidate[];
     durationSec: number;
     genre: undefined;
 }
@@ -15,6 +18,19 @@ export interface TrackMetadata {
     year?: string;
     genre?: string;
     coverUrl?: string;
+}
+
+export interface VideoSearchResult {
+    videoId: string;
+    title: string;
+    channel: string;
+    durationSec: number;
+    thumbnail: string;
+    description: string;
+    publishedAt?: string;
+    chapters: VideoChapter[];
+    candidates: string[];
+    candidateItems?: MediaPickerCandidate[];
 }
 
 interface ApiMusicSearchResult {
@@ -288,12 +304,24 @@ export async function searchTrack(
 
             if (results.length > 0) {
                 const [primary, ...rest] = results;
+                const candidateItems: MediaPickerCandidate[] = results.slice(0, 5).map((r) => {
+                    const cleanedItem = cleanTrackTitle(r.title, r.channel);
+                    return {
+                        videoId: r.videoId,
+                        title: cleanedItem.title || r.title,
+                        subtitle: cleanedItem.artist || r.channel,
+                        durationSec: r.durationSec || 0,
+                        thumbnail: r.thumbnail || '',
+                        mediaType: 'music',
+                    };
+                });
                 const track: MusicSearchTrack = {
                     title: primary.title,
                     artist: primary.channel,
                     coverUrl: primary.thumbnail,
                     videoId: primary.videoId,
                     candidates: rest.map((r) => r.videoId),
+                    candidateItems,
                     durationSec: primary.durationSec,
                     genre: undefined,
                 };
@@ -391,4 +419,105 @@ export async function resolveQueueItemMeta(
 
     return null;
 }
+
+interface ClientVideoCacheEntry {
+    video: VideoSearchResult | null;
+    expiresAt: number;
+}
+
+const clientVideoCache = new Map<string, ClientVideoCacheEntry>();
+const inFlightVideoSearches = new Map<string, Promise<VideoSearchResult | null>>();
+
+/**
+ * Searches for a general YouTube video (tutorials, interviews, documentaries, vlogs, etc.)
+ * via the backend /api/video/search endpoint.
+ */
+export async function searchYouTubeVideo(query: string): Promise<VideoSearchResult | null> {
+    const clean = query.trim();
+    if (!clean) return null;
+
+    const cacheKey = clean.toLowerCase().replace(/\s+/g, ' ');
+    const cached = clientVideoCache.get(cacheKey);
+    if (cached) {
+        if (Date.now() < cached.expiresAt) {
+            return cached.video;
+        }
+        clientVideoCache.delete(cacheKey);
+    }
+
+    const existingPromise = inFlightVideoSearches.get(cacheKey);
+    if (existingPromise) {
+        return existingPromise;
+    }
+
+    const promise = (async (): Promise<VideoSearchResult | null> => {
+        try {
+            console.log(`[VideoSearch] Searching YouTube video for: "${clean}"`);
+            const response = await fetch(`/api/video/search?q=${encodeURIComponent(clean)}`);
+            if (response.status === 429) {
+                console.warn('[VideoSearch] YouTube quota exceeded');
+                return null;
+            }
+            if (!response.ok) {
+                throw new Error(`Video search API returned status: ${response.status}`);
+            }
+
+            const data = (await response.json()) as {
+                results?: Array<{
+                    videoId: string;
+                    title: string;
+                    channel: string;
+                    durationSec: number;
+                    thumbnail: string;
+                    description?: string;
+                    publishedAt?: string;
+                    chapters?: VideoChapter[];
+                }>;
+            };
+            const results = Array.isArray(data.results) ? data.results : [];
+            if (results.length === 0) {
+                return null;
+            }
+
+            const [primary, ...rest] = results;
+            const candidateItems: MediaPickerCandidate[] = results.slice(0, 5).map((r) => ({
+                videoId: r.videoId,
+                title: r.title,
+                subtitle: r.channel,
+                durationSec: r.durationSec || 0,
+                thumbnail: r.thumbnail || '',
+                mediaType: 'video',
+                description: r.description || '',
+                publishedAt: r.publishedAt,
+                chapters: Array.isArray(r.chapters) ? r.chapters : [],
+            }));
+            const video: VideoSearchResult = {
+                videoId: primary.videoId,
+                title: primary.title,
+                channel: primary.channel,
+                durationSec: primary.durationSec || 0,
+                thumbnail: primary.thumbnail || '',
+                description: primary.description || '',
+                publishedAt: primary.publishedAt,
+                chapters: Array.isArray(primary.chapters) ? primary.chapters : [],
+                candidates: rest.map((r) => r.videoId),
+                candidateItems,
+            };
+            clientVideoCache.set(cacheKey, {
+                video,
+                expiresAt: Date.now() + CLIENT_TRACK_CACHE_TTL_MS,
+            });
+            return video;
+        } catch (error) {
+            console.error('[VideoSearch] Search failed:', error);
+            return null;
+        } finally {
+            inFlightVideoSearches.delete(cacheKey);
+        }
+    })();
+
+    inFlightVideoSearches.set(cacheKey, promise);
+    return promise;
+}
+
 

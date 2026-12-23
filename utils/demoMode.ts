@@ -1,8 +1,12 @@
 export const DEMO_CONFIG_STORAGE_KEY = 'cattech_demo_audio_config';
 export const DEFAULT_PTT_PRE_ROLL_MS = 400;
 export const DEFAULT_SPEAKER_LOCK_THRESHOLD = 0.72;
+export const MIC_HIGHPASS_HZ = 70;
+export const MIC_LOWPASS_HZ = 7500;
 
 export interface DemoAudioConfig {
+  /** Browser noiseSuppression constraint. Defaults to false to avoid distorting Nepali consonants. */
+  noiseSuppression: boolean;
   /** Browser AGC constraint. Defaults to true (existing behavior). */
   autoGainControl: boolean;
   /** Empty string means system default microphone. */
@@ -18,6 +22,7 @@ export interface DemoAudioConfig {
 }
 
 export const DEFAULT_DEMO_AUDIO_CONFIG: DemoAudioConfig = {
+  noiseSuppression: false,
   autoGainControl: true,
   selectedMicDeviceId: '',
   holdToTalkEnabled: false,
@@ -43,6 +48,7 @@ export function resolveInitialDemoAudioConfig(
   env: Readonly<Record<string, string | undefined>> = {}
 ): DemoAudioConfig {
   return {
+    noiseSuppression: parseOptionalBool(env.VITE_DEMO_NOISE_SUPPRESSION, false),
     autoGainControl: parseOptionalBool(env.VITE_DEMO_AUTO_GAIN_CONTROL, true),
     selectedMicDeviceId: '',
     holdToTalkEnabled: parseOptionalBool(env.VITE_DEMO_HOLD_TO_TALK, false),
@@ -69,6 +75,8 @@ export function sanitizeDemoAudioConfig(
       : fallback.speakerLockThreshold;
 
   return {
+    noiseSuppression:
+      typeof obj.noiseSuppression === 'boolean' ? obj.noiseSuppression : fallback.noiseSuppression,
     autoGainControl:
       typeof obj.autoGainControl === 'boolean' ? obj.autoGainControl : fallback.autoGainControl,
     selectedMicDeviceId:
@@ -90,16 +98,17 @@ export function sanitizeDemoAudioConfig(
 }
 
 /**
- * Builds getUserMedia audio constraints preserving echoCancellation, noiseSuppression,
+ * Builds getUserMedia audio constraints preserving echoCancellation, configurable noiseSuppression,
  * mono channelCount, configurable autoGainControl, and optional selected deviceId.
  */
 export function buildAudioConstraints(
-  config: Pick<DemoAudioConfig, 'autoGainControl' | 'selectedMicDeviceId'>,
+  config: Pick<DemoAudioConfig, 'autoGainControl' | 'selectedMicDeviceId'> &
+    Partial<Pick<DemoAudioConfig, 'noiseSuppression'>>,
   includeDeviceId = true
 ): MediaStreamConstraints {
   const audio: MediaTrackConstraints = {
     echoCancellation: true,
-    noiseSuppression: true,
+    noiseSuppression: Boolean(config.noiseSuppression),
     autoGainControl: Boolean(config.autoGainControl),
     channelCount: 1,
   };

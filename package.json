@@ -8,7 +8,9 @@
     "build": "vite build",
     "lint": "tsc --noEmit --strict",
     "start": "node server.ts",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "tsx --test utils/*.test.ts services/*.test.ts",
+    "eval:asr": "tsx scripts/evalAsr.ts"
   },
   "dependencies": {
     "@google/genai": "^3.6.1",

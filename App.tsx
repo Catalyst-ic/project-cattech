@@ -8,19 +8,36 @@ import {
   sanitizeTranscriptChunk,
   type CattechPersonality,
   type MusicControlResult,
-  type QueueControlResult
+  type QueueControlResult,
+  type VideoControlResult,
+  type WebSearchSource
 } from './services/geminiLiveService';
-import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem } from './types';
-import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle } from 'lucide-react';
+import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem, VideoChapter, VideoChatMessage } from './types';
+import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle, Globe, ExternalLink } from 'lucide-react';
 import { analyzeVoiceBand, createVadState, downsampleBuffer, evaluateVoiceActivity, resetVadState } from './utils/audioUtils';
 import {
   createStreamingTimeStretcher,
   getVoicePlaybackParams,
 } from './utils/petVoice';
+import {
+  DEFAULT_PET_PERSONA_MODEL,
+  readStoredPetPersonaConfig,
+  saveStoredPetPersonaConfig,
+  type PetBrainMode,
+  type PetPersonaConfig,
+} from './utils/petPersona';
+import {
+  decodePcm24kToAudioBuffer,
+  requestPetPersonaStream,
+} from './services/petPersonaClient';
 import { BluetoothRobotService } from './services/bluetoothRobotService';
 import { MusicStage } from './components/MusicStage';
-import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack } from './services/musicSearchService';
+import { MediaCandidatePicker } from './components/MediaCandidatePicker';
+import { ApiUsageMeter } from './components/ApiUsageMeter';
+import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack, searchYouTubeVideo } from './services/musicSearchService';
 import { clampStartOffset, normalizeMusicQuery } from './utils/musicSearchUtils';
+import { buildVideoContextPrompt, doesTitleMatchQuery, type MediaPickerCandidate } from './utils/videoSearchUtils';
+import { validatePublicWebUrl } from './utils/webSearchUtils';
 import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex, resolveMoveDestinationIndex, resolveQueueIndex } from './utils/musicQueueUtils';
 import {
   computeQuestionOffAt,
@@ -56,6 +73,8 @@ import {
   createHoldToTalkController,
   DEMO_CONFIG_STORAGE_KEY,
   isEditableKeyboardTarget,
+  MIC_HIGHPASS_HZ,
+  MIC_LOWPASS_HZ,
   resolveInitialDemoAudioConfig,
   sanitizeDemoAudioConfig,
   shouldBypassSpeakerLockForSafety,
@@ -70,12 +89,14 @@ import {
 } from './utils/speakerLock';
 import {
   buildFalseInterruptContinueInstruction,
+  buildDroppedUserTurnRetryInstruction,
   buildInterruptedRetryInstruction,
   CONTINUE_DEDUPE_WINDOW_MS,
   getLastPlayedWords,
   INTERRUPT_RETRY_WINDOW_MS,
   shouldCancelSoftInterruptOnTurnComplete,
   shouldRetryConfirmedInterrupt,
+  shouldRetryDroppedUserTurn,
   SUPPRESS_FAILSAFE_MS,
   type AudioTimelineSnapshot,
   type ConfirmedInterruptState,
@@ -231,6 +252,13 @@ const App: React.FC = () => {
   }, [voiceConfig]);
 
   const [personality, setPersonality] = useState<CattechPersonality>(() => readStoredPersonality());
+  const [petPersonaConfig, setPetPersonaConfig] = useState<PetPersonaConfig>(() => readStoredPetPersonaConfig());
+  const [petPersonaTestStatus, setPetPersonaTestStatus] = useState<{
+    running: boolean;
+    reply?: string;
+    metrics?: string;
+    error?: string;
+  }>({ running: false });
   const personalityReconnectInFlightRef = useRef(false);
   const petTimeStretcherRef = useRef(createStreamingTimeStretcher());
   const petLastSampleRateRef = useRef<number>(24000);
@@ -238,6 +266,13 @@ const App: React.FC = () => {
   const petIdleStepTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const petIdleRunningRef = useRef(false);
   const cancelPetIdleRef = useRef<(restoreFace?: boolean) => void>(() => {});
+
+  useEffect(() => {
+    const clean = saveStoredPetPersonaConfig(petPersonaConfig);
+    if (personality === 'pet') {
+      geminiServiceRef.current?.sendPetPersonaUpdate(clean);
+    }
+  }, [petPersonaConfig, personality]);
 
   const handlePersonalityChange = useCallback(async (next: CattechPersonality) => {
     if (next === personality) return;
@@ -279,6 +314,42 @@ const App: React.FC = () => {
   const [isConnecting, setIsConnecting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [showSettings, setShowSettings] = useState(false);
+  const showSettingsRef = useRef(showSettings);
+  showSettingsRef.current = showSettings;
+  const [showCaptions, setShowCaptions] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('cattech_show_captions');
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const showCaptionsRef = useRef(showCaptions);
+  showCaptionsRef.current = showCaptions;
+  useEffect(() => {
+    try {
+      localStorage.setItem('cattech_show_captions', String(showCaptions));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [showCaptions]);
+  const [showStatusOverlay, setShowStatusOverlay] = useState<boolean>(() => {
+    try {
+      const saved = localStorage.getItem('cattech_show_status_overlay');
+      return saved === null ? true : saved !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const showStatusOverlayRef = useRef(showStatusOverlay);
+  showStatusOverlayRef.current = showStatusOverlay;
+  useEffect(() => {
+    try {
+      localStorage.setItem('cattech_show_status_overlay', String(showStatusOverlay));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [showStatusOverlay]);
   const [confirmClearMemory, setConfirmClearMemory] = useState(false);
   const [memoryClearedNotice, setMemoryClearedNotice] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
@@ -319,12 +390,52 @@ const App: React.FC = () => {
   // Use a Ref for enableCamera so the callback always sees the current value
   const enableCameraRef = useRef(enableCamera);
   const musicActiveRef = useRef(false);
+  const musicMediaTypeRef = useRef<'music' | 'video'>('music');
+  const videoFullscreenRef = useRef(false);
   const musicModeRef = useRef<'original' | 'karaoke'>('original');
   const musicQueueRef = useRef<QueueItem[]>([]);
   const musicHistoryRef = useRef<QueueItem[]>([]);
   const musicCurrentQueryRef = useRef<string | undefined>(undefined);
   const musicSearchEpochRef = useRef<number>(0);
+  const musicPlaybackNonceRef = useRef<number>(0);
   const activeTrackMetaRef = useRef<{ queryKey: string; mode: 'original' | 'karaoke'; videoId?: string; title?: string; artist?: string } | null>(null);
+  const latestVideoMetaRef = useRef<{
+    title: string;
+    channel: string;
+    durationSec: number;
+    description: string;
+    chapters: VideoChapter[];
+  } | null>(null);
+  const [videoChatMessages, setVideoChatMessages] = useState<VideoChatMessage[]>([]);
+  const videoChatIdSeqRef = useRef(0);
+  const activeVideoUserMsgIdRef = useRef<string | null>(null);
+  const activeVideoAssistantMsgIdRef = useRef<string | null>(null);
+  const pendingMediaChoiceRef = useRef<{
+    query: string;
+    mediaType: 'music' | 'video';
+    mode: 'original' | 'karaoke';
+    startOffset: number;
+    items: MediaPickerCandidate[];
+  } | null>(null);
+  const lastDroppedTurnRetryRef = useRef<{ transcript: string; at: number }>({
+    transcript: '',
+    at: 0,
+  });
+  const [mediaPickerState, setMediaPickerState] = useState<{
+    isOpen: boolean;
+    query: string;
+    mediaType: 'music' | 'video';
+    items: MediaPickerCandidate[];
+  }>({
+    isOpen: false,
+    query: '',
+    mediaType: 'music',
+    items: [],
+  });
+  const [webSourcesState, setWebSourcesState] = useState<{
+    query: string;
+    sources: WebSearchSource[];
+  } | null>(null);
   const [musicDuckGain, setMusicDuckGain] = useState<number>(1);
   const musicDuckerRef = useRef(createMusicDucker());
   const musicDuckGainRef = useRef<number>(1);
@@ -625,7 +736,10 @@ const App: React.FC = () => {
           ? heldChunks.filter(c => c.arrivedAt >= firstTranscriptAt)
           : heldChunks;
 
-      if (toReplay.length > 0 && !(musicActiveRef.current && musicModeRef.current === 'original')) {
+      if (
+        toReplay.length > 0 &&
+        !(musicActiveRef.current && musicMediaTypeRef.current !== 'video' && musicModeRef.current === 'original')
+      ) {
         for (const item of toReplay) {
           const ch = item.buffer.getChannelData(0);
           for (let i = 0; i < ch.length; i++) {
@@ -905,13 +1019,15 @@ const App: React.FC = () => {
   useEffect(() => {
     const nextMusicActive = emoState.musicState?.isActive || false;
     musicActiveRef.current = nextMusicActive;
+    musicMediaTypeRef.current = emoState.musicState?.mediaType === 'video' ? 'video' : 'music';
+    videoFullscreenRef.current = Boolean(emoState.musicState?.isVideoFullscreen);
     if (!nextMusicActive) {
       resetMusicDucking();
     }
     if (emoState.musicState?.mode) {
       musicModeRef.current = emoState.musicState.mode;
     }
-  }, [emoState.musicState?.isActive, emoState.musicState?.mode, resetMusicDucking]);
+  }, [emoState.musicState?.isActive, emoState.musicState?.mediaType, emoState.musicState?.isVideoFullscreen, emoState.musicState?.mode, resetMusicDucking]);
 
   useEffect(() => {
     latestFaceRef.current = { emotion: emoState.emotion, dynamicConfig: emoState.dynamicConfig };
@@ -1284,9 +1400,6 @@ const App: React.FC = () => {
       delayMs = 4000;
     } else if (emotionHint === EmoEmotion.SAD) {
       delayMs = 6000;
-    }
-    if (readStoredPersonality() === 'pet') {
-      delayMs += 5000;
     }
 
     emotionSettleTimerRef.current = setTimeout(() => {
@@ -2221,6 +2334,64 @@ const App: React.FC = () => {
     });
   }, [ensureOutputAudioContext, flushPetTimeStretcher, playAudioBuffer, unlockOutputAudio]);
 
+  const handleTestPetBrain = useCallback(async () => {
+    if (personality !== 'pet' || petPersonaTestStatus.running) return;
+    const ctx = ensureOutputAudioContext();
+    await unlockOutputAudio(ctx);
+    setPetPersonaTestStatus({ running: true });
+    let storedMemory = '';
+    try {
+      storedMemory = localStorage.getItem('cattech_memory') || '';
+    } catch {
+      storedMemory = '';
+    }
+
+    const result = await requestPetPersonaStream({
+      userText: 'कस्तो छ?',
+      config: petPersonaConfig,
+      memory: storedMemory,
+      includeAudio: true,
+      onFace: (emotion, faceConfig) => {
+        applyFaceUpdateSmoothly(emotion, faceConfig);
+      },
+      onAudioChunk: (base64Pcm) => {
+        const outCtx = ensureOutputAudioContext();
+        const buf = decodePcm24kToAudioBuffer(outCtx, base64Pcm);
+        if (buf) {
+          playAudioBuffer(buf);
+        }
+      },
+    });
+    flushPetTimeStretcher();
+
+    if (result.ok) {
+      const ttsPart =
+        result.metrics.pet_persona_tts_ttfb_ms !== null
+          ? ` · TTS ${result.metrics.pet_persona_tts_ttfb_ms}ms`
+          : '';
+      setPetPersonaTestStatus({
+        running: false,
+        reply: result.text,
+        metrics: `TTFB ${result.metrics.pet_persona_ttfb_ms}ms${ttsPart} · Total ${result.metrics.pet_persona_total_ms}ms`,
+      });
+    } else {
+      setPetPersonaTestStatus({
+        running: false,
+        error: result.fallbackReason || 'Fallback triggered',
+        metrics: `Fallback in ${result.metrics.pet_persona_total_ms}ms`,
+      });
+    }
+  }, [
+    applyFaceUpdateSmoothly,
+    ensureOutputAudioContext,
+    flushPetTimeStretcher,
+    personality,
+    petPersonaConfig,
+    petPersonaTestStatus.running,
+    playAudioBuffer,
+    unlockOutputAudio,
+  ]);
+
   const stopAudioPlayback = useCallback((reason: 'stop' | 'interrupt' = 'stop') => {
     clearEmotionSettleTimer();
     petTimeStretcherRef.current.reset();
@@ -2779,6 +2950,8 @@ const App: React.FC = () => {
       chords?: string[];
       key?: string;
       mode?: 'original' | 'karaoke';
+      confirmed?: boolean;
+      confirmIfMismatch?: boolean;
     }
   ): Promise<MusicControlResult> => {
     const cleanQuery = query.trim();
@@ -2797,18 +2970,27 @@ const App: React.FC = () => {
       activeTrackMetaRef.current.videoId
     ) {
       musicCurrentQueryRef.current = cleanQuery;
-      setEmoState(prev => ({
-        ...prev,
-        musicState: prev.musicState?.isActive
-          ? {
-              ...prev.musicState,
-              startOffset: clampStartOffset(startOffset, prev.musicState.durationSec),
-              queue: [...musicQueueRef.current],
-              history: [...musicHistoryRef.current],
-              currentQuery: cleanQuery,
-            }
-          : prev.musicState
-      }));
+      const playbackNonce = ++musicPlaybackNonceRef.current;
+      setEmoState(prev => {
+        const clampedOffset = clampStartOffset(startOffset, prev.musicState?.durationSec);
+        return {
+          ...prev,
+          musicState: prev.musicState?.isActive
+            ? {
+                ...prev.musicState,
+                startOffset: clampedOffset,
+                playbackRequest: {
+                  action: clampedOffset === 0 ? 'restart' : 'seek',
+                  seconds: clampedOffset,
+                  nonce: playbackNonce,
+                },
+                queue: [...musicQueueRef.current],
+                history: [...musicHistoryRef.current],
+                currentQuery: cleanQuery,
+              }
+            : prev.musicState
+        };
+      });
       prefetchUpcomingQueue(effectiveMode);
       return {
         status: 'playing',
@@ -2821,6 +3003,11 @@ const App: React.FC = () => {
     const epoch = ++musicSearchEpochRef.current;
     const wasAlreadyActive = musicActiveRef.current;
     musicActiveRef.current = true;
+    musicMediaTypeRef.current = 'music';
+    latestVideoMetaRef.current = null;
+    setVideoChatMessages([]);
+    activeVideoUserMsgIdRef.current = null;
+    activeVideoAssistantMsgIdRef.current = null;
     cancelPetIdleRef.current(true);
     musicCurrentQueryRef.current = cleanQuery;
     if (meta?.mode) musicModeRef.current = meta.mode;
@@ -2838,6 +3025,7 @@ const App: React.FC = () => {
         ...prev,
         musicState: {
           isActive: true,
+          mediaType: 'music',
           songName: "Searching...",
           artist: cleanQuery,
           album: undefined,
@@ -2852,7 +3040,10 @@ const App: React.FC = () => {
           queue: [...musicQueueRef.current],
           history: [...musicHistoryRef.current],
           currentQuery: cleanQuery,
-          isVideoFullscreen: prev.musicState?.isVideoFullscreen
+          isVideoFullscreen: prev.musicState?.isVideoFullscreen,
+          description: undefined,
+          publishedAt: undefined,
+          chapters: undefined,
         }
       }));
     }
@@ -2864,6 +3055,51 @@ const App: React.FC = () => {
 
     if (track) {
       const cleaned = cleanTrackTitle(track.title, track.artist);
+      if (
+        meta?.confirmIfMismatch &&
+        !meta?.confirmed &&
+        !doesTitleMatchQuery(cleanQuery, cleaned.title, cleaned.artist)
+      ) {
+        const items: MediaPickerCandidate[] =
+          track.candidateItems && track.candidateItems.length > 0
+            ? track.candidateItems.slice(0, 5)
+            : [
+                {
+                  videoId: track.videoId,
+                  title: cleaned.title,
+                  subtitle: cleaned.artist,
+                  durationSec: track.durationSec || 0,
+                  thumbnail: track.coverUrl || '',
+                  mediaType: 'music',
+                },
+              ];
+        pendingMediaChoiceRef.current = {
+          query: cleanQuery,
+          mediaType: 'music',
+          mode: effectiveMode,
+          startOffset,
+          items,
+        };
+        activeTrackMetaRef.current = null;
+        musicActiveRef.current = false;
+        resetMusicDucking();
+        closeQueuePanel();
+        setEmoState(prev => ({
+          ...prev,
+          musicState: { isActive: false },
+        }));
+        resumeRestingFaceAfterMusic();
+        return {
+          status: 'needs_confirmation',
+          title: cleaned.title,
+          artist: cleaned.artist,
+          reason: 'no_title_match',
+          hasAlternatives: items.length > 1,
+          candidateCount: items.length,
+        };
+      }
+      pendingMediaChoiceRef.current = null;
+      setMediaPickerState(prev => (prev.isOpen ? { ...prev, isOpen: false } : prev));
       const clampedStartOffset = clampStartOffset(startOffset, track.durationSec);
       activeTrackMetaRef.current = {
         queryKey,
@@ -2881,6 +3117,7 @@ const App: React.FC = () => {
         musicState: {
           ...(prev.musicState ?? { isActive: false }),
           isActive: true,
+          mediaType: 'music',
           songName: cleaned.title,
           artist: cleaned.artist,
           album: undefined,
@@ -2895,7 +3132,10 @@ const App: React.FC = () => {
           queue: [...musicQueueRef.current],
           history: [...musicHistoryRef.current],
           currentQuery: musicCurrentQueryRef.current,
-          isVideoFullscreen: prev.musicState?.isVideoFullscreen
+          isVideoFullscreen: prev.musicState?.isVideoFullscreen,
+          description: undefined,
+          publishedAt: undefined,
+          chapters: undefined,
         }
       }));
 
@@ -3138,14 +3378,331 @@ const App: React.FC = () => {
     advanceQueue();
   }, [advanceQueue]);
 
+  const playYouTubeVideoFromQuery = useCallback(async (
+    rawQuery: string,
+    startOffset: number = 0,
+    confirmed: boolean = false
+  ): Promise<VideoControlResult> => {
+    const cleanQuery = rawQuery.trim();
+    if (!cleanQuery) return { status: 'not_found' };
+
+    const epoch = ++musicSearchEpochRef.current;
+    musicActiveRef.current = true;
+    musicMediaTypeRef.current = 'video';
+    musicModeRef.current = 'original';
+    videoFullscreenRef.current = true;
+    musicQueueRef.current = [];
+    musicHistoryRef.current = [];
+    musicCurrentQueryRef.current = cleanQuery;
+    activeTrackMetaRef.current = null;
+    latestVideoMetaRef.current = null;
+    setVideoChatMessages([]);
+    activeVideoUserMsgIdRef.current = null;
+    activeVideoAssistantMsgIdRef.current = null;
+    cancelPetIdleRef.current(true);
+    closeQueuePanel();
+    stopAudioPlayback();
+    resetFaceToNeutralForMusic();
+
+    setEmoState(prev => ({
+      ...prev,
+      isThinking: false,
+      isListening: false,
+      isQuestioning: false,
+      musicState: {
+        isActive: true,
+        mediaType: 'video',
+        songName: 'Searching YouTube...',
+        artist: cleanQuery,
+        videoId: undefined,
+        candidates: undefined,
+        durationSec: undefined,
+        mode: 'original',
+        startOffset: Math.max(0, startOffset),
+        queue: [],
+        history: [],
+        currentQuery: cleanQuery,
+        isVideoFullscreen: true,
+        description: undefined,
+        publishedAt: undefined,
+        chapters: undefined,
+      },
+    }));
+
+    const video = await searchYouTubeVideo(cleanQuery);
+    if (epoch !== musicSearchEpochRef.current) {
+      return { status: 'superseded' };
+    }
+
+    if (!video) {
+      musicActiveRef.current = false;
+      musicMediaTypeRef.current = 'music';
+      videoFullscreenRef.current = false;
+      resetMusicDucking();
+      setEmoState(prev => ({
+        ...prev,
+        musicState: { isActive: false },
+      }));
+      resumeRestingFaceAfterMusic();
+      return { status: 'not_found' };
+    }
+
+    if (!confirmed && !doesTitleMatchQuery(cleanQuery, video.title, video.channel)) {
+      const items: MediaPickerCandidate[] =
+        video.candidateItems && video.candidateItems.length > 0
+          ? video.candidateItems.slice(0, 5)
+          : [
+              {
+                videoId: video.videoId,
+                title: video.title,
+                subtitle: video.channel,
+                durationSec: video.durationSec || 0,
+                thumbnail: video.thumbnail || '',
+                mediaType: 'video',
+                description: video.description || '',
+                publishedAt: video.publishedAt,
+                chapters: video.chapters,
+              },
+            ];
+      pendingMediaChoiceRef.current = {
+        query: cleanQuery,
+        mediaType: 'video',
+        mode: 'original',
+        startOffset,
+        items,
+      };
+      musicActiveRef.current = false;
+      musicMediaTypeRef.current = 'music';
+      videoFullscreenRef.current = false;
+      latestVideoMetaRef.current = null;
+      resetMusicDucking();
+      setEmoState(prev => ({
+        ...prev,
+        musicState: { isActive: false },
+      }));
+      resumeRestingFaceAfterMusic();
+      return {
+        status: 'needs_confirmation',
+        title: video.title,
+        channel: video.channel,
+        durationSec: video.durationSec,
+        reason: 'no_title_match',
+        hasAlternatives: items.length > 1,
+        candidateCount: items.length,
+      };
+    }
+
+    pendingMediaChoiceRef.current = null;
+    setMediaPickerState(prev => (prev.isOpen ? { ...prev, isOpen: false } : prev));
+    const clampedStartOffset = clampStartOffset(startOffset, video.durationSec);
+    activeTrackMetaRef.current = {
+      queryKey: normalizeMusicQuery(cleanQuery),
+      mode: 'original',
+      videoId: video.videoId,
+      title: video.title,
+      artist: video.channel,
+    };
+    latestVideoMetaRef.current = {
+      title: video.title,
+      channel: video.channel,
+      durationSec: video.durationSec,
+      description: video.description,
+      chapters: video.chapters,
+    };
+
+    setEmoState(prev => ({
+      ...prev,
+      isThinking: false,
+      isListening: false,
+      isQuestioning: false,
+      musicState: {
+        isActive: true,
+        mediaType: 'video',
+        songName: video.title,
+        artist: video.channel,
+        coverArtUrl: video.thumbnail,
+        videoId: video.videoId,
+        candidates: video.candidates,
+        durationSec: video.durationSec,
+        mode: 'original',
+        startOffset: clampedStartOffset,
+        queue: [],
+        history: [],
+        currentQuery: cleanQuery,
+        isVideoFullscreen: true,
+        description: video.description,
+        publishedAt: video.publishedAt,
+        chapters: video.chapters,
+      },
+    }));
+
+    return {
+      status: 'playing',
+      title: video.title,
+      channel: video.channel,
+      durationSec: video.durationSec,
+      description: video.description.slice(0, 1200),
+      chapters: video.chapters.slice(0, 16),
+    };
+  }, [closeQueuePanel, resetFaceToNeutralForMusic, resetMusicDucking, resumeRestingFaceAfterMusic, stopAudioPlayback]);
+
+  const dismissMediaPicker = useCallback(() => {
+    setMediaPickerState(prev => (prev.isOpen ? { ...prev, isOpen: false } : prev));
+  }, []);
+
+  const playSelectedMediaCandidate = useCallback((candidate: MediaPickerCandidate) => {
+    const pending = pendingMediaChoiceRef.current;
+    const query = pending?.query || candidate.title;
+    const mode = pending?.mode || 'original';
+    const startOffset = clampStartOffset(pending?.startOffset || 0, candidate.durationSec);
+    const fallbackIds = (pending?.items || [])
+      .map(item => item.videoId)
+      .filter(id => id && id !== candidate.videoId);
+
+    pendingMediaChoiceRef.current = null;
+    setMediaPickerState(prev => ({ ...prev, isOpen: false }));
+    musicSearchEpochRef.current += 1;
+    musicActiveRef.current = true;
+    musicCurrentQueryRef.current = query;
+    cancelPetIdleRef.current(true);
+    closeQueuePanel();
+    stopAudioPlayback();
+    resetFaceToNeutralForMusic();
+
+    if (candidate.mediaType === 'video') {
+      musicMediaTypeRef.current = 'video';
+      musicModeRef.current = 'original';
+      videoFullscreenRef.current = true;
+      musicQueueRef.current = [];
+      musicHistoryRef.current = [];
+      setVideoChatMessages([]);
+      activeVideoUserMsgIdRef.current = null;
+      activeVideoAssistantMsgIdRef.current = null;
+      activeTrackMetaRef.current = {
+        queryKey: normalizeMusicQuery(query),
+        mode: 'original',
+        videoId: candidate.videoId,
+        title: candidate.title,
+        artist: candidate.subtitle,
+      };
+      latestVideoMetaRef.current = {
+        title: candidate.title,
+        channel: candidate.subtitle,
+        durationSec: candidate.durationSec || 0,
+        description: candidate.description || '',
+        chapters: candidate.chapters || [],
+      };
+      setEmoState(prev => ({
+        ...prev,
+        isThinking: false,
+        isListening: false,
+        isQuestioning: false,
+        musicState: {
+          isActive: true,
+          mediaType: 'video',
+          songName: candidate.title,
+          artist: candidate.subtitle,
+          coverArtUrl: candidate.thumbnail,
+          videoId: candidate.videoId,
+          candidates: fallbackIds,
+          durationSec: candidate.durationSec,
+          mode: 'original',
+          startOffset,
+          queue: [],
+          history: [],
+          currentQuery: query,
+          isVideoFullscreen: true,
+          description: candidate.description || '',
+          publishedAt: candidate.publishedAt,
+          chapters: candidate.chapters || [],
+        },
+      }));
+    } else {
+      musicMediaTypeRef.current = 'music';
+      musicModeRef.current = mode;
+      latestVideoMetaRef.current = null;
+      activeTrackMetaRef.current = {
+        queryKey: normalizeMusicQuery(query),
+        mode,
+        videoId: candidate.videoId,
+        title: candidate.title,
+        artist: candidate.subtitle,
+      };
+      setEmoState(prev => ({
+        ...prev,
+        isThinking: false,
+        isListening: false,
+        isQuestioning: false,
+        musicState: {
+          ...(prev.musicState ?? { isActive: false }),
+          isActive: true,
+          mediaType: 'music',
+          songName: candidate.title,
+          artist: candidate.subtitle,
+          coverArtUrl: candidate.thumbnail,
+          videoId: candidate.videoId,
+          candidates: fallbackIds,
+          durationSec: candidate.durationSec,
+          mode,
+          startOffset,
+          queue: [...musicQueueRef.current],
+          history: [...musicHistoryRef.current],
+          currentQuery: query,
+          isVideoFullscreen: prev.musicState?.isVideoFullscreen,
+          description: undefined,
+          publishedAt: undefined,
+          chapters: undefined,
+        },
+      }));
+    }
+  }, [closeQueuePanel, resetFaceToNeutralForMusic, stopAudioPlayback]);
+
+  const handleAskAboutVideo = useCallback((question: string, currentTimeSec: number) => {
+    const cleanQuestion = question.trim();
+    if (!cleanQuestion) return;
+
+    const msgId = `vid-u-${++videoChatIdSeqRef.current}`;
+    activeVideoUserMsgIdRef.current = null;
+    activeVideoAssistantMsgIdRef.current = null;
+
+    setVideoChatMessages(prev => [
+      ...prev.slice(-49),
+      {
+        id: msgId,
+        role: 'user',
+        text: cleanQuestion,
+        timestampSec: Math.max(0, Math.round(currentTimeSec)),
+      },
+    ]);
+
+    const meta = latestVideoMetaRef.current;
+    const prompt = buildVideoContextPrompt({
+      title: meta?.title || activeTrackMetaRef.current?.title || 'YouTube Video',
+      channel: meta?.channel || activeTrackMetaRef.current?.artist,
+      durationSec: meta?.durationSec,
+      currentTimeSec,
+      description: meta?.description,
+      chapters: meta?.chapters,
+      question: cleanQuestion,
+    });
+
+    geminiServiceRef.current?.sendText(prompt);
+  }, []);
+
   const handleStopMusic = useCallback(() => {
     stopAudioPlayback();
     musicSearchEpochRef.current += 1;
     activeTrackMetaRef.current = null;
+    latestVideoMetaRef.current = null;
     musicQueueRef.current = [];
     musicHistoryRef.current = [];
     musicCurrentQueryRef.current = undefined;
     musicActiveRef.current = false;
+    musicMediaTypeRef.current = 'music';
+    videoFullscreenRef.current = false;
+    setVideoChatMessages([]);
+    activeVideoUserMsgIdRef.current = null;
+    activeVideoAssistantMsgIdRef.current = null;
     resetMusicDucking();
     closeQueuePanel();
     setEmoState(prev => ({
@@ -3155,7 +3712,7 @@ const App: React.FC = () => {
     }));
     resumeRestingFaceAfterMusic();
     if (geminiServiceRef.current) {
-      geminiServiceRef.current.sendText("(System: User clicked STOP MUSIC. Immediately stop singing and exit music mode.)");
+      geminiServiceRef.current.sendText("(System: User clicked STOP. Immediately exit music/video playback mode.)");
     }
   }, [closeQueuePanel, resetMusicDucking, resumeRestingFaceAfterMusic, stopAudioPlayback]);
 
@@ -3299,15 +3856,26 @@ const App: React.FC = () => {
 
         const hpf = ctx.createBiquadFilter();
         hpf.type = 'highpass';
-        hpf.frequency.value = 90;
+        hpf.frequency.value = MIC_HIGHPASS_HZ;
 
         const lpf = ctx.createBiquadFilter();
         lpf.type = 'lowpass';
-        lpf.frequency.value = 5500;
+        lpf.frequency.value = MIC_LOWPASS_HZ;
 
         micSource.connect(hpf);
         hpf.connect(lpf);
         lpf.connect(analyzer);
+
+        const activeTrack = stream.getAudioTracks()[0];
+        const trackSettings = activeTrack?.getSettings?.() ?? {};
+        console.info(
+          `[AudioCapture] hpf=${MIC_HIGHPASS_HZ}Hz lpf=${MIC_LOWPASS_HZ}Hz ` +
+            `noiseSuppression=${trackSettings.noiseSuppression ?? demoAudioConfigRef.current.noiseSuppression} ` +
+            `(configured=${demoAudioConfigRef.current.noiseSuppression}) ` +
+            `autoGainControl=${trackSettings.autoGainControl ?? demoAudioConfigRef.current.autoGainControl} ` +
+            `echoCancellation=${trackSettings.echoCancellation ?? true} ` +
+            `sampleRate=${ctx.sampleRate} mic=${demoAudioConfigRef.current.selectedMicDeviceId || 'default'}`
+        );
 
         const processor = ctx.createScriptProcessor(2048, 1, 1);
 
@@ -3890,7 +4458,7 @@ const App: React.FC = () => {
               return;
             }
           }
-          if (musicActiveRef.current && musicModeRef.current === 'original') {
+          if (musicActiveRef.current && musicMediaTypeRef.current !== 'video' && musicModeRef.current === 'original') {
             recordAudioDrop('music');
             return;
           }
@@ -3934,6 +4502,22 @@ const App: React.FC = () => {
               Date.now() - lastConfirmedInterruptRef.current.at <= INTERRUPT_RETRY_WINDOW_MS
             ) {
               lastConfirmedInterruptRef.current.transcript = trimmedTranscript;
+            }
+            if (musicActiveRef.current && musicMediaTypeRef.current === 'video' && !videoFullscreenRef.current) {
+              if (!activeVideoUserMsgIdRef.current) {
+                const newUserMsgId = `vid-u-${++videoChatIdSeqRef.current}`;
+                activeVideoUserMsgIdRef.current = newUserMsgId;
+                activeVideoAssistantMsgIdRef.current = null;
+                setVideoChatMessages(prev => [
+                  ...prev.slice(-49),
+                  { id: newUserMsgId, role: 'user', text: trimmedTranscript },
+                ]);
+              } else {
+                const targetId = activeVideoUserMsgIdRef.current;
+                setVideoChatMessages(prev =>
+                  prev.map(msg => (msg.id === targetId ? { ...msg, text: trimmedTranscript } : msg))
+                );
+              }
             }
           }
           if (countWords(transcript) >= 1) {
@@ -4047,6 +4631,7 @@ const App: React.FC = () => {
               }
               resetQuestionFace();
               setTypedCount(0);
+              activeVideoAssistantMsgIdRef.current = null;
             }
             if (!pendingInterruptRef.current) {
               pendingContinueAfterPlaybackRef.current = null;
@@ -4061,6 +4646,22 @@ const App: React.FC = () => {
             }
             liveAIResponseRef.current = validText;
             setLiveAIResponse(validText);
+            if (musicActiveRef.current && musicMediaTypeRef.current === 'video' && !videoFullscreenRef.current) {
+              activeVideoUserMsgIdRef.current = null;
+              if (!activeVideoAssistantMsgIdRef.current) {
+                const newAssistantMsgId = `vid-a-${++videoChatIdSeqRef.current}`;
+                activeVideoAssistantMsgIdRef.current = newAssistantMsgId;
+                setVideoChatMessages(prev => [
+                  ...prev.slice(-49),
+                  { id: newAssistantMsgId, role: 'assistant', text: validText },
+                ]);
+              } else {
+                const targetId = activeVideoAssistantMsgIdRef.current;
+                setVideoChatMessages(prev =>
+                  prev.map(msg => (msg.id === targetId ? { ...msg, text: validText } : msg))
+                );
+              }
+            }
 
             if (
               !modelCalledFaceInTurnRef.current &&
@@ -4211,28 +4812,52 @@ const App: React.FC = () => {
             confirmSoftInterrupt({ fromServerReply: true });
           }
         },
-        onEmptyOrNoSpeechModelTurn: () => {
+        onEmptyOrNoSpeechModelTurn: (_reason, info) => {
           if (pendingInterruptRef.current || hasRealAiReplyAfterConfirmRef.current) {
             return;
           }
+          const now = Date.now();
           const confirmed = lastConfirmedInterruptRef.current;
           if (
-            !confirmed ||
-            !shouldRetryConfirmedInterrupt(
+            confirmed &&
+            shouldRetryConfirmedInterrupt(
               confirmed,
-              Date.now(),
+              now,
               isImmediateInterruptTranscript,
               countWords
             )
           ) {
+            const transcriptToRetry = confirmed.transcript.trim();
+            confirmed.retried = true;
+            console.log('[retry]', transcriptToRetry);
+            geminiServiceRef.current?.sendText(
+              buildInterruptedRetryInstruction(transcriptToRetry)
+            );
             return;
           }
-          const transcriptToRetry = confirmed.transcript.trim();
-          confirmed.retried = true;
-          console.log('[retry]', transcriptToRetry);
-          geminiServiceRef.current?.sendText(
-            buildInterruptedRetryInstruction(transcriptToRetry)
-          );
+          const droppedTranscript = info?.userTranscript?.trim() || '';
+          if (
+            shouldRetryDroppedUserTurn({
+              transcript: droppedTranscript,
+              musicActive: musicActiveRef.current,
+              isVideoFullscreen: videoFullscreenRef.current,
+              isNapMode: latestFaceRef.current.emotion === EmoEmotion.NAP,
+              isBackchannelOnly: isBackchannelOnlyTranscript(droppedTranscript),
+              hasLetters: hasLatinOrDevanagariLetters(droppedTranscript),
+              lastRetriedTranscript: lastDroppedTurnRetryRef.current.transcript,
+              lastRetriedAt: lastDroppedTurnRetryRef.current.at,
+              now,
+            })
+          ) {
+            lastDroppedTurnRetryRef.current = {
+              transcript: droppedTranscript.toLowerCase().replace(/\s+/g, ' '),
+              at: now,
+            };
+            console.log('[retry-dropped-turn]', droppedTranscript);
+            geminiServiceRef.current?.sendText(
+              buildDroppedUserTurnRetryInstruction(droppedTranscript)
+            );
+          }
         },
         onInterrupted: (source) => {
           const now = Date.now();
@@ -4384,6 +5009,88 @@ const App: React.FC = () => {
           setIsMicMuted(muted);
         },
         onToggleCamera: handleToggleCamera,
+        onAppControl: ({ action, setting, enabled }) => {
+          const buildStateSnapshot = (overrides?: Record<string, unknown>) => ({
+            captions: showCaptionsRef.current,
+            status_overlay: showStatusOverlayRef.current,
+            settings_panel: showSettingsRef.current,
+            camera_enabled: enableCameraRef.current,
+            noise_suppression: demoAudioConfigRef.current.noiseSuppression,
+            auto_gain_control: demoAudioConfigRef.current.autoGainControl,
+            mic_muted: isMicMutedRef.current,
+            media_active: musicActiveRef.current,
+            media_type: musicActiveRef.current ? musicMediaTypeRef.current : null,
+            video_fullscreen: musicActiveRef.current ? videoFullscreenRef.current : false,
+            ...overrides,
+          });
+
+          if (action === 'get_state') {
+            return { status: 'ok', state: buildStateSnapshot() };
+          }
+
+          if (!setting || typeof enabled !== 'boolean') {
+            return {
+              status: 'invalid_setting',
+              error: 'setting and boolean enabled are required for set_setting',
+              state: buildStateSnapshot(),
+            };
+          }
+
+          switch (setting) {
+            case 'captions':
+              showCaptionsRef.current = enabled;
+              setShowCaptions(enabled);
+              break;
+            case 'status_overlay':
+              showStatusOverlayRef.current = enabled;
+              setShowStatusOverlay(enabled);
+              break;
+            case 'settings_panel':
+              showSettingsRef.current = enabled;
+              setShowSettings(enabled);
+              break;
+            case 'camera_enabled':
+              enableCameraRef.current = enabled;
+              setEnableCamera(enabled);
+              void handleToggleCamera(enabled);
+              break;
+            case 'noise_suppression': {
+              demoAudioConfigRef.current = {
+                ...demoAudioConfigRef.current,
+                noiseSuppression: enabled,
+              };
+              setDemoAudioConfig(prev => ({ ...prev, noiseSuppression: enabled }));
+              const track = streamRef.current?.getAudioTracks?.()[0];
+              if (track?.applyConstraints) {
+                void track.applyConstraints({ noiseSuppression: enabled }).catch(() => {});
+              }
+              break;
+            }
+            case 'auto_gain_control': {
+              demoAudioConfigRef.current = {
+                ...demoAudioConfigRef.current,
+                autoGainControl: enabled,
+              };
+              setDemoAudioConfig(prev => ({ ...prev, autoGainControl: enabled }));
+              const track = streamRef.current?.getAudioTracks?.()[0];
+              if (track?.applyConstraints) {
+                void track.applyConstraints({ autoGainControl: enabled }).catch(() => {});
+              }
+              break;
+            }
+            case 'mic_muted':
+              isMicMutedRef.current = enabled;
+              setIsMicMuted(enabled);
+              break;
+            default:
+              return { status: 'invalid_setting', state: buildStateSnapshot() };
+          }
+
+          return {
+            status: 'ok',
+            state: buildStateSnapshot({ [setting]: enabled }),
+          };
+        },
         onMusicControl: async (action, metadata) => {
           if (action === 'start') {
             if (metadata?.search_query) {
@@ -4399,13 +5106,22 @@ const App: React.FC = () => {
               if (nextQueue.length > 0) {
                 openQueuePanelFor8s();
               }
-              return await playTrackFromQuery(metadata.search_query, metadata.start_offset || 0, metadata);
+              return await playTrackFromQuery(metadata.search_query, metadata.start_offset || 0, {
+                ...metadata,
+                confirmIfMismatch: true,
+              });
             }
             return { status: 'not_found' };
           } else {
             musicSearchEpochRef.current += 1;
             activeTrackMetaRef.current = null;
+            latestVideoMetaRef.current = null;
             musicActiveRef.current = false;
+            musicMediaTypeRef.current = 'music';
+            videoFullscreenRef.current = false;
+            setVideoChatMessages([]);
+            activeVideoUserMsgIdRef.current = null;
+            activeVideoAssistantMsgIdRef.current = null;
             resetMusicDucking();
             musicQueueRef.current = [];
             musicHistoryRef.current = [];
@@ -4518,7 +5234,241 @@ const App: React.FC = () => {
           }
           return { status: 'ok', nowPlaying: getNowPlayingTitle(), queue: getQueueTitles(musicQueueRef.current) };
         },
+        onPlaybackControl: async (action, args) => {
+          if (!musicActiveRef.current) {
+            if (action === 'restart' && musicHistoryRef.current.length > 0) {
+              const lastItem = musicHistoryRef.current[musicHistoryRef.current.length - 1];
+              const res = await playTrackFromQuery(lastItem.query, 0);
+              return {
+                status: res.status === 'playing' ? 'restarted' : 'no_active_song',
+                nowPlaying: res.title || lastItem.query,
+              };
+            }
+            return { status: 'no_active_song', nowPlaying: null };
+          }
+
+          const playbackNonce = ++musicPlaybackNonceRef.current;
+          const seconds = typeof args?.seconds === 'number' && Number.isFinite(args.seconds)
+            ? Math.max(0, args.seconds)
+            : undefined;
+          const offsetSeconds = typeof args?.offset_seconds === 'number' && Number.isFinite(args.offset_seconds)
+            ? args.offset_seconds
+            : undefined;
+
+          setEmoState(prev => ({
+            ...prev,
+            musicState: prev.musicState?.isActive
+              ? {
+                  ...prev.musicState,
+                  ...(action === 'restart' ? { startOffset: 0 } : {}),
+                  playbackRequest: {
+                    action,
+                    seconds,
+                    offsetSeconds,
+                    nonce: playbackNonce,
+                  },
+                }
+              : prev.musicState
+          }));
+
+          const statusMap = {
+            pause: 'paused',
+            resume: 'playing',
+            restart: 'restarted',
+            seek: 'seeked',
+          } as const;
+
+          return {
+            status: statusMap[action],
+            nowPlaying: getNowPlayingTitle(),
+          };
+        },
+        onVideoPlay: async (metadata) => {
+          return await playYouTubeVideoFromQuery(
+            metadata.search_query,
+            metadata.start_offset || 0,
+            metadata.confirmed === true
+          );
+        },
+        onMediaOptions: async (action, index, args) => {
+          if (action === 'dismiss') {
+            dismissMediaPicker();
+            return { status: 'dismissed' };
+          }
+          if (action === 'show' && args?.search_query) {
+            const cleanQuery = args.search_query.trim();
+            const mediaType: 'music' | 'video' = args.media_type === 'music' ? 'music' : 'video';
+            if (mediaType === 'video') {
+              const video = await searchYouTubeVideo(cleanQuery);
+              if (!video) {
+                return { status: 'not_found', mediaType: 'video' };
+              }
+              const items: MediaPickerCandidate[] =
+                video.candidateItems && video.candidateItems.length > 0
+                  ? video.candidateItems.slice(0, 5)
+                  : [
+                      {
+                        videoId: video.videoId,
+                        title: video.title,
+                        subtitle: video.channel,
+                        durationSec: video.durationSec || 0,
+                        thumbnail: video.thumbnail || '',
+                        mediaType: 'video',
+                        description: video.description || '',
+                        publishedAt: video.publishedAt,
+                        chapters: video.chapters,
+                      },
+                    ];
+              pendingMediaChoiceRef.current = {
+                query: cleanQuery,
+                mediaType: 'video',
+                mode: 'original',
+                startOffset: 0,
+                items,
+              };
+              setMediaPickerState({
+                isOpen: true,
+                query: cleanQuery,
+                mediaType: 'video',
+                items,
+              });
+              return {
+                status: 'shown',
+                count: items.length,
+                mediaType: 'video',
+                options: items.map((item, idx) => ({
+                  index: idx + 1,
+                  title: item.title,
+                  subtitle: item.subtitle,
+                  durationSec: item.durationSec,
+                })),
+              };
+            } else {
+              const track = await searchTrack(cleanQuery);
+              if (!track) {
+                return { status: 'not_found', mediaType: 'music' };
+              }
+              const cleaned = cleanTrackTitle(track.title, track.artist);
+              const items: MediaPickerCandidate[] =
+                track.candidateItems && track.candidateItems.length > 0
+                  ? track.candidateItems.slice(0, 5)
+                  : [
+                      {
+                        videoId: track.videoId,
+                        title: cleaned.title,
+                        subtitle: cleaned.artist,
+                        durationSec: track.durationSec || 0,
+                        thumbnail: track.coverUrl || '',
+                        mediaType: 'music',
+                      },
+                    ];
+              pendingMediaChoiceRef.current = {
+                query: cleanQuery,
+                mediaType: 'music',
+                mode: 'original',
+                startOffset: 0,
+                items,
+              };
+              setMediaPickerState({
+                isOpen: true,
+                query: cleanQuery,
+                mediaType: 'music',
+                items,
+              });
+              return {
+                status: 'shown',
+                count: items.length,
+                mediaType: 'music',
+                options: items.map((item, idx) => ({
+                  index: idx + 1,
+                  title: item.title,
+                  subtitle: item.subtitle,
+                  durationSec: item.durationSec,
+                })),
+              };
+            }
+          }
+          const pending = pendingMediaChoiceRef.current;
+          if (!pending || pending.items.length === 0) {
+            return { status: 'empty' };
+          }
+          if (action === 'select') {
+            if (typeof index !== 'number' || index < 1 || index > pending.items.length) {
+              return { status: 'invalid_index', count: pending.items.length };
+            }
+            const chosen = pending.items[index - 1];
+            playSelectedMediaCandidate(chosen);
+            return { status: 'playing', title: chosen.title };
+          }
+          setMediaPickerState({
+            isOpen: true,
+            query: pending.query,
+            mediaType: pending.mediaType,
+            items: pending.items.slice(0, 5),
+          });
+          return {
+            status: 'shown',
+            count: pending.items.length,
+            mediaType: pending.mediaType,
+            options: pending.items.slice(0, 5).map((item, idx) => ({
+              index: idx + 1,
+              title: item.title,
+              subtitle: item.subtitle,
+              durationSec: item.durationSec,
+            })),
+          };
+        },
+        onWebSearch: async (args) => {
+          try {
+            const response = await fetch('/api/web/search', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(args),
+            });
+            const data = await response.json().catch(() => ({} as Record<string, unknown>));
+            if (!response.ok) {
+              const message =
+                typeof data?.error === 'string' && data.error.trim()
+                  ? data.error.trim()
+                  : `Web search failed (HTTP ${response.status}).`;
+              return { status: 'error', error: message };
+            }
+            const safeSources: WebSearchSource[] = Array.isArray(data?.sources)
+              ? data.sources
+                  .map((s: unknown) => {
+                    if (!s || typeof s !== 'object') return null;
+                    const rec = s as Record<string, unknown>;
+                    const validUrl = validatePublicWebUrl(rec.url);
+                    if (!validUrl) return null;
+                    const hostname =
+                      typeof rec.hostname === 'string' && rec.hostname.trim()
+                        ? rec.hostname.trim()
+                        : new URL(validUrl).hostname.replace(/^www\./, '');
+                    const title =
+                      typeof rec.title === 'string' && rec.title.trim()
+                        ? rec.title.trim().slice(0, 120)
+                        : hostname;
+                    return { url: validUrl, title, hostname };
+                  })
+                  .filter((item: WebSearchSource | null): item is WebSearchSource => item !== null)
+                  .slice(0, 6)
+              : [];
+            if (safeSources.length > 0) {
+              setWebSourcesState({ query: args.query, sources: safeSources });
+            }
+            return {
+              status: 'ok',
+              answer: typeof data?.answer === 'string' ? data.answer : '',
+              sources: safeSources,
+              cached: Boolean(data?.cached),
+            };
+          } catch (err) {
+            console.error('[App] Web search request failed:', err);
+            return { status: 'error', error: 'Could not reach the web search service.' };
+          }
+        },
         onVideoControl: (fullscreen) => {
+          videoFullscreenRef.current = fullscreen;
           setEmoState(prev => ({
             ...prev,
             musicState: prev.musicState?.isActive
@@ -4775,6 +5725,12 @@ const App: React.FC = () => {
     setIsMicMuted(false);
     musicSearchEpochRef.current += 1;
     musicActiveRef.current = false;
+    musicMediaTypeRef.current = 'music';
+    videoFullscreenRef.current = false;
+    latestVideoMetaRef.current = null;
+    setVideoChatMessages([]);
+    activeVideoUserMsgIdRef.current = null;
+    activeVideoAssistantMsgIdRef.current = null;
     resetMusicDucking();
     closeQueuePanel();
     musicModeRef.current = 'original';
@@ -4829,7 +5785,11 @@ const App: React.FC = () => {
         volume={emoState.volumeLevel}
         duckGain={musicDuckGain}
         isSpeaking={emoState.isSpeaking}
+        isListening={emoState.isListening}
+        isMicMuted={isMicMuted}
         isQueueOpen={isQueueOpen}
+        videoMessages={videoChatMessages}
+        onAskAboutVideo={handleAskAboutVideo}
         onPlaybackError={handlePlaybackError}
         onTrackEnded={handleTrackEnded}
         onStop={handleStopMusic}
@@ -4842,6 +5802,7 @@ const App: React.FC = () => {
         onMoveQueueItem={handleMoveQueueItem}
         onClearQueue={handleClearQueue}
         onToggleVideoFullscreen={(fullscreen) => {
+          videoFullscreenRef.current = fullscreen;
           setEmoState(prev => ({
             ...prev,
             musicState: prev.musicState?.isActive
@@ -4850,6 +5811,59 @@ const App: React.FC = () => {
           }));
         }}
       />
+
+      <MediaCandidatePicker
+        isOpen={mediaPickerState.isOpen}
+        query={mediaPickerState.query}
+        mediaType={mediaPickerState.mediaType}
+        candidates={mediaPickerState.items}
+        onSelect={(candidate) => playSelectedMediaCandidate(candidate)}
+        onClose={dismissMediaPicker}
+      />
+
+      {webSourcesState && webSourcesState.sources.length > 0 && (
+        <aside
+          aria-label="Web search sources"
+          className="fixed bottom-4 left-4 z-40 max-w-sm rounded-xl border border-cyan-400/25 bg-slate-950/80 p-3 text-slate-100 shadow-2xl backdrop-blur-md"
+        >
+          <div className="mb-2 flex items-center justify-between gap-2">
+            <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-cyan-300">
+              <Globe className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">{webSourcesState.query}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setWebSourcesState(null)}
+              aria-label="Dismiss web sources"
+              className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <ul className="flex flex-col gap-1.5">
+            {webSourcesState.sources.map((src) => (
+              <li key={src.url}>
+                <a
+                  href={src.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="group flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs transition hover:border-cyan-400/40 hover:bg-cyan-500/10"
+                >
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-slate-100 group-hover:text-cyan-200">
+                      {src.title}
+                    </div>
+                    <div className="truncate text-[10px] text-slate-400">
+                      {src.hostname}
+                    </div>
+                  </div>
+                  <ExternalLink className="h-3 w-3 shrink-0 text-slate-400 group-hover:text-cyan-300" />
+                </a>
+              </li>
+            ))}
+          </ul>
+        </aside>
+      )}
 
       <canvas ref={canvasRef} className="hidden" />
 
@@ -4959,7 +5973,7 @@ const App: React.FC = () => {
             {isCameraStreaming && (
               <span className="ml-2 text-xs font-mono text-yellow-400 animate-pulse">👁️ VISION</span>
             )}
-            {emoState.musicState?.isActive && (
+            {emoState.musicState?.isActive && emoState.musicState.mediaType !== 'video' && (
               <span className="ml-2 text-xs font-mono text-pink-400 animate-[pulse_3s_ease-in-out_infinite]">♫ MUSIC MODE</span>
             )}
             {emoState.emotion === EmoEmotion.NAP && (
@@ -4967,7 +5981,8 @@ const App: React.FC = () => {
             )}
           </div>
 
-          {(!emoState.musicState?.isActive || isMicMuted || emoState.obstacleDetected || emoState.edgeDetected) && (
+          {(!(emoState.musicState?.isActive && emoState.musicState.mediaType === 'video' && !emoState.musicState.isVideoFullscreen) &&
+            (!emoState.musicState?.isActive || isMicMuted || emoState.obstacleDetected || emoState.edgeDetected)) && (
             <div
               className={`absolute left-1/2 -translate-x-1/2 text-cyan-500/30 text-xs font-mono pointer-events-none flex flex-col items-center max-w-[90vw] ${
                 emoState.musicState?.isActive
@@ -4993,23 +6008,27 @@ const App: React.FC = () => {
                   )}
                   {!emoState.musicState?.isActive && (
                     <>
-                      {emoState.isSpeaking ? "SPEAKING" : (emoState.isListening ? "LISTENING" : (emoState.emotion === EmoEmotion.THINKING ? "THINKING" : (emoState.isThinking ? "PROCESSING" : (emoState.emotion === EmoEmotion.NAP ? "NAPPING..." : "ACTIVE"))))}
-                      {emoState.dynamicConfig?.label && (
-                        <span className="block text-center text-[10px] opacity-70 mt-1 uppercase tracking-widest text-white/50">
-                          {emoState.dynamicConfig.label}
-                        </span>
+                      {showStatusOverlay && (
+                        <>
+                          {emoState.isSpeaking ? "SPEAKING" : (emoState.isListening ? "LISTENING" : (emoState.emotion === EmoEmotion.THINKING ? "THINKING" : (emoState.isThinking ? "PROCESSING" : (emoState.emotion === EmoEmotion.NAP ? "NAPPING..." : "ACTIVE"))))}
+                          {emoState.dynamicConfig?.label && (
+                            <span className="block text-center text-[10px] opacity-70 mt-1 uppercase tracking-widest text-white/50">
+                              {emoState.dynamicConfig.label}
+                            </span>
+                          )}
+                          {emoState.isMoving && (
+                            <span className="block text-center text-[10px] text-purple-400 mt-1">
+                              MOVING: {emoState.movementDirection?.toUpperCase()}
+                            </span>
+                          )}
+                          {emoState.avoidanceEnabled !== undefined && (
+                            <span className={`block text-center text-[9px] mt-1 ${emoState.avoidanceEnabled ? 'text-green-400' : 'text-gray-500'}`}>
+                              {emoState.avoidanceEnabled ? '🛡️ PROTECTED' : '⚠️ MANUAL'}
+                            </span>
+                          )}
+                        </>
                       )}
-                      {emoState.isMoving && (
-                        <span className="block text-center text-[10px] text-purple-400 mt-1">
-                          MOVING: {emoState.movementDirection?.toUpperCase()}
-                        </span>
-                      )}
-                      {emoState.avoidanceEnabled !== undefined && (
-                        <span className={`block text-center text-[9px] mt-1 ${emoState.avoidanceEnabled ? 'text-green-400' : 'text-gray-500'}`}>
-                          {emoState.avoidanceEnabled ? '🛡️ PROTECTED' : '⚠️ MANUAL'}
-                        </span>
-                      )}
-                      {liveAIResponse && (visibleCaption || isTypingCaption) && (
+                      {showCaptions && liveAIResponse && (visibleCaption || isTypingCaption) && (
                         <div className="mt-3 flex items-stretch justify-center max-w-[min(86vw,360px)] border-l-2 border-violet-400 pl-2.5">
                           <span className="text-left text-[11px] leading-relaxed text-violet-300/95 font-semibold tracking-wide">
                             {visibleCaption}
@@ -5093,6 +6112,150 @@ const App: React.FC = () => {
                       {mode === 'assistant' ? 'Assistant' : 'Pet'}
                     </button>
                   ))}
+                </div>
+
+                {/* PET MODE PERSONA / BRAIN */}
+                <div className="mt-4 pt-4 border-t border-white/10 space-y-3">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[10px] font-mono text-pink-400/90 uppercase tracking-widest font-semibold">
+                      Pet Mode Persona / Brain
+                    </span>
+                    <span className="text-[9px] font-mono text-white/40 uppercase">
+                      {personality === 'pet'
+                        ? petPersonaConfig.brainMode === 'decoupled_persona'
+                          ? 'Decoupled'
+                          : 'Live Direct'
+                        : 'Pet Only'}
+                    </span>
+                  </div>
+
+                  {personality !== 'pet' ? (
+                    <p className="text-[10px] text-white/40 bg-white/5 border border-white/10 rounded-xl px-3 py-2.5">
+                      Switch Personality to <span className="text-white/70 font-semibold">Pet</span> to configure or use the decoupled persona pipeline. Assistant mode always stays normal.
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="grid grid-cols-2 gap-2">
+                        {(
+                          [
+                            { id: 'live_direct', label: 'Live Direct' },
+                            { id: 'decoupled_persona', label: 'Decoupled Persona' },
+                          ] as const satisfies ReadonlyArray<{ id: PetBrainMode; label: string }>
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              setPetPersonaConfig((prev) => ({ ...prev, brainMode: opt.id }))
+                            }
+                            className={`py-2 px-2.5 rounded-xl text-[11px] font-mono uppercase tracking-wider border transition-all ${
+                              petPersonaConfig.brainMode === opt.id
+                                ? 'bg-pink-500/25 text-pink-200 border-pink-400/70 font-bold'
+                                : 'bg-white/5 text-white/60 border-white/10 hover:bg-white/10 hover:text-white/90'
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+
+                      <div className="space-y-2.5">
+                        <div>
+                          <label className="block text-[11px] text-white/70 font-medium mb-1">
+                            Persona Model ID
+                          </label>
+                          <input
+                            type="text"
+                            value={petPersonaConfig.modelId}
+                            onChange={(e) =>
+                              setPetPersonaConfig((prev) => ({ ...prev, modelId: e.target.value }))
+                            }
+                            placeholder={DEFAULT_PET_PERSONA_MODEL}
+                            className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-white/90 placeholder:text-white/25 focus:outline-none focus:border-pink-400/60"
+                          />
+                        </div>
+
+                        <div>
+                          <label className="block text-[11px] text-white/70 font-medium mb-1">
+                            Persona Endpoint URL (Optional)
+                          </label>
+                          <input
+                            type="url"
+                            value={petPersonaConfig.endpointUrl}
+                            onChange={(e) =>
+                              setPetPersonaConfig((prev) => ({ ...prev, endpointUrl: e.target.value }))
+                            }
+                            placeholder={`Blank = built-in ${DEFAULT_PET_PERSONA_MODEL}`}
+                            className="w-full bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-white/90 placeholder:text-white/25 focus:outline-none focus:border-pink-400/60"
+                          />
+                          <p className="text-[9px] text-white/35 mt-1">
+                            API keys stay server-side (.env: GEMINI_API_KEY / PET_PERSONA_API_KEY). Auto-falls back to Live if unreachable.
+                          </p>
+                        </div>
+
+                        <label className="flex items-center justify-between cursor-pointer pt-1">
+                          <div>
+                            <span className="text-[11px] text-white/75 font-medium block">
+                              Low-Latency Streaming &amp; Concise Replies
+                            </span>
+                            <span className="text-[9px] text-white/35 block">
+                              Streams first clause immediately into Pet TTS (Leda)
+                            </span>
+                          </div>
+                          <div className="relative shrink-0 ml-3">
+                            <input
+                              type="checkbox"
+                              checked={petPersonaConfig.conciseStreaming}
+                              onChange={(e) =>
+                                setPetPersonaConfig((prev) => ({
+                                  ...prev,
+                                  conciseStreaming: e.target.checked,
+                                }))
+                              }
+                              className="sr-only"
+                            />
+                            <div
+                              className={`w-11 h-6 rounded-full transition-colors ${
+                                petPersonaConfig.conciseStreaming ? 'bg-pink-500' : 'bg-gray-600'
+                              }`}
+                            >
+                              <div
+                                className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${
+                                  petPersonaConfig.conciseStreaming ? 'translate-x-5' : 'translate-x-0'
+                                }`}
+                              />
+                            </div>
+                          </div>
+                        </label>
+
+                        <div className="pt-1 flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={petPersonaTestStatus.running}
+                            onClick={() => void handleTestPetBrain()}
+                            className="flex-1 bg-white/5 hover:bg-white/10 disabled:opacity-50 border border-white/10 hover:border-pink-400/50 py-2.5 px-3 rounded-xl text-[10px] font-mono uppercase tracking-wider text-pink-200 transition-all flex items-center justify-center gap-2"
+                          >
+                            <PlayCircle className="w-3.5 h-3.5 text-pink-400" />
+                            {petPersonaTestStatus.running ? 'TESTING PET BRAIN...' : 'TEST PET BRAIN'}
+                          </button>
+                        </div>
+
+                        {(petPersonaTestStatus.reply || petPersonaTestStatus.error || petPersonaTestStatus.metrics) && (
+                          <div className="bg-white/5 border border-white/10 rounded-xl px-3 py-2 text-[10px] space-y-1">
+                            {petPersonaTestStatus.reply && (
+                              <p className="text-white/90 font-medium">&ldquo;{petPersonaTestStatus.reply}&rdquo;</p>
+                            )}
+                            {petPersonaTestStatus.error && (
+                              <p className="text-amber-300/90">Fallback: {petPersonaTestStatus.error}</p>
+                            )}
+                            {petPersonaTestStatus.metrics && (
+                              <p className="text-white/45 font-mono">{petPersonaTestStatus.metrics}</p>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -5262,6 +6425,45 @@ const App: React.FC = () => {
                     {enableCamera ? 'Permission for AI to auto-enable camera' : 'Camera access blocked'}
                   </p>
                 </div>
+
+                {/* Display Toggles */}
+                <div className="mt-4 border-t border-white/10 pt-4 space-y-3">
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div>
+                      <span className="text-xs text-white/70 font-medium block">Live Captions</span>
+                      <span className="text-[9px] text-white/30 block">Show spoken reply captions below Cattech&apos;s face</span>
+                    </div>
+                    <div className="relative shrink-0 ml-3">
+                      <input
+                        type="checkbox"
+                        checked={showCaptions}
+                        onChange={(e) => setShowCaptions(e.target.checked)}
+                        className="sr-only"
+                      />
+                      <div className={`w-12 h-6 rounded-full transition-colors ${showCaptions ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                        <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${showCaptions ? 'translate-x-6' : 'translate-x-0'}`} />
+                      </div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div>
+                      <span className="text-xs text-white/70 font-medium block">Status Overlay</span>
+                      <span className="text-[9px] text-white/30 block">Show listening/speaking status label below the face</span>
+                    </div>
+                    <div className="relative shrink-0 ml-3">
+                      <input
+                        type="checkbox"
+                        checked={showStatusOverlay}
+                        onChange={(e) => setShowStatusOverlay(e.target.checked)}
+                        className="sr-only"
+                      />
+                      <div className={`w-12 h-6 rounded-full transition-colors ${showStatusOverlay ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                        <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${showStatusOverlay ? 'translate-x-6' : 'translate-x-0'}`} />
+                      </div>
+                    </div>
+                  </label>
+                </div>
               </div>
 
               {/* Noisy Room / Demo Mode */}
@@ -5299,6 +6501,33 @@ const App: React.FC = () => {
                   )}
                 </div>
 
+                {/* Browser Noise Suppression */}
+                <label className="flex items-center justify-between cursor-pointer">
+                  <div>
+                    <span className="text-xs text-white/70 font-medium block">Browser Noise Suppression</span>
+                    <span className="text-[9px] text-white/30 block">Keep OFF (default) to preserve Nepali consonants; turn ON in noisy rooms</span>
+                  </div>
+                  <div className="relative shrink-0 ml-3">
+                    <input
+                      type="checkbox"
+                      checked={demoAudioConfig.noiseSuppression}
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        setDemoAudioConfig(prev => ({ ...prev, noiseSuppression: enabled }));
+                        const track = streamRef.current?.getAudioTracks?.()[0];
+                        if (track?.applyConstraints) {
+                          void track.applyConstraints({ noiseSuppression: enabled }).catch(() => {});
+                        }
+                        console.info(`[AudioCapture] noiseSuppression=${enabled} (filter=${MIC_HIGHPASS_HZ}-${MIC_LOWPASS_HZ}Hz)`);
+                      }}
+                      className="sr-only"
+                    />
+                    <div className={`w-12 h-6 rounded-full transition-colors ${demoAudioConfig.noiseSuppression ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                      <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${demoAudioConfig.noiseSuppression ? 'translate-x-6' : 'translate-x-0'}`} />
+                    </div>
+                  </div>
+                </label>
+
                 {/* Auto Gain Control */}
                 <label className="flex items-center justify-between cursor-pointer">
                   <div>
@@ -5309,9 +6538,15 @@ const App: React.FC = () => {
                     <input
                       type="checkbox"
                       checked={demoAudioConfig.autoGainControl}
-                      onChange={(e) =>
-                        setDemoAudioConfig(prev => ({ ...prev, autoGainControl: e.target.checked }))
-                      }
+                      onChange={(e) => {
+                        const enabled = e.target.checked;
+                        setDemoAudioConfig(prev => ({ ...prev, autoGainControl: enabled }));
+                        const track = streamRef.current?.getAudioTracks?.()[0];
+                        if (track?.applyConstraints) {
+                          void track.applyConstraints({ autoGainControl: enabled }).catch(() => {});
+                        }
+                        console.info(`[AudioCapture] autoGainControl=${enabled} (filter=${MIC_HIGHPASS_HZ}-${MIC_LOWPASS_HZ}Hz)`);
+                      }}
                       className="sr-only"
                     />
                     <div className={`w-12 h-6 rounded-full transition-colors ${demoAudioConfig.autoGainControl ? 'bg-cyan-500' : 'bg-gray-600'}`}>
@@ -5453,6 +6688,9 @@ const App: React.FC = () => {
                   ))}
                 </div>
               </div>
+
+              {/* API Usage & Cost Estimate */}
+              <ApiUsageMeter isOpen={showSettings} />
 
               {/* Memory */}
               <div className="pt-6 border-t border-white/10">

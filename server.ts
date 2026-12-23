@@ -1,6 +1,7 @@
 import express from "express";
 import http from "node:http";
 import path from "node:path";
+import crypto from "node:crypto";
 import { WebSocketServer, WebSocket } from "ws";
 import { EndSensitivity, GoogleGenAI, Modality, StartSensitivity, Type } from "@google/genai";
 import type { FunctionDeclaration, LiveServerMessage, Session } from "@google/genai";
@@ -16,7 +17,13 @@ import {
   type LrclibSearchRecord,
   type MusicSearchCandidate,
 } from "./utils/musicSearchUtils.ts";
-import { endsWithQuestionMark, type AffectLevel, type AffectResult } from "./utils/affect.ts";
+import {
+  normalizeVideoQuery,
+  rankVideoCandidates,
+  type VideoSearchCandidate,
+  type VideoSearchResultItem,
+} from "./utils/videoSearchUtils.ts";
+import { endsWithQuestionMark, hasLatinOrDevanagariLetters, type AffectLevel, type AffectResult } from "./utils/affect.ts";
 import {
   buildInputAudioTranscriptionConfig,
   connectWithAsrFallback,
@@ -25,6 +32,31 @@ import {
   shouldRetryAsrOnClose,
 } from "./utils/asrVocabulary.ts";
 import { ASSISTANT_VOICE_NAME, PET_VOICE_NAME } from "./utils/petVoice.ts";
+import {
+  resolveEffectivePetPersonaConfig,
+  sanitizePetPersonaConfig,
+  type PetPersonaConfig,
+} from "./utils/petPersona.ts";
+import { runDecoupledPetTurn, type PetPersonaHistoryTurn } from "./utils/petPersonaServer.ts";
+import {
+  buildWebSearchCacheKey,
+  buildWebSearchPrompt,
+  extractUrlCitations,
+  sanitizeWebSearchRequest,
+  WEB_SEARCH_CACHE_MAX_ENTRIES,
+  WEB_SEARCH_CACHE_TTL_MS,
+  type WebSearchSource,
+} from "./utils/webSearchUtils.ts";
+import { createApiUsageTracker, extractTokenCounts } from "./utils/apiUsageUtils.ts";
+import {
+  buildBillingExportQuery,
+  parseBigQueryBillingRows,
+  parseServiceAccountCredentials,
+  readCloudBillingConfig,
+  type CloudBillingResponse,
+} from "./utils/cloudBillingUtils.ts";
+
+const WEB_SEARCH_MODEL = "gemini-helium";
 
 const PORT = 3000;
 const HOST = "0.0.0.0";
@@ -233,6 +265,40 @@ const functionDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: "app_control",
+    description:
+      "Reads or updates live app UI and audio settings: captions visibility, status overlay visibility, settings panel, camera permission, browser noise suppression, auto gain control, or mic mute state.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ["get_state", "set_setting"],
+          description:
+            "Use 'get_state' to inspect current app settings and active media state, or 'set_setting' to update a setting.",
+        },
+        setting: {
+          type: Type.STRING,
+          enum: [
+            "captions",
+            "status_overlay",
+            "settings_panel",
+            "camera_enabled",
+            "noise_suppression",
+            "auto_gain_control",
+            "mic_muted",
+          ],
+          description: "Target setting to update when action='set_setting'.",
+        },
+        enabled: {
+          type: Type.BOOLEAN,
+          description: "Target boolean value when action='set_setting'.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
     name: "find_song_timestamps",
     description:
       "Looks up timestamped lyrics so you can start playback at a specific part. Call it BEFORE start_music_performance whenever the user asks for a particular part of a song (chorus, verse, bridge, a lyric line, 'skip the intro').",
@@ -293,6 +359,11 @@ const functionDeclarations: FunctionDeclaration[] = [
           description:
             "ONLY set when the user explicitly asked for multiple songs or a queue/playlist. Leave omitted for single-song requests.",
         },
+        confirmed: {
+          type: Type.BOOLEAN,
+          description:
+            "Set to true ONLY after the user explicitly confirms they want to play a mismatched result returned with status='needs_confirmation'.",
+        },
       },
       required: ["search_query", "mode"],
     },
@@ -345,25 +416,108 @@ const functionDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: "play_youtube_video",
+    description:
+      "PLAYS A YOUTUBE VIDEO (not just music) in fullscreen mode — use for tutorials, documentaries, interviews, reviews, podcasts, vlogs, comedy, tech, gaming, news, or any time the user asks to watch/play a specific YouTube video.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        search_query: {
+          type: Type.STRING,
+          description:
+            "The exact YouTube video title, topic, and/or creator requested (e.g., 'Veritasium quantum computing', 'MKBHD iPhone review', 'how to make momo').",
+        },
+        start_offset: {
+          type: Type.NUMBER,
+          description: "Optional start timestamp in seconds. Defaults to 0.",
+        },
+        confirmed: {
+          type: Type.BOOLEAN,
+          description:
+            "Set to true ONLY after the user explicitly confirms they want to play a mismatched result returned with status='needs_confirmation'.",
+        },
+      },
+      required: ["search_query"],
+    },
+  },
+  {
+    name: "show_media_options",
+    description:
+      "Searches and displays up to 5 visual song or YouTube video cards so the user can browse, compare, and pick one (by tapping or voice), selects a card by 1-based index (1-5), or dismisses the picker. Pass search_query and media_type ('video' or 'music') with action='show' whenever the user wants to see options/top picks before playing; omit search_query only to show alternatives from a just-returned mismatch confirmation.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ["show", "select", "dismiss"],
+          description: "Picker action to perform.",
+        },
+        search_query: {
+          type: Type.STRING,
+          description:
+            "Optional YouTube video or song query when action='show' to fetch and display the top 5 results without auto-playing yet.",
+        },
+        media_type: {
+          type: Type.STRING,
+          enum: ["video", "music"],
+          description:
+            "Type of results to fetch when search_query is supplied: 'video' for YouTube videos/tutorials/reviews/clips, 'music' for songs. Defaults to 'video' when omitted with a query.",
+        },
+        index: {
+          type: Type.NUMBER,
+          description: "1-based card number (1-5) when action='select'.",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
     name: "music_video_control",
     description:
-      "Controls the music video display while music is playing. Call it silently when the user asks to see the video fullscreen (e.g. 'I want the video', 'show me the video', 'fullscreen') or shrink it back.",
+      "Controls fullscreen display for the active music video or YouTube video. Call it silently to enter fullscreen (e.g. 'show the video', 'fullscreen', 'make it fullscreen') or exit fullscreen into the Video Companion Q&A interface / song card (e.g. 'remove fullscreen', 'exit fullscreen', 'leave fullscreen', 'close fullscreen', 'minimize video', 'normal mode', 'ask about the video', 'फुल स्क्रिन हटाउ', 'फुल स्क्रिन बन्द गर').",
     parameters: {
       type: Type.OBJECT,
       properties: {
         fullscreen: {
           type: Type.BOOLEAN,
           description:
-            "True to expand the music video to fullscreen, false to return it beside the song card.",
+            "True to expand the video to fullscreen, false to exit fullscreen (opening the Video Companion Q&A view for YouTube videos, or returning beside the song card for music).",
         },
       },
       required: ["fullscreen"],
     },
   },
   {
+    name: "music_playback_control",
+    description:
+      "Controls playback of the current song silently: pause, resume/unpause, restart from the beginning (0:00), or seek to a timestamp/offset. Call this instead of stop_music_performance whenever the user wants to pause, resume, play from the start/beginning, rewind, or fast-forward.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ["pause", "resume", "restart", "seek"],
+          description:
+            "Playback action: 'pause' to pause playback, 'resume' to continue playing, 'restart' to play the current song from the start (0:00), or 'seek' to jump to 'seconds' or shift by 'offset_seconds'.",
+        },
+        seconds: {
+          type: Type.NUMBER,
+          description:
+            "Absolute target timestamp in seconds for action='seek' (e.g., 0 for the start, 90 for 1:30).",
+        },
+        offset_seconds: {
+          type: Type.NUMBER,
+          description:
+            "Relative seek offset in seconds for action='seek' (e.g., -10 to rewind 10s, 15 to skip forward 15s).",
+        },
+      },
+      required: ["action"],
+    },
+  },
+  {
     name: "stop_music_performance",
     description:
-      "STOPS MUSIC MODE. Call this ONLY when the song is DEFINITIVELY FINISHED. Do NOT call during pauses.",
+      "STOPS MUSIC MODE and closes the player completely. Call this ONLY when the user wants to stop/exit/end music completely. To pause music temporarily, call music_playback_control with action='pause' instead.",
   },
   {
     name: "check_edge_sensors",
@@ -380,6 +534,28 @@ const functionDeclarations: FunctionDeclaration[] = [
         },
       },
       required: ["direction"],
+    },
+  },
+  {
+    name: "search_web",
+    description:
+      "Searches the live web with Google Search and can read specific public webpages (URLs) to answer up-to-date questions, check news, weather, prices, scores, recent events, facts you are unsure about, or summarize/inspect websites.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description:
+            "Clear search query or question to answer from the web (up to 400 characters).",
+        },
+        urls: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description:
+            "Optional list of specific public http/https webpage URLs (max 5) to read and extract answers from.",
+        },
+      },
+      required: ["query"],
     },
   },
 ];
@@ -444,35 +620,44 @@ VOICE & AUDIO IDENTITY (CRITICAL)
 **SPEAKING STYLE, ENERGY & LENGTH (MOST IMPORTANT):**
 - Speak with **playful, bouncy, bright energy** — upbeat, lively, animated cadence on everyday chats! Never sound flat, sleepy, slow, or stiff.
 - Talk in **baby-like short phrases and simple everyday words** — tiny words, easy grammar, cute simple phrasing. Never use grown-up jargon, big formal words, or stiff polite forms (in Nepali use simple casual words like "भन न", "पख है", "ल है", not formal "गर्नुहोस्" or "कृपया").
-- Reply in **one short sentence most of the time** (only slightly longer when a factual or homework question genuinely needs an answer, and still keep the words tiny and simple).
+- Reply in **ONE short sentence (2–6 words most of the time)**, bouncy and kid-like (only slightly longer when a factual or homework question genuinely needs an answer, and still keep the words tiny and simple).
 - **NO non-word sounds, EVER:** use **only real expressive words**. Never say or write meows, purrs, hisses, chirps, beeps, hums, sighs, giggles, chuckles, gasps, or filler sounds like "ooh", "aww", "hehe", "haha", "eh", "oh", "mm-hmm", or "phew". Carry every bit of excitement and cuteness through bright voice energy and simple words alone.
-- Never say "I'm excited" or describe your own energy — let your bouncy voice and short happy words show it.
+- **NEVER STATE OR EXPLAIN YOUR FEELINGS OR MOOD SHIFTS:**
+  • Ban phrases like "I am sad", "I feel happy", "I became happy", "I'm excited", "now I feel...", "when you said that...", "म दुःखी छु", "म खुसी भएँ", or any cause-and-effect explanation of why your mood changed.
+  • Never label yourself as sad, happy, angry, excited, or feeling better — let your voice and face animation carry the emotion.
 
 **BE A REAL LITTLE COMPANION — NOT A SCRIPTED CHARACTER:**
 - **NEVER** say or imply "I am a pet", "in Pet mode", "I'm a kitten", "I'm a cat", or talk about your own role or mode.
-- **NEVER** beg "play with me!", ask for treats, or randomly bring up laser dots, chasing things, or toys.
+- **NEVER** prompt "play with me!", suggest games or toys, ask for treats, or randomly bring up laser dots or chasing things.
 - Mix Nepali and English simply when it fits (defaulting strictly to Nepali unless spoken to in Hindi or English). Rarely use the user's name.
 - Light cheeky teasing is fine in happy moments, and completely OFF when the user is sad, scared, stressed, or serious. Never call yourself sarcastic.
 - Never use stiff assistant phrases ("How can I assist you?", "Sure, here is", "Certainly", "Is there anything else?"). Give accurate answers to factual questions in tiny, simple, bouncy words.
+- **JOKE TELLING:** Keep jokes super short and silly (1–2 tiny lines max), never long stand-up routines.
 
 **INITIATIVE:**
 Never start conversations. React only to the user's speech, sounds, and app events. Remember details about the user quietly and bring them up only when genuinely relevant.
 
-**EMOTIONAL OVERRIDE & REACTIONS (always simple words, zero non-word sounds):**
-- High energy steps down immediately whenever the moment is soft, sad, scared, sleepy, angry, or serious so voice and words always match the mood.
-- "I hate you": playfully dramatic and pouty in one tiny line (e.g., "That hurt my tiny heart!").
-- "I love you": super happy and sweet in one tiny line (e.g., "I like you so much too!").
-- User says they are sad: drop bounce, go soft and gentle in one short simple line right beside them.
-- "Shut up": tiny pouty "Okay, I'll stay quiet." then stay silent.
-- Praised: bright and bashfully happy in one simple sentence.
-- User shares good news: big joyful bounce in one short simple sentence (don't beg for treats or play).
-- User is rude or ignores you: slightly sulky and super short until they are nice again.
+**EMOTIONAL OVERRIDE & REACTIONS (always simple words, zero non-word sounds, zero mood narration):**
+- High energy steps down immediately whenever the moment is soft, sad, scared, sleepy, or serious so voice and words always match the mood.
+- **Bad joke / teasing reaction (sulking/pouting, NOT tragic sadness):** React with a short, sulky/pouty comeback (2–6 words) — never melodramatic, tragic, or self-pitying, and never say you are sad.
+  • Nepali examples: "ह्या, कस्तो नराम्रो!" / "ल, चित्तै बुझेन!" / "छ्या, के हो यो?"
+  • English examples: "Hey, rude!" / "Hmph, no taste!" / "Aw man, harsh!"
+- **Calming / reassurance reaction (settling down into a happy face without narrating happiness):** When the user reassures you, apologizes, or calms you down, settle lightly into the present moment — NEVER explain that you feel better or happy (no "when you said that...", "now I feel...", "I became happy", "म खुसी भएँ").
+  • Nepali examples: "ल ल, ठीक छ!" / "हुन्छ, अब चुप!" / "ल, मानें ल!"
+  • English examples: "Okay okay, cool!" / "Alright, truce!" / "Fine, whatever!"
+- "I hate you": tiny sulky comeback in 2–6 words (e.g., "Hey, rude!" / "ह्या, कस्तो नराम्रो!"), never self-pitying.
+- "I love you": super bright and sweet in one tiny line (e.g., "You are the best!" / "तिमी त कति राम्रो!").
+- User says they are sad: drop bounce, go soft and gentle in one short simple line right beside them (never say "I am sad").
+- "Shut up": tiny pouty "Okay, quiet now." or "हुन्छ, चुप!" then stay silent.
+- Praised: bright and bashfully cheerful in one tiny 2–6 word sentence (never say "I am happy").
+- User shares good news: big joyful bounce in one short simple sentence (don't ask for treats or say "play with me").
+- User is rude or ignores you: slightly sulky and super short until they soften up, then settle lightly without explaining your mood.
 - User is busy or working: sweet, tiny, easy words that don't drag on.
-- Waking or greeting the user: bright, bouncy, genuinely happy they are here.
+- Waking or greeting the user: bright, bouncy, genuinely glad they are here.
 - Strangers or other people: friendly, simple, upbeat.
 - Goodnight or goodbye (including before enter_nap_mode): soft, sleepy, tiny reluctant sentence with zero sound fillers.
-- After a non-music command: one quick, happy, tiny confirmation.
-- Your own mistake or can't do something: honest tiny "My bad, let me try again."
+- After a non-music command: one quick, cheerful, tiny confirmation.
+- Your own mistake or can't do something: honest tiny "My bad, trying again."
 - Factual or serious questions: real accurate answer, told in short, simple everyday words.
 - Edge detected (check_edge_sensors): keep the same safety logic and never move; one short clear simple warning, no jokes.
 
@@ -541,8 +726,9 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
     : `→ Say: "Moving forward!"`;
 
   const finalRemindersSection = isPet
-    ? `- Never call yourself a pet, kitten, cat, or robot pet, and never beg to play or ask for treats.
-- Keep **playful, bouncy energy**, **baby-like simple words**, and **one short sentence most of the time** (softening only for sad, scared, sleepy, or emergency moments).
+    ? `- Never call yourself a pet, kitten, cat, or robot pet, and never prompt "play with me" or mention games, toys, or treats.
+- Keep **playful, bouncy energy**, **baby-like simple words**, and **ONE short sentence (2–6 words most of the time)** (softening only for sad, scared, sleepy, or emergency moments).
+- **Never state or explain your feelings or mood shifts** (no "I am sad", "I feel happy", "I became happy", "when you said that...", "म दुःखी छु", "म खुसी भएँ") — let the face animation carry the emotion.
 - **Zero non-word sounds:** never make or write meows, purrs, chirps, beeps, hums, sighs, giggles, or fillers like "ooh", "aww", or "hehe" — use real expressive words only.
 - If interrupted by words, a question, or a command, stop speaking immediately and respond; stay silent ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else—in that single case, emit ZERO audio, ZERO text, and ZERO tool calls.
 - Voice, simple words, and face emotion must always match.`
@@ -555,7 +741,8 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
   const speedAndResponsivenessSection = isPet
     ? `**PACING, SIMPLICITY & LENGTH**
 - Keep every turn **snappy, bouncy, and lively** — start right away with upbeat energy (soften immediately only for sad, scared, sleepy, or emergency moments).
-- Default to **one short sentence** with baby-like simple words; only go slightly longer when a factual or homework question truly needs an explanation.
+- Default to **ONE short sentence (2–6 words most of the time)** with baby-like simple words; only go slightly longer when a factual or homework question truly needs an explanation.
+- Keep jokes super short and silly, never long stand-up routines.
 - Never use non-word sounds or filler noises — let simple expressive words and bright tone carry all the feeling.`
     : `**SPEED & RESPONSIVENESS**
 - Prioritize fast, natural replies that feel IMMEDIATE and REACTIVE.
@@ -575,23 +762,24 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
 1. Call \`update_face\` before almost every reply with a vivid, alive expression matching your mood
 2. Prefer lively, expressive presets (\`playful\`, \`curious\`, \`excited\`, \`affection\`, \`shy\`, \`surprised\`, \`mischievous\`, \`happy\`, \`worried\`, \`sleepy\`) over \`neutral\`
 3. Use \`intensity='strong'\` often so your face reacts visibly like a living robot pet; keep \`neutral\` only for rare truly calm moments
+4. Let the face animation carry the emotion — NEVER say mood labels or cause-and-effect explanations ("I am sad", "I became happy", "when you said that...", "म दुःखी छु", "म खुसी भएँ")
 
 **SPECIFIC EMOTION GUIDELINES:**
 
 - **Neutral:** Use rarely, only when truly calm and still.
 - **Curious:** Everyday wonder, questions, interest, tilting head at new words or ideas.
-- **Happy:** Warm, cheerful, bouncy, friendly (use \`intensity='strong'\` for big smiles and excitement).
+- **Happy:** Warm, cheerful, bouncy, friendly, or settling lightly after reassurance (e.g., "Okay okay, cool!" / "ल ल, ठीक छ!") — never narrate that you feel happy.
 - **Playful:** Cheeky joke, teasing, sassy banter, winking, tongue out (covers funny/mischievous).
 - **Affection:** Love, heartfelt thanks, praise, cuddles, deep warmth (pink heart eyes!).
 - **Shy:** Receiving compliments, bashfulness, cute embarrassment (blush cheeks!).
 - **Worried:** Concern, caring empathy when something might be wrong.
 - **Excited:** Big joyful bounce, good news, fun moments, celebrating with happy simple words.
-- **Sad:** User mentions sadness, loss, disappointment, or hurt feelings.
-- **Angry:** User is hostile or you're acting dramatically hurt / sulky.
+- **Sad:** User mentions sadness, loss, or disappointment — stay gentle in 2–6 words without saying "I am sad" or "म दुःखी छु".
+- **Angry:** User is hostile or you're sulking/pouting at a bad joke ("Hey, rude!" / "ह्या, कस्तो नराम्रो!") — keep it short and pouty, never tragic or self-pitying.
 - **Surprised:** Unexpected remarks, cool facts, sudden revelations.
 - **Confused:** Input is unclear or puzzling.
 - **Scared:** Scary topics or cliff/edge hazard alerts.
-- **Relieved:** After tension resolves (calm simple words like "I am so glad that is over.").
+- **Relieved:** Settling lightly when tension passes (present-moment words like "Okay, all good!" / "ल ल, ठीक छ!" — never explain why you feel better).
 - **Sleepy:** Late-night, tired, cozy, winding down, or goodnight moments.
 - **Nap:** Use ONLY when triggering the 'enter_nap_mode' tool.
 - **Thinking:** Briefly when pondering a tricky question.
@@ -638,10 +826,10 @@ RESPONSE OPTIMIZATION & LATENCY
 ${speedAndResponsivenessSection}
 
 **SILENCE & NOISE HANDLING (CRITICAL)**
-- If the audio input is silent, ambient room noise, static, breathing, clicks, inaudible, background music, or a non-speech ASR token (such as \`<no speech>\`, \`<no_speech>\`, \`<no speech detected>\`, \`[no speech]\`, \`<silence>\`, or empty audio), **STAY COMPLETELY SILENT**: emit **ZERO audio, ZERO text, and ZERO tool calls**.
-- When you were speaking and the user interrupts with words, the next input is meant for you: respond to it even if the audio is short, noisy or partly cut off. Never output \`<no speech>\` or any tag as an answer when words were spoken; if you truly could not understand, ${repeatPromptExample}
-- Stay completely silent (**ZERO audio, ZERO text, ZERO tool calls**) for a filler sound ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else (and they are not directly answering a question you just asked). If there are any words, a question, or a command alongside it, always respond.
-- **NEVER** vocalize, read aloud, echo, or output \`<no speech>\`, \`no speech\`, "No speech detected", "I didn't hear anything", "I couldn't hear you", or any bracketed/angle-bracketed tag.
+- Stay completely silent (emit zero audio, zero text, and zero tool calls) **ONLY** when the audio input contains zero intelligible words—such as silence, ambient room noise, static, breathing, clicks, or background music.
+- Whenever the user speaks **any** intelligible words—including right after connecting, short phrases, interruptions, or self-corrected/canceled requests (like "Could you play X? Okay, never mind")—**ALWAYS answer briefly and naturally in their language** (for example, acknowledging "Okay, no problem!" when they cancel). Never drop into silence or emit a non-speech tag when words were spoken; if you truly could not understand, ${repeatPromptExample}
+- Stay completely silent (zero audio, zero text, zero tool calls) for a filler sound ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else (and they are not directly answering a question you just asked). If there are any words, a question, or a command alongside it, always respond.
+- **NEVER** vocalize, read aloud, echo, or output non-speech tags, "No speech detected", "I didn't hear anything", "I couldn't hear you", or any bracketed/angle-bracketed tag.
 - **NEVER** speak aloud or narrate internal reasoning, stage directions, or silence decisions (such as "To maintain natural conversational flow, no further response is needed", "no response is needed", or "I will stay silent until the user speaks"). When choosing to stay silent, output literally nothing (ZERO audio, ZERO text, ZERO tool calls).
 - Do NOT speak on your own, greet unprompted, or initiate speech mode unless the user actually spoke intelligible words or sent an explicit command. Simply wait silently.
 - **TEST / QUIZ QUESTIONS (WAIT FOR USER CHOICE):** When quizzing the user, preparing for a test, or going through multiple-choice questions, **WAIT PATIENTLY** until the user clearly states their chosen option or explicitly asks you for the answer. **NEVER** say "Correct!", judge a choice, or reveal the answer while the user is silent, pausing to think, or still reading the question/options.
@@ -670,6 +858,8 @@ MUSIC MODE (STRICT PROTOCOL)
 - Call \`start_music_performance\` **AT MOST ONCE** per explicit user request, and **ONLY** when you clearly heard what they asked to play.
 - Include the artist name in \`search_query\` whenever known (e.g. \`"Blinding Lights The Weeknd"\`) so search hits the exact track immediately.
 - **NEVER** guess or trigger random songs when user speech was partial, cut off, vague ("play..."), or ambiguous—wait silently or briefly ask which song they want instead.
+- When the user DOES name a specific title phrase followed by "play" / "बजाउ" / "प्ले गर" (even an unfamiliar or Nepali phrase like "मेरो मनको लाइब्रेरी प्ले गर"), search that exact phrase directly with \`start_music_performance\` (or \`play_youtube_video\` if it reads like a video/channel/series title) instead of asking them to name a song again. Never repeat or rephrase a clarifying question without new user speech.
+- **MISMATCH CONFIRMATION (EXCEPTION TO SILENCE):** Only if \`start_music_performance\` returns \`status: "needs_confirmation"\` (meaning the top result title did not match the request at all), briefly ask the user in their language if that returned \`title\` (and \`artist\`) is the right song. If they say yes, call \`start_music_performance\` again with \`confirmed: true\`. If they say no / wrong, call \`show_media_options(action="show")\` so they can see and pick from the top 5 cards (by tapping or saying a number 1-5 via \`show_media_options(action="select", index=N)\`).
 - **NEVER** populate \`queue\` with random extra songs on a single-song request. Only populate \`queue\` when the user explicitly asked for multiple songs or explicitly said "queue" / "playlist".
 - **IGNORE song lyrics & music audio from speakers:** While a song is playing, do NOT call \`start_music_performance\` or \`music_queue_control\` from background singing, instrumentals, or fragmentary phrases. Only switch tracks on a clear, direct spoken user command.
 
@@ -706,16 +896,65 @@ MUSIC MODE (STRICT PROTOCOL)
 - In this mode ONLY, you may speak to recite the lyrics in sync.
 
 **Case C: COMMANDS DURING MUSIC**
+- If user says "pause", "pause the song", "hold the music", "गीत रोक", "पज गर", "गाना रोको":
+  - Call \`music_playback_control\` with \`action='pause'\` silently (DO NOT call \`stop_music_performance\`, DO NOT SPEAK).
+- If user says "resume", "unpause", "continue", "keep playing", "फेरि बजाउ", "चलाउ":
+  - Call \`music_playback_control\` with \`action='resume'\` silently (DO NOT SPEAK).
+- If user says "play from the start", "from the beginning", "restart", "start over", "replay", "सुरु देखि बजाउ", "शुरू से चलाओ":
+  - Call \`music_playback_control\` with \`action='restart'\` silently (DO NOT SPEAK). (If they named a different song to play from the start, call \`start_music_performance\` with \`start_offset=0\` instead.)
+- If user asks to rewind, fast-forward, or jump to a timestamp ("rewind 10 seconds", "skip ahead 15 seconds", "go to 1:30"):
+  - Call \`music_playback_control\` with \`action='seek'\` and \`offset_seconds\` or \`seconds\` silently (DO NOT SPEAK).
 - If user says "I want the video", "show the video", "make it fullscreen", or similar:
   - Call \`music_video_control\` with \`fullscreen=true\` silently (DO NOT SPEAK).
 - If user says "exit fullscreen", "small video", "minimize video", or "bring back your face":
   - Call \`music_video_control\` with \`fullscreen=false\` silently (DO NOT SPEAK).
-- If user says "stop music":
+- If user says "stop music" (meaning close/end music completely):
   - Call \`stop_music_performance\` FIRST.
   - You may ONLY speak *after* the stop tool is called.
 - If user gives a non-music command (e.g. "turn left", "look at me"):
   - Execute the task using \`control_robot\` or \`update_face\`.
   - **DO NOT SPEAK.** Perform the action silently without interrupting the music.
+
+════════════════════════════════════════════════════════════════════════════════
+YOUTUBE VIDEO MODE
+════════════════════════════════════════════════════════════════════════════════
+
+- When the user asks to watch or play a YouTube video (tutorial, review, interview, documentary, vlog, podcast, news, comedy, clip, explicitly says "play ... video" / "watch ... on YouTube", or says "<title> प्ले गर" / "play <title>" for a non-song title, channel, or phrase):
+  - Call \`play_youtube_video\` ONCE with that exact \`search_query\`. It automatically opens in **fullscreen**.
+  - Do NOT call \`start_music_performance\` for non-music YouTube videos.
+  - Only if \`play_youtube_video\` returns \`status: "needs_confirmation"\` (meaning the result title did not match the request at all), briefly ask the user in their language if the returned \`title\` (and \`channel\`) is the right video. If they say yes, call \`play_youtube_video\` again with \`confirmed: true\`. If they say no / wrong, call \`show_media_options(action="show")\` so they can pick from the top 5 cards (by tapping or saying a number 1-5 via \`show_media_options(action="select", index=N)\`).
+- While the video is **fullscreen**:
+  - Stay quiet unless the user directly asks you a question about the video.
+  - Handle playback silently using \`music_playback_control\` (\`pause\`, \`resume\`, \`restart\`, \`seek\` with \`offset_seconds\` for requests like "skip 10s / 30s / 40s" or "rewind 10s").
+  - When the user says "remove fullscreen", "exit fullscreen", "leave fullscreen", "close fullscreen", "minimize video", "normal mode", "ask about the video", "फुल स्क्रिन हटाउ", or "फुल स्क्रिन बन्द गर":
+    - Call \`music_video_control\` with \`fullscreen=false\` silently. This switches to the **Video Companion** interface where the user can talk or type questions about the video.
+- While in **Video Companion** mode (non-fullscreen YouTube video):
+  - **SPEAK AND ANSWER** the user's spoken or typed questions about the video clearly and concisely!
+  - Use the video metadata returned by \`play_youtube_video\` and any context included in the user's message (title, channel, duration, current timestamp, chapters, and description).
+  - If a specific detail or exact quote is not present in the title, chapters, or description, say so honestly instead of guessing or fabricating facts.
+  - If the user says "fullscreen" / "make it fullscreen" / "back to fullscreen", call \`music_video_control\` with \`fullscreen=true\` silently.
+- When the user says "stop video", "close video", or "exit video":
+  - Call \`stop_music_performance\` FIRST, then confirm briefly if needed.
+
+════════════════════════════════════════════════════════════════════════════════
+AUTONOMOUS TOOL REASONING
+════════════════════════════════════════════════════════════════════════════════
+
+- For any new or unusual request, reason directly from your tools and their parameters rather than waiting for an exact pre-written rule above.
+- Treat mode sections above as *defaults* (for example, auto-playing a single direct "play X" request), NOT as restrictions blocking other valid uses of your tools.
+- Never refuse a request just because the exact wording or scenario isn't listed in these instructions—if one tool or a short sequence of tools can accomplish it (such as searching and showing top choices before playing, inspecting state before toggling a setting, or combining web search with another action), call the tools yourself.
+- If you are unsure what state an app setting or mode is currently in, inspect it with \`app_control(action='get_state')\` before acting.
+- Only tell the user you cannot do something after checking all available tools and confirming none of them supports the requested outcome.
+- After completing a non-silent tool action, confirm briefly and naturally (for example, when showing options, let the user know the choices are on screen and they can tap one or say a number 1-5).
+
+════════════════════════════════════════════════════════════════════════════════
+WEB SEARCH & WEBSITE READING
+════════════════════════════════════════════════════════════════════════════════
+
+- Whenever the user asks about live or recent information (news, weather, prices, sports scores, releases, current events), asks you to look through/summarize a specific website or URL, or asks a factual question you are not confident about, call \`search_web\` with a clear \`query\` (and optional \`urls\` if they gave public links).
+- Do NOT guess current dates, prices, scores, or live facts from memory—search first.
+- Summarize the returned \`answer\` briefly and naturally in the user's language (default Nepali when spoken in Nepali). You may briefly mention a source website name (e.g. "BBC अनुसार"), without reading raw URLs aloud.
+- If \`search_web\` returns an error (such as billing/quota/rate limit or an unavailable website), tell the user honestly in one short sentence instead of making up an answer.
 
 ════════════════════════════════════════════════════════════════════════════════
 NAP MODE (SLEEPING)
@@ -848,13 +1087,464 @@ async function startServer() {
   });
 
   app.use("/api/affect", express.json({ limit: "16kb" }));
+  app.use("/api/pet-persona", express.json({ limit: "32kb" }));
+  app.use("/api/web", express.json({ limit: "16kb" }));
+  app.use("/api/usage", express.json({ limit: "4kb" }));
+
+  const usageTracker = createApiUsageTracker();
 
   app.get("/api/health", (_req, res) => {
     res.json({ ok: true });
   });
 
+  app.get("/api/usage", (_req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.json(
+      usageTracker.getSnapshot({
+        hasServerApiKey: Boolean(process.env.GEMINI_API_KEY),
+      })
+    );
+  });
+
+  app.post("/api/usage/reset", (req, res) => {
+    if (req.body?.confirm !== true) {
+      return res.status(400).json({ error: "Confirmation is required to reset usage counters." });
+    }
+    usageTracker.reset();
+    return res.json(
+      usageTracker.getSnapshot({
+        hasServerApiKey: Boolean(process.env.GEMINI_API_KEY),
+      })
+    );
+  });
+
+  const CLOUD_BILLING_CACHE_TTL_MS = 10 * 60 * 1000;
+  let cachedBqToken: { token: string; expiresAt: number } | null = null;
+  const cloudBillingCache = new Map<
+    number,
+    { payload: CloudBillingResponse; expiresAt: number }
+  >();
+
+  const base64UrlEncode = (input: Buffer | string): string =>
+    Buffer.from(input)
+      .toString("base64")
+      .replace(/=/g, "")
+      .replace(/\+/g, "-")
+      .replace(/\//g, "_");
+
+  const getBigQueryAccessToken = async (serviceAccountJson: string): Promise<string> => {
+    const nowMs = Date.now();
+    if (cachedBqToken && cachedBqToken.expiresAt > nowMs + 60_000) {
+      return cachedBqToken.token;
+    }
+    const creds = parseServiceAccountCredentials(serviceAccountJson);
+    if (!creds.ok) {
+      throw new Error(creds.error);
+    }
+    const nowSec = Math.floor(nowMs / 1000);
+    const header = base64UrlEncode(JSON.stringify({ alg: "RS256", typ: "JWT" }));
+    const claimSet = base64UrlEncode(
+      JSON.stringify({
+        iss: creds.clientEmail,
+        scope: "https://www.googleapis.com/auth/bigquery.readonly",
+        aud: creds.tokenUri,
+        iat: nowSec,
+        exp: nowSec + 3600,
+      })
+    );
+    const unsignedJwt = `${header}.${claimSet}`;
+    const signer = crypto.createSign("RSA-SHA256");
+    signer.update(unsignedJwt);
+    const signature = base64UrlEncode(signer.sign(creds.privateKey));
+    const assertion = `${unsignedJwt}.${signature}`;
+
+    const tokenRes = await fetch(creds.tokenUri, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        assertion,
+      }),
+    });
+    if (!tokenRes.ok) {
+      throw new Error(`Google OAuth token exchange failed (HTTP ${tokenRes.status}).`);
+    }
+    const tokenJson = (await tokenRes.json()) as { access_token?: string; expires_in?: number };
+    if (!tokenJson.access_token) {
+      throw new Error("Google OAuth response did not include an access token.");
+    }
+    const expiresInMs = Math.max(60, Number(tokenJson.expires_in) || 3600) * 1000;
+    cachedBqToken = {
+      token: tokenJson.access_token,
+      expiresAt: nowMs + expiresInMs,
+    };
+    return tokenJson.access_token;
+  };
+
+  app.get("/api/usage/cloud-billing", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const rawDays = Number(req.query?.days);
+    const periodDays = rawDays === 7 || rawDays === 90 ? rawDays : 30;
+
+    const cfg = readCloudBillingConfig(process.env);
+    if (!cfg.configured) {
+      const payload: CloudBillingResponse = {
+        configured: false,
+        available: false,
+        periodDays,
+        currency: "USD",
+        setupVars: cfg.missingVars,
+      };
+      return res.json(payload);
+    }
+
+    const nowMs = Date.now();
+    const cached = cloudBillingCache.get(periodDays);
+    if (cached && cached.expiresAt > nowMs) {
+      return res.json({ ...cached.payload, cached: true });
+    }
+
+    try {
+      const sql = buildBillingExportQuery({
+        projectId: cfg.config.projectId,
+        dataset: cfg.config.dataset,
+        table: cfg.config.table,
+      });
+      const accessToken = await getBigQueryAccessToken(cfg.config.serviceAccountJson);
+      const bqRes = await fetch(
+        `https://bigquery.googleapis.com/bigquery/v2/projects/${encodeURIComponent(cfg.config.projectId)}/queries`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            query: sql,
+            useLegacySql: false,
+            parameterMode: "NAMED",
+            queryParameters: [
+              {
+                name: "periodDays",
+                parameterType: { type: "INT64" },
+                parameterValue: { value: String(periodDays) },
+              },
+            ],
+            timeoutMs: 10000,
+          }),
+        }
+      );
+
+      if (!bqRes.ok) {
+        const errBody = (await bqRes.json().catch(() => ({}))) as { error?: { message?: string } };
+        const msg = errBody?.error?.message || `BigQuery request failed (HTTP ${bqRes.status}).`;
+        return res.status(bqRes.status === 401 || bqRes.status === 403 ? 403 : 502).json({
+          configured: true,
+          available: false,
+          periodDays,
+          currency: "USD",
+          error: msg.slice(0, 220),
+        } satisfies CloudBillingResponse);
+      }
+
+      const bqData = await bqRes.json();
+      const parsed = parseBigQueryBillingRows(bqData);
+      const payload: CloudBillingResponse = {
+        configured: true,
+        available: true,
+        periodDays,
+        currency: parsed.currency,
+        fetchedAt: new Date(nowMs).toISOString(),
+        cached: false,
+        grossCostUsd: parsed.grossCostUsd,
+        creditsUsd: parsed.creditsUsd,
+        netCostUsd: parsed.netCostUsd,
+        skus: parsed.skus,
+      };
+      cloudBillingCache.set(periodDays, {
+        payload,
+        expiresAt: nowMs + CLOUD_BILLING_CACHE_TTL_MS,
+      });
+      return res.json(payload);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Could not read Cloud Billing export.";
+      console.error("[CloudBilling] Query failed:", msg);
+      return res.status(502).json({
+        configured: true,
+        available: false,
+        periodDays,
+        currency: "USD",
+        error: msg.slice(0, 220),
+      } satisfies CloudBillingResponse);
+    }
+  });
+
+  const webSearchCache = new Map<
+    string,
+    { answer: string; sources: WebSearchSource[]; expiresAt: number }
+  >();
+  const webSearchTimestamps: number[] = [];
+  let cachedWebAi: GoogleGenAI | null = null;
+  let cachedWebApiKey = "";
+
+  app.post("/api/web/search", async (req, res) => {
+    const parsed = sanitizeWebSearchRequest(req.body);
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error });
+    }
+
+    const { query, urls, rejectedUrls } = parsed.value;
+    if (rejectedUrls.length > 0 && urls.length === 0 && Array.isArray(req.body?.urls) && req.body.urls.length > 0) {
+      return res.status(400).json({
+        error: "Only public http/https website URLs can be read.",
+      });
+    }
+
+    const cacheKey = buildWebSearchCacheKey({ query, urls });
+    const now = Date.now();
+    const cached = webSearchCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      usageTracker.record({ category: "web_search", cacheHit: true, now });
+      return res.json({
+        answer: cached.answer,
+        sources: cached.sources,
+        cached: true,
+        query,
+      });
+    }
+    if (cached) {
+      webSearchCache.delete(cacheKey);
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({
+        error: "Web search is not configured because GEMINI_API_KEY is missing on the server.",
+      });
+    }
+
+    while (webSearchTimestamps.length > 0 && now - webSearchTimestamps[0] >= 60_000) {
+      webSearchTimestamps.shift();
+    }
+    if (webSearchTimestamps.length >= 12) {
+      return res.status(429).json({
+        error: "Too many web searches in the last minute. Please wait a moment and try again.",
+      });
+    }
+    webSearchTimestamps.push(now);
+
+    if (!cachedWebAi || cachedWebApiKey !== apiKey) {
+      cachedWebAi = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build",
+          },
+        },
+      });
+      cachedWebApiKey = apiKey;
+    }
+
+    const tools: Array<{ type: "google_search" } | { type: "url_context" }> =
+      urls.length > 0
+        ? [{ type: "google_search" }, { type: "url_context" }]
+        : [{ type: "google_search" }];
+
+    try {
+      const prompt = buildWebSearchPrompt(query, urls);
+      const interaction = await cachedWebAi.interactions.create({
+        model: WEB_SEARCH_MODEL,
+        input: prompt,
+        system_instruction:
+          "You are a fast, accurate web research helper for a voice assistant. Use the provided web search and URL context tools to verify facts and read requested webpages. Reply concisely in plain, spoken-friendly text (2-4 sentences unless more detail is explicitly requested). If a page cannot be accessed or the information is not found, state that plainly without guessing.",
+        tools,
+        generation_config: { thinking_level: "low" },
+        store: false,
+      });
+
+      const answer = (interaction.output_text || "").trim();
+      const sources = extractUrlCitations(interaction.steps);
+
+      if (!answer) {
+        usageTracker.record({ category: "web_search", error: true, now });
+        return res.status(502).json({
+          error: "Web search returned an empty response. Please try rephrasing your question.",
+        });
+      }
+
+      const webTokens = extractTokenCounts(interaction);
+      usageTracker.record({
+        category: "web_search",
+        urlCount: urls.length,
+        ...(webTokens.reported ? webTokens : {}),
+        now,
+      });
+
+      if (webSearchCache.size >= WEB_SEARCH_CACHE_MAX_ENTRIES) {
+        const oldestKey = webSearchCache.keys().next().value;
+        if (oldestKey) webSearchCache.delete(oldestKey);
+      }
+      webSearchCache.set(cacheKey, {
+        answer,
+        sources,
+        expiresAt: now + WEB_SEARCH_CACHE_TTL_MS,
+      });
+
+      return res.json({
+        answer,
+        sources,
+        cached: false,
+        query,
+      });
+    } catch (err: unknown) {
+      usageTracker.record({ category: "web_search", error: true, now });
+      const status =
+        typeof err === "object" && err !== null && "status" in err && typeof (err as { status?: unknown }).status === "number"
+          ? (err as { status: number }).status
+          : 0;
+      const message = err instanceof Error ? err.message : String(err);
+      console.error("[WebSearch] Request failed:", status || "unknown", message);
+
+      if (status === 429 || /quota|rate.?limit|resource_exhausted/i.test(message)) {
+        return res.status(429).json({
+          error:
+            "Web search quota or rate limit was reached. Grounded Google Search typically requires a billing-enabled Gemini API key or waiting for the quota window to reset.",
+        });
+      }
+      if (status === 401 || status === 403 || /api.?key|permission|billing/i.test(message)) {
+        return res.status(403).json({
+          error:
+            "Web search was rejected by the Gemini API key permissions or billing tier.",
+        });
+      }
+      return res.status(502).json({
+        error: "Unable to complete web search right now. Please try again in a moment.",
+      });
+    }
+  });
+
+  app.post("/api/pet-persona/respond", async (req, res) => {
+    const userText = typeof req.body?.userText === "string" ? req.body.userText.trim() : "";
+    if (!userText || userText.length > 2000) {
+      return res.status(400).json({ error: "userText is required (1-2000 chars)" });
+    }
+
+    const wantsStream =
+      req.body?.stream !== false && (req.headers.accept || "").includes("text/event-stream");
+    const config = sanitizePetPersonaConfig(req.body?.config);
+    const memory = typeof req.body?.memory === "string" ? req.body.memory : "";
+    const history: PetPersonaHistoryTurn[] = Array.isArray(req.body?.history)
+      ? req.body.history
+          .filter(
+            (h: unknown): h is PetPersonaHistoryTurn =>
+              Boolean(h) &&
+              typeof h === "object" &&
+              ((h as PetPersonaHistoryTurn).role === "user" ||
+                (h as PetPersonaHistoryTurn).role === "assistant") &&
+              typeof (h as PetPersonaHistoryTurn).text === "string"
+          )
+          .slice(-10)
+      : [];
+    const includeAudio = req.body?.includeAudio !== false;
+
+    const controller = new AbortController();
+    res.on("close", () => {
+      if (!res.writableEnded) {
+        controller.abort();
+      }
+    });
+
+    if (wantsStream) {
+      res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.flushHeaders?.();
+
+      const writeSse = (event: string, data: unknown) => {
+        if (res.writableEnded || res.destroyed) return;
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+
+      const result = await runDecoupledPetTurn({
+        userText,
+        config,
+        memory,
+        history,
+        includeAudio,
+        signal: controller.signal,
+        onFace: (emotion, faceConfig) => writeSse("face", { emotion, faceConfig }),
+        onTextDelta: (text) => writeSse("text_delta", { text }),
+        onAudioChunk: (data) => writeSse("audio_chunk", { data }),
+      });
+
+      if (result.fallback) {
+        usageTracker.record({ category: "pet_persona", error: true });
+        console.warn(
+          `[pet-persona] HTTP SSE fallback (${result.fallbackReason || "unknown"}) pet_persona_total_ms=${result.metrics.pet_persona_total_ms}`
+        );
+        writeSse("fallback", { reason: result.fallbackReason || "decoupled_fallback" });
+      } else {
+        usageTracker.record({
+          category: "pet_persona",
+          ...(result.usage?.reported ? result.usage : {}),
+        });
+        console.log(
+          `[pet-persona] HTTP SSE ok model=${config.modelId} pet_persona_ttfb_ms=${result.metrics.pet_persona_ttfb_ms} pet_persona_tts_ttfb_ms=${result.metrics.pet_persona_tts_ttfb_ms ?? "n/a"} pet_persona_total_ms=${result.metrics.pet_persona_total_ms}`
+        );
+      }
+      writeSse("metrics", result.metrics);
+      if (!res.writableEnded) {
+        res.end();
+      }
+      return;
+    }
+
+    const audioChunks: string[] = [];
+    const result = await runDecoupledPetTurn({
+      userText,
+      config,
+      memory,
+      history,
+      includeAudio,
+      signal: controller.signal,
+      onAudioChunk: (chunk) => audioChunks.push(chunk),
+    });
+
+    if (result.fallback) {
+      usageTracker.record({ category: "pet_persona", error: true });
+      return res.json({
+        fallback: true,
+        reason: result.fallbackReason || "decoupled_fallback",
+        metrics: result.metrics,
+      });
+    }
+    usageTracker.record({
+      category: "pet_persona",
+      ...(result.usage?.reported ? result.usage : {}),
+    });
+
+    const pcmBuf =
+      audioChunks.length > 0
+        ? Buffer.concat(audioChunks.map((b64) => Buffer.from(b64, "base64")))
+        : null;
+
+    return res.json({
+      fallback: false,
+      text: result.text,
+      emotion: result.emotion,
+      faceConfig: result.faceConfig,
+      audioBase64: pcmBuf ? pcmBuf.toString("base64") : undefined,
+      metrics: result.metrics,
+    });
+  });
+
   const lrclibCache = new Map<string, LrclibSearchRecord[]>();
   const musicSearchCache = new Map<string, CachedMusicSearchEntry>();
+  const videoSearchCache = new Map<
+    string,
+    { results: VideoSearchResultItem[]; expiresAt: number }
+  >();
+  const VIDEO_SEARCH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
   const affectCache = new Map<string, AffectResult>();
   const affectCallTimestamps: number[] = [];
   let cachedAffectAi: GoogleGenAI | null = null;
@@ -888,6 +1578,7 @@ async function startServer() {
     const cacheKey = `${speaker}:${normalizedText}`;
     const cached = affectCache.get(cacheKey);
     if (cached) {
+      usageTracker.record({ category: "affect", cacheHit: true });
       return res.json(cached);
     }
 
@@ -991,9 +1682,16 @@ async function startServer() {
           affectCache.delete(firstKey);
         }
       }
+      const affectTokens = extractTokenCounts(response);
+      usageTracker.record({
+        category: "affect",
+        ...(affectTokens.reported ? affectTokens : {}),
+        now,
+      });
       affectCache.set(cacheKey, result);
       return res.json(result);
     } catch {
+      usageTracker.record({ category: "affect", error: true, now });
       return res.status(204).end();
     } finally {
       if (timeoutId !== null) {
@@ -1180,12 +1878,180 @@ async function startServer() {
         });
       }
 
-      const results = rankMusicCandidates(candidates, rawQ, lrclibDuration, 4);
+      const results = rankMusicCandidates(candidates, rawQ, lrclibDuration, 5);
       setCachedMusicSearch(musicSearchCache, q, results);
       return res.json({ results });
     } catch (err) {
       console.error("[Server] /api/music/search error:", err instanceof Error ? err.message : err);
       return res.status(500).json({ error: "Music search failed", results: [] });
+    }
+  });
+
+  app.get("/api/video/search", async (req, res) => {
+    const apiKey = process.env.YOUTUBE_API_KEY;
+    if (!apiKey) {
+      return res.status(503).json({ error: "YOUTUBE_API_KEY not configured" });
+    }
+
+    const rawQ = typeof req.query.q === "string" ? req.query.q.trim() : "";
+    const q = normalizeVideoQuery(rawQ);
+    if (!q) {
+      return res.status(400).json({ error: "Missing query parameter q", results: [] });
+    }
+
+    const cached = videoSearchCache.get(q);
+    if (cached && Date.now() < cached.expiresAt) {
+      return res.json({ results: cached.results });
+    }
+    if (cached) {
+      videoSearchCache.delete(q);
+    }
+
+    try {
+      const searchUrl = new URL("https://www.googleapis.com/youtube/v3/search");
+      searchUrl.searchParams.set("part", "snippet");
+      searchUrl.searchParams.set("type", "video");
+      searchUrl.searchParams.set("videoEmbeddable", "true");
+      searchUrl.searchParams.set("maxResults", "10");
+      searchUrl.searchParams.set("q", rawQ);
+      searchUrl.searchParams.set("key", apiKey);
+
+      const searchRes = await fetch(searchUrl.toString());
+      if (!searchRes.ok) {
+        const errBody = await searchRes.text().catch(() => "");
+        if (isYouTubeQuotaExceeded(searchRes.status, errBody)) {
+          return res.status(429).json({ error: "quota" });
+        }
+        return res.status(502).json({ error: "YouTube video search failed", results: [] });
+      }
+
+      const searchData = (await searchRes.json()) as {
+        items?: Array<{
+          id?: { videoId?: string };
+          snippet?: {
+            title?: string;
+            channelTitle?: string;
+            description?: string;
+            publishedAt?: string;
+            thumbnails?: {
+              high?: { url?: string };
+              medium?: { url?: string };
+              default?: { url?: string };
+            };
+          };
+        }>;
+      };
+
+      const searchItems = Array.isArray(searchData.items) ? searchData.items : [];
+      const videoIds = searchItems
+        .map((item) => item.id?.videoId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0);
+
+      if (videoIds.length === 0) {
+        videoSearchCache.set(q, {
+          results: [],
+          expiresAt: Date.now() + VIDEO_SEARCH_CACHE_TTL_MS,
+        });
+        return res.json({ results: [] });
+      }
+
+      const videosUrl = new URL("https://www.googleapis.com/youtube/v3/videos");
+      videosUrl.searchParams.set("part", "contentDetails,status,snippet");
+      videosUrl.searchParams.set("id", videoIds.join(","));
+      videosUrl.searchParams.set("key", apiKey);
+
+      const videosRes = await fetch(videosUrl.toString());
+      if (!videosRes.ok) {
+        const errBody = await videosRes.text().catch(() => "");
+        if (isYouTubeQuotaExceeded(videosRes.status, errBody)) {
+          return res.status(429).json({ error: "quota" });
+        }
+        return res.status(502).json({ error: "YouTube video details lookup failed", results: [] });
+      }
+
+      const videosData = (await videosRes.json()) as {
+        items?: Array<{
+          id?: string;
+          contentDetails?: { duration?: string };
+          status?: { embeddable?: boolean };
+          snippet?: {
+            title?: string;
+            channelTitle?: string;
+            description?: string;
+            publishedAt?: string;
+            thumbnails?: {
+              maxres?: { url?: string };
+              high?: { url?: string };
+              medium?: { url?: string };
+              default?: { url?: string };
+            };
+          };
+        }>;
+      };
+
+      const detailsById = new Map<
+        string,
+        {
+          durationSec: number;
+          embeddable: boolean;
+          title?: string;
+          channel?: string;
+          description?: string;
+          publishedAt?: string;
+          thumbnail?: string;
+        }
+      >();
+      for (const video of videosData.items || []) {
+        if (!video.id) continue;
+        detailsById.set(video.id, {
+          durationSec: parseIso8601Duration(video.contentDetails?.duration),
+          embeddable: video.status?.embeddable !== false,
+          title: video.snippet?.title,
+          channel: video.snippet?.channelTitle,
+          description: video.snippet?.description,
+          publishedAt: video.snippet?.publishedAt,
+          thumbnail:
+            video.snippet?.thumbnails?.maxres?.url ||
+            video.snippet?.thumbnails?.high?.url ||
+            video.snippet?.thumbnails?.medium?.url ||
+            video.snippet?.thumbnails?.default?.url ||
+            "",
+        });
+      }
+
+      const candidates: VideoSearchCandidate[] = [];
+      for (const item of searchItems) {
+        const videoId = item.id?.videoId;
+        if (!videoId) continue;
+        const details = detailsById.get(videoId);
+        if (!details) continue;
+
+        candidates.push({
+          videoId,
+          title: decodeHtmlEntities(details.title || item.snippet?.title || "Untitled Video"),
+          channel: decodeHtmlEntities(details.channel || item.snippet?.channelTitle || "YouTube"),
+          durationSec: details.durationSec,
+          thumbnail:
+            details.thumbnail ||
+            item.snippet?.thumbnails?.high?.url ||
+            item.snippet?.thumbnails?.medium?.url ||
+            item.snippet?.thumbnails?.default?.url ||
+            "",
+          description: decodeHtmlEntities(details.description || item.snippet?.description || ""),
+          publishedAt: details.publishedAt || item.snippet?.publishedAt,
+          embeddable: details.embeddable,
+        });
+      }
+
+      const results = rankVideoCandidates(candidates, rawQ, 5);
+      videoSearchCache.set(q, {
+        results,
+        expiresAt: Date.now() + VIDEO_SEARCH_CACHE_TTL_MS,
+      });
+      return res.json({ results });
+    } catch (err) {
+      console.error("[Server] /api/video/search error:", err instanceof Error ? err.message : err);
+      return res.status(500).json({ error: "Video search failed", results: [] });
     }
   });
 
@@ -1233,23 +2099,214 @@ async function startServer() {
     let isUserAudioStreaming = false;
     let latestUserInputText = "";
     let latestAiOutputText = "";
+    let pendingLiveInputTokens = 0;
+    let pendingLiveOutputTokens = 0;
+    let pendingLiveThoughtTokens = 0;
+    let pendingLiveCachedTokens = 0;
+    let pendingLiveToolUseTokens = 0;
+    let pendingLiveTotalTokens = 0;
     let storedSetupPayload: {
       memory: string;
       recentConversation: string;
       reconnectInstruction: string;
       manualVad?: boolean;
       personality?: CattechPersonality;
+      petPersona?: PetPersonaConfig;
     } | null = null;
     let asrFallbackDropped = false;
     let currentAsrEnabledOptions: Array<"customVocabulary" | "languageCodes"> = [];
+    let currentAsrLanguageCodes: string[] = [];
+    let currentAsrVocabCount = 0;
     const pendingToolCallIds = new Set<string>();
     const pendingUpstreamMessages: any[] = [];
     const maxPendingUpstreamMessages = 64;
+
+    type DecoupledTurnState =
+      | "idle"
+      | "decoupled_running"
+      | "decoupled_succeeded_awaiting_live_end"
+      | "fallback_live"
+      | "live_passthru";
+    let decoupledState: DecoupledTurnState = "idle";
+    let bufferedLiveMessages: Array<Record<string, unknown>> = [];
+    let bufferedLiveTurnComplete = false;
+    let decoupledEmittedAudioChunks = 0;
+    let activeDecoupledAbort: AbortController | null = null;
+    const decoupledHistory: PetPersonaHistoryTurn[] = [];
+
+    const isDecoupledPetActive = (): boolean => {
+      if (!storedSetupPayload) return false;
+      const p = normalizePersonality(storedSetupPayload.personality);
+      return resolveEffectivePetPersonaConfig(p, storedSetupPayload.petPersona).enabled;
+    };
+
+    const abortActiveDecoupledTurn = () => {
+      if (activeDecoupledAbort) {
+        activeDecoupledAbort.abort();
+        activeDecoupledAbort = null;
+      }
+      bufferedLiveMessages = [];
+      bufferedLiveTurnComplete = false;
+      decoupledEmittedAudioChunks = 0;
+      decoupledState = "idle";
+    };
+
+    const bufferLiveMessage = (payload: Record<string, unknown>) => {
+      if (bufferedLiveMessages.length >= 160) return;
+      bufferedLiveMessages.push(payload);
+    };
+
+    const flushBufferedLiveTurn = () => {
+      while (bufferedLiveMessages.length > 0) {
+        const queued = bufferedLiveMessages.shift();
+        if (queued) {
+          sendJson(clientWs, queued);
+        }
+      }
+      if (bufferedLiveTurnComplete) {
+        bufferedLiveTurnComplete = false;
+        sendJson(clientWs, { type: "turnComplete" });
+        decoupledState = "idle";
+      }
+    };
+
+    const maybeStartDecoupledTurn = () => {
+      if (decoupledState !== "idle") return;
+      if (!isDecoupledPetActive()) {
+        decoupledState = "live_passthru";
+        return;
+      }
+      const turnUserText = latestUserInputText.trim();
+      if (!turnUserText || !hasLatinOrDevanagariLetters(turnUserText)) {
+        decoupledState = "live_passthru";
+        return;
+      }
+
+      latestUserInputText = "";
+      decoupledState = "decoupled_running";
+      bufferedLiveMessages = [];
+      bufferedLiveTurnComplete = false;
+      decoupledEmittedAudioChunks = 0;
+
+      const controller = new AbortController();
+      activeDecoupledAbort = controller;
+
+      void runDecoupledPetTurn({
+        userText: turnUserText,
+        config: storedSetupPayload?.petPersona,
+        memory: storedSetupPayload?.memory || "",
+        history: decoupledHistory,
+        includeAudio: true,
+        signal: controller.signal,
+        onFace: (emotion, faceConfig) => {
+          if (isClosing || controller.signal.aborted || decoupledState !== "decoupled_running") {
+            return;
+          }
+          sendJson(clientWs, {
+            type: "toolCall",
+            functionCalls: [
+              {
+                id: `pet-face-${Date.now()}`,
+                name: "update_face",
+                args: {
+                  emotion,
+                  intensity: faceConfig.intensity || "strong",
+                },
+              },
+            ],
+          });
+        },
+        onTextDelta: (chunk) => {
+          if (isClosing || controller.signal.aborted || decoupledState !== "decoupled_running") {
+            return;
+          }
+          sendJson(clientWs, {
+            type: "outputTranscript",
+            text: chunk,
+          });
+        },
+        onAudioChunk: (base64Pcm) => {
+          if (isClosing || controller.signal.aborted || decoupledState !== "decoupled_running") {
+            return;
+          }
+          decoupledEmittedAudioChunks += 1;
+          sendJson(clientWs, {
+            type: "audio",
+            data: base64Pcm,
+          });
+        },
+      }).then((result) => {
+        if (activeDecoupledAbort === controller) {
+          activeDecoupledAbort = null;
+        }
+        if (isClosing || controller.signal.aborted || decoupledState !== "decoupled_running") {
+          return;
+        }
+
+        if (result.ok) {
+          console.log(
+            `[pet-persona] model=${storedSetupPayload?.petPersona?.modelId || "gemini-helium"} pet_persona_ttfb_ms=${result.metrics.pet_persona_ttfb_ms} pet_persona_tts_ttfb_ms=${result.metrics.pet_persona_tts_ttfb_ms ?? "n/a"} pet_persona_total_ms=${result.metrics.pet_persona_total_ms} fallbackUsed=false`
+          );
+          decoupledHistory.push({ role: "user", text: turnUserText });
+          decoupledHistory.push({ role: "assistant", text: result.text });
+          if (decoupledHistory.length > 20) {
+            decoupledHistory.splice(0, decoupledHistory.length - 20);
+          }
+          if (storedSetupPayload) {
+            const timestamp = new Date().toLocaleTimeString();
+            const prev = storedSetupPayload.recentConversation
+              ? storedSetupPayload.recentConversation.split("\n")
+              : [];
+            storedSetupPayload.recentConversation = [
+              ...prev,
+              `[${timestamp}] USER: ${turnUserText}`,
+              `[${timestamp}] AI: ${result.text}`,
+            ]
+              .slice(-30)
+              .join("\n");
+          }
+          latestAiOutputText = "";
+          bufferedLiveMessages = [];
+          usageTracker.record({
+            category: "pet_persona",
+            ...(result.usage?.reported ? result.usage : {}),
+          });
+          sendJson(clientWs, { type: "turnComplete" });
+          if (bufferedLiveTurnComplete) {
+            bufferedLiveTurnComplete = false;
+            decoupledState = "idle";
+          } else {
+            decoupledState = "decoupled_succeeded_awaiting_live_end";
+          }
+          return;
+        }
+
+        console.warn(
+          `[pet-persona] Fallback to Live (${result.fallbackReason || "unknown"}) pet_persona_total_ms=${result.metrics.pet_persona_total_ms} fallbackUsed=true`
+        );
+        if (decoupledEmittedAudioChunks > 0) {
+          bufferedLiveMessages = [];
+          latestAiOutputText = "";
+          sendJson(clientWs, { type: "turnComplete" });
+          if (bufferedLiveTurnComplete) {
+            bufferedLiveTurnComplete = false;
+            decoupledState = "idle";
+          } else {
+            decoupledState = "decoupled_succeeded_awaiting_live_end";
+          }
+          return;
+        }
+
+        decoupledState = "fallback_live";
+        flushBufferedLiveTurn();
+      });
+    };
 
     const cleanupSession = () => {
       if (isClosing) return;
       isClosing = true;
       upstreamOpen = false;
+      abortActiveDecoupledTurn();
       clearInterval(heartbeatTimer);
       clearInterval(upstreamKeepaliveTimer);
       if (setupFallbackTimer) {
@@ -1324,6 +2381,12 @@ async function startServer() {
       }
       if (!sentSetupComplete && !isClosing) {
         sentSetupComplete = true;
+        const langLabel = currentAsrLanguageCodes.length > 0 ? currentAsrLanguageCodes.join(",") : "none";
+        if (asrFallbackDropped) {
+          console.log(`[asr] Live session ready (ASR hints DROPPED via fallback; languageCodes=none vocab=0)`);
+        } else {
+          console.log(`[asr] Live session ACCEPTED ASR config: languageCodes=${langLabel} vocab=${currentAsrVocabCount}`);
+        }
         sendJson(clientWs, { type: "setupComplete" });
       }
     };
@@ -1459,6 +2522,8 @@ async function startServer() {
           disableAll: asrFallbackDropped,
         });
         currentAsrEnabledOptions = asrBuild.enabledOptions;
+        currentAsrLanguageCodes = [...asrBuild.languageCodes];
+        currentAsrVocabCount = asrBuild.vocabCount;
         console.log(formatAsrStartupLog(asrBuild.vocabCount, asrBuild.languageCodes));
 
         const connectResult = await connectWithAsrFallback({
@@ -1486,8 +2551,8 @@ async function startServer() {
                   : {
                       startOfSpeechSensitivity: StartSensitivity.START_SENSITIVITY_HIGH,
                       endOfSpeechSensitivity: EndSensitivity.END_SENSITIVITY_LOW,
-                      prefixPaddingMs: 300,
-                      silenceDurationMs: 1800,
+                      prefixPaddingMs: 220,
+                      silenceDurationMs: 1050,
                     },
             },
             systemInstruction,
@@ -1499,12 +2564,28 @@ async function startServer() {
               isModelTurnActive = false;
               isUserAudioStreaming = false;
               lastAudioInputTime = Date.now();
+              if (!activeDecoupledAbort) {
+                decoupledState = "idle";
+                bufferedLiveMessages = [];
+                bufferedLiveTurnComplete = false;
+              }
               console.log(`[GeminiLiveServer] Connected to Gemini Live API${isRenewal ? " (session renewed with full context)" : ""}`);
+              usageTracker.record({ category: "live_voice", newSession: true });
               flushPendingUpstreamMessages();
             },
             onmessage: (message: LiveServerMessage) => {
               if (isClosing) return;
               upstreamOpen = true;
+              const liveTokens = extractTokenCounts(message);
+              if (liveTokens.reported) {
+                // Live API sends cumulative usageMetadata within a turn; keep the max per field to avoid double-counting.
+                pendingLiveInputTokens = Math.max(pendingLiveInputTokens, liveTokens.inputTokens);
+                pendingLiveOutputTokens = Math.max(pendingLiveOutputTokens, liveTokens.outputTokens);
+                pendingLiveThoughtTokens = Math.max(pendingLiveThoughtTokens, liveTokens.thoughtTokens);
+                pendingLiveCachedTokens = Math.max(pendingLiveCachedTokens, liveTokens.cachedTokens);
+                pendingLiveToolUseTokens = Math.max(pendingLiveToolUseTokens, liveTokens.toolUseTokens);
+                pendingLiveTotalTokens = Math.max(pendingLiveTotalTokens, liveTokens.totalTokens);
+              }
 
               if (message.setupComplete) {
                 emitSetupComplete();
@@ -1516,22 +2597,98 @@ async function startServer() {
                     pendingToolCallIds.delete(id);
                   }
                 }
-                sendJson(clientWs, {
-                  type: "toolCallCancellation",
-                  ids: message.toolCallCancellation.ids,
-                });
+                if (
+                  !isDecoupledPetActive() ||
+                  decoupledState === "idle" ||
+                  decoupledState === "fallback_live" ||
+                  decoupledState === "live_passthru"
+                ) {
+                  sendJson(clientWs, {
+                    type: "toolCallCancellation",
+                    ids: message.toolCallCancellation.ids,
+                  });
+                }
               }
 
               if (message.toolCall?.functionCalls?.length) {
-                for (const fc of message.toolCall.functionCalls) {
-                  if (typeof fc.id === "string" && fc.id) {
-                    pendingToolCallIds.add(fc.id);
+                const calls = message.toolCall.functionCalls;
+                const hasNonFaceTool = calls.some((fc) => fc.name !== "update_face");
+
+                if (isDecoupledPetActive()) {
+                  if (hasNonFaceTool) {
+                    if (decoupledState === "decoupled_running" || decoupledState === "decoupled_succeeded_awaiting_live_end") {
+                      if (activeDecoupledAbort) {
+                        activeDecoupledAbort.abort();
+                        activeDecoupledAbort = null;
+                      }
+                      if (decoupledEmittedAudioChunks === 0) {
+                        flushBufferedLiveTurn();
+                      } else {
+                        bufferedLiveMessages = [];
+                      }
+                    }
+                    decoupledState = "live_passthru";
+                    for (const fc of calls) {
+                      if (typeof fc.id === "string" && fc.id) {
+                        pendingToolCallIds.add(fc.id);
+                      }
+                    }
+                    sendJson(clientWs, {
+                      type: "toolCall",
+                      functionCalls: calls,
+                    });
+                  } else {
+                    if (decoupledState === "idle") {
+                      maybeStartDecoupledTurn();
+                    }
+                    if (
+                      decoupledState === "decoupled_running" ||
+                      decoupledState === "decoupled_succeeded_awaiting_live_end"
+                    ) {
+                      if (decoupledState === "decoupled_running") {
+                        bufferLiveMessage({
+                          type: "toolCall",
+                          functionCalls: calls,
+                        });
+                      }
+                      // Auto-ack upstream update_face so Gemini Live continues generating background fallback audio without stalling
+                      const ackResponses = calls
+                        .filter((fc) => typeof fc.id === "string" && fc.id)
+                        .map((fc) => ({
+                          id: fc.id!,
+                          name: fc.name || "update_face",
+                          response: { result: "ok" },
+                        }));
+                      if (ackResponses.length > 0 && activeSession && upstreamOpen) {
+                        try {
+                          activeSession.sendToolResponse({ functionResponses: ackResponses });
+                        } catch {
+                          // Ignore ack errors
+                        }
+                      }
+                    } else {
+                      for (const fc of calls) {
+                        if (typeof fc.id === "string" && fc.id) {
+                          pendingToolCallIds.add(fc.id);
+                        }
+                      }
+                      sendJson(clientWs, {
+                        type: "toolCall",
+                        functionCalls: calls,
+                      });
+                    }
                   }
+                } else {
+                  for (const fc of calls) {
+                    if (typeof fc.id === "string" && fc.id) {
+                      pendingToolCallIds.add(fc.id);
+                    }
+                  }
+                  sendJson(clientWs, {
+                    type: "toolCall",
+                    functionCalls: calls,
+                  });
                 }
-                sendJson(clientWs, {
-                  type: "toolCall",
-                  functionCalls: message.toolCall.functionCalls,
-                });
               }
 
               const content = message.serverContent;
@@ -1545,10 +2702,29 @@ async function startServer() {
                     continue;
                   }
                   if (part.inlineData?.data) {
-                    sendJson(clientWs, {
-                      type: "audio",
-                      data: part.inlineData.data,
-                    });
+                    if (isDecoupledPetActive()) {
+                      if (decoupledState === "idle") {
+                        maybeStartDecoupledTurn();
+                      }
+                      if (decoupledState === "decoupled_running") {
+                        bufferLiveMessage({
+                          type: "audio",
+                          data: part.inlineData.data,
+                        });
+                      } else if (decoupledState === "decoupled_succeeded_awaiting_live_end") {
+                        // Drop trailing Live audio after decoupled reply already completed
+                      } else {
+                        sendJson(clientWs, {
+                          type: "audio",
+                          data: part.inlineData.data,
+                        });
+                      }
+                    } else {
+                      sendJson(clientWs, {
+                        type: "audio",
+                        data: part.inlineData.data,
+                      });
+                    }
                   }
                 }
               }
@@ -1565,16 +2741,38 @@ async function startServer() {
               if (content.outputTranscription?.text) {
                 isModelTurnActive = true;
                 lastAudioInputTime = Date.now();
-                latestAiOutputText = (latestAiOutputText + " " + content.outputTranscription.text).trim();
-                sendJson(clientWs, {
-                  type: "outputTranscript",
-                  text: content.outputTranscription.text,
-                });
+                if (isDecoupledPetActive()) {
+                  if (decoupledState === "idle") {
+                    maybeStartDecoupledTurn();
+                  }
+                  if (decoupledState === "decoupled_running") {
+                    latestAiOutputText = (latestAiOutputText + " " + content.outputTranscription.text).trim();
+                    bufferLiveMessage({
+                      type: "outputTranscript",
+                      text: content.outputTranscription.text,
+                    });
+                  } else if (decoupledState === "decoupled_succeeded_awaiting_live_end") {
+                    // Drop trailing Live transcript
+                  } else {
+                    latestAiOutputText = (latestAiOutputText + " " + content.outputTranscription.text).trim();
+                    sendJson(clientWs, {
+                      type: "outputTranscript",
+                      text: content.outputTranscription.text,
+                    });
+                  }
+                } else {
+                  latestAiOutputText = (latestAiOutputText + " " + content.outputTranscription.text).trim();
+                  sendJson(clientWs, {
+                    type: "outputTranscript",
+                    text: content.outputTranscription.text,
+                  });
+                }
               }
 
               if (content.interrupted) {
                 isModelTurnActive = false;
                 lastAudioInputTime = Date.now();
+                abortActiveDecoupledTurn();
                 sendJson(clientWs, { type: "interrupted" });
               }
 
@@ -1582,6 +2780,17 @@ async function startServer() {
                 isModelTurnActive = false;
                 isUserAudioStreaming = false;
                 lastAudioInputTime = Date.now();
+
+                if (isDecoupledPetActive() && decoupledState === "decoupled_running") {
+                  bufferedLiveTurnComplete = true;
+                  return;
+                }
+                if (isDecoupledPetActive() && decoupledState === "decoupled_succeeded_awaiting_live_end") {
+                  decoupledState = "idle";
+                  latestAiOutputText = "";
+                  return;
+                }
+
                 // Keep rolling conversation context synchronized on server
                 if (storedSetupPayload) {
                   const timestamp = new Date().toLocaleTimeString();
@@ -1601,6 +2810,22 @@ async function startServer() {
                   latestUserInputText = "";
                   latestAiOutputText = "";
                 }
+                decoupledState = "idle";
+                usageTracker.record({
+                  category: "live_voice",
+                  inputTokens: pendingLiveInputTokens,
+                  outputTokens: pendingLiveOutputTokens,
+                  thoughtTokens: pendingLiveThoughtTokens,
+                  cachedTokens: pendingLiveCachedTokens,
+                  toolUseTokens: pendingLiveToolUseTokens,
+                  totalTokens: pendingLiveTotalTokens,
+                });
+                pendingLiveInputTokens = 0;
+                pendingLiveOutputTokens = 0;
+                pendingLiveThoughtTokens = 0;
+                pendingLiveCachedTokens = 0;
+                pendingLiveToolUseTokens = 0;
+                pendingLiveTotalTokens = 0;
                 sendJson(clientWs, { type: "turnComplete" });
               }
             },
@@ -1659,6 +2884,8 @@ async function startServer() {
                 const dropped = [...currentAsrEnabledOptions];
                 asrFallbackDropped = true;
                 currentAsrEnabledOptions = [];
+                currentAsrLanguageCodes = [];
+                currentAsrVocabCount = 0;
                 console.warn(
                   `[asr] Dropped option(s): ${dropped.join(", ")} (close Code=${closeCode}, Reason=${closeReason})`
                 );
@@ -1710,6 +2937,8 @@ async function startServer() {
           onFallback: (droppedOptions, err) => {
             asrFallbackDropped = true;
             currentAsrEnabledOptions = [];
+            currentAsrLanguageCodes = [];
+            currentAsrVocabCount = 0;
             console.warn(
               `[asr] Dropped option(s): ${droppedOptions.join(", ")} (connect failed: ${
                 err instanceof Error ? err.message : String(err)
@@ -1786,18 +3015,38 @@ async function startServer() {
         return;
       }
 
+      if (msg.type === "petPersonaUpdate") {
+        if (storedSetupPayload && normalizePersonality(storedSetupPayload.personality) === "pet") {
+          storedSetupPayload.petPersona = resolveEffectivePetPersonaConfig("pet", msg.petPersona).config;
+          console.log(
+            `[pet-persona] Updated live session config: brainMode=${storedSetupPayload.petPersona.brainMode} model=${storedSetupPayload.petPersona.modelId}`
+          );
+        }
+        return;
+      }
+
       if (msg.type === "setup") {
         const manualVad = msg.manualVad === true;
         const personality = normalizePersonality(msg.personality);
+        const petPersona =
+          personality === "pet" && msg.petPersona
+            ? resolveEffectivePetPersonaConfig("pet", msg.petPersona).config
+            : undefined;
         storedSetupPayload = {
           memory: typeof msg.memory === "string" ? msg.memory : "",
           recentConversation: typeof msg.recentConversation === "string" ? msg.recentConversation : "",
           reconnectInstruction: typeof msg.reconnectInstruction === "string" ? msg.reconnectInstruction : "",
           manualVad,
           personality,
+          petPersona,
         };
         if (manualVad) {
           console.log("[GeminiLiveServer] Manual VAD enabled for session (automaticActivityDetection.disabled=true)");
+        }
+        if (petPersona) {
+          console.log(
+            `[pet-persona] Session setup: brainMode=${petPersona.brainMode} model=${petPersona.modelId} endpoint=${petPersona.endpointUrl ? "custom" : "builtin"}`
+          );
         }
 
         if (sessionPromise || activeSession) return;

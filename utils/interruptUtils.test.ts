@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { countWords, isImmediateInterruptTranscript } from './affect';
 import {
+  buildDroppedUserTurnRetryInstruction,
   buildFalseInterruptContinueInstruction,
   buildInterruptedRetryInstruction,
   DUPLICATE_TURN_WINDOW_MS,
@@ -14,6 +15,7 @@ import {
   shouldCancelSoftInterruptOnTurnComplete,
   shouldClearSuppressOnTranscript,
   shouldRetryConfirmedInterrupt,
+  shouldRetryDroppedUserTurn,
   SUPPRESS_FAILSAFE_MS,
 } from './interruptUtils';
 
@@ -499,5 +501,102 @@ test('isContainedOrRepeatedAiTurn catches punctuation-variant, filler-prefixed, 
   );
 });
 
+test('isContainedOrRepeatedAiTurn suppresses unprompted Nepali paraphrases while allowing distinct or prompted turns', () => {
+  const now = 90_000;
+  const firstPrompt = {
+    normalized: 'कुन गीत बजाउने, नाम भन न!',
+    at: now - 2000,
+    hadNewInputAfter: false,
+    hadNewAudioAfter: false,
+  };
 
+  // Unprompted paraphrase diverging on the first word (streaming + turnComplete)
+  assert.equal(isContainedOrRepeatedAiTurn(firstPrompt, 'मलाई कुनै खास गीत भन न!', false, now), true);
+  assert.equal(isContainedOrRepeatedAiTurn(firstPrompt, 'मलाई कुनै खास गीत भन न!', true, now), true);
+
+  // Suffix repeat
+  assert.equal(isContainedOrRepeatedAiTurn(firstPrompt, 'कुनै खास गीत भन न!', true, now), true);
+
+  // Second loop pair from live logs
+  const secondPrompt = {
+    normalized: 'एउटा गीत छान न!',
+    at: now - 2000,
+    hadNewInputAfter: false,
+    hadNewAudioAfter: false,
+  };
+  assert.equal(isContainedOrRepeatedAiTurn(secondPrompt, 'कुनै एउटा गीत त रोज न!', false, now), true);
+  assert.equal(isContainedOrRepeatedAiTurn(secondPrompt, 'कुनै एउटा गीत त रोज न!', true, now), true);
+
+  // Unrelated follow-up remains allowed
+  assert.equal(
+    isContainedOrRepeatedAiTurn(firstPrompt, 'Oh, want to play a game?', true, now),
+    false
+  );
+
+  // Same paraphrase IS allowed after genuine user input
+  assert.equal(
+    isContainedOrRepeatedAiTurn(
+      { ...firstPrompt, hadNewInputAfter: true },
+      'मलाई कुनै खास गीत भन न!',
+      true,
+      now
+    ),
+    false
+  );
+});
+
+test('shouldRetryDroppedUserTurn retries intelligible dropped turns once and blocks quiet modes, noise, and repeats', () => {
+  const base = {
+    transcript: 'Could you play me class 12 English? Okay, just never mind.',
+    musicActive: false,
+    isVideoFullscreen: false,
+    isNapMode: false,
+    isBackchannelOnly: false,
+    hasLetters: true,
+    lastRetriedTranscript: '',
+    lastRetriedAt: 0,
+    now: 100_000,
+  };
+
+  assert.equal(shouldRetryDroppedUserTurn(base), true);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, musicActive: true }), false);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, isVideoFullscreen: true }), false);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, isNapMode: true }), false);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, isBackchannelOnly: true }), false);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, hasLetters: false }), false);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, transcript: '   ' }), false);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, transcript: 'a' }), false);
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, transcript: 'um' }), false);
+
+  // Cooldown suppresses immediate duplicate retry of the same normalized transcript
+  const normalized = base.transcript.toLowerCase().replace(/\s+/g, ' ');
+  assert.equal(
+    shouldRetryDroppedUserTurn({
+      ...base,
+      lastRetriedTranscript: normalized,
+      lastRetriedAt: 90_000,
+    }),
+    false
+  );
+  // Allowed again once cooldown expires
+  assert.equal(
+    shouldRetryDroppedUserTurn({
+      ...base,
+      lastRetriedTranscript: normalized,
+      lastRetriedAt: 84_000,
+    }),
+    true
+  );
+
+  // Single meaningful 4+ char word still qualifies
+  assert.equal(shouldRetryDroppedUserTurn({ ...base, transcript: 'Hello' }), true);
+});
+
+test('buildDroppedUserTurnRetryInstruction includes trimmed user speech and cancellation guidance', () => {
+  const prompt = buildDroppedUserTurnRetryInstruction(
+    '  Could you play me class 12 English? Okay, just never mind.  '
+  );
+  assert.ok(prompt.includes('"Could you play me class 12 English? Okay, just never mind."'));
+  assert.ok(prompt.includes('even if they canceled or changed their mind'));
+});
 
