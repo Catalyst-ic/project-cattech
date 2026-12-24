@@ -1391,3 +1391,79 @@ test("handleServerMessage reliably emits Cattech spoken reply via onModelText at
     "turnComplete must flush pending short outputTranscript after tool call"
   );
 });
+
+test("handleServerMessage forwards structured public-search fallback facts and distinguishes no_results", async () => {
+  const sentPayloads: any[] = [];
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onWebSearch: async ({ query }) => {
+      if (query === "nonexistent query") {
+        return {
+          status: "no_results",
+          found: false,
+          query,
+          message: "No matching public web results were found for that query.",
+        };
+      }
+      return {
+        status: "ok",
+        found: true,
+        query,
+        mode: "public_fallback",
+        answer: "Sorauli is in Sainamaina, Rupandehi, Nepal.",
+        results: [
+          {
+            title: "Sorauli Durga Mandir",
+            snippet: "Sorauli Durga Mandir, Sainamaina-02, Rupandehi, Nepal (place of worship; coordinates 27.6917, 83.3592)",
+            origin: "openstreetmap",
+            url: "https://www.openstreetmap.org/?mlat=27.6917&mlon=83.3592",
+            hostname: "openstreetmap.org",
+          },
+        ],
+        sources: [
+          {
+            title: "Sorauli Durga Mandir",
+            url: "https://www.openstreetmap.org/?mlat=27.6917&mlon=83.3592",
+            hostname: "openstreetmap.org",
+          },
+        ],
+      };
+    },
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      { id: "fb-1", name: "search_web", args: { query: "Sorauli Nepal" } },
+      { id: "fb-2", name: "search_web", args: { query: "nonexistent query" } },
+    ],
+  });
+
+  const okRes = sentPayloads[0].functionResponses[0].response.result;
+  assert.equal(okRes.status, "ok");
+  assert.equal(okRes.found, true);
+  assert.equal(okRes.sourceType, "public_web_fallback");
+  assert.equal(okRes.summary, "Sorauli is in Sainamaina, Rupandehi, Nepal.");
+  assert.equal(okRes.keyFacts.length, 1);
+  assert.match(okRes.keyFacts[0], /\[openstreetmap\] Sorauli Durga Mandir/);
+  assert.deepEqual(okRes.sources, [{ title: "Sorauli Durga Mandir", site: "openstreetmap.org" }]);
+
+  const emptyRes = sentPayloads[0].functionResponses[1].response.result;
+  assert.equal(emptyRes.status, "no_results");
+  assert.equal(emptyRes.found, false);
+});
+

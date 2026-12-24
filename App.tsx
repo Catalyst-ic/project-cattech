@@ -38,7 +38,11 @@ import { ApiUsageMeter } from './components/ApiUsageMeter';
 import { cleanTrackTitle, fetchTrackMeta, getCachedClientTrack, prefetchTrack, searchTrack, searchYouTubeVideo } from './services/musicSearchService';
 import { clampStartOffset, normalizeMusicQuery } from './utils/musicSearchUtils';
 import { buildVideoContextPrompt, doesTitleMatchQuery, type MediaPickerCandidate } from './utils/videoSearchUtils';
-import { validatePublicWebUrl } from './utils/webSearchUtils';
+import {
+  validatePublicWebUrl,
+  type WebSearchMode,
+  type WebSearchResultItem,
+} from './utils/webSearchUtils';
 import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex, resolveMoveDestinationIndex, resolveQueueIndex } from './utils/musicQueueUtils';
 import {
   computeQuestionOffAt,
@@ -509,10 +513,35 @@ const App: React.FC = () => {
     mediaType: 'music',
     items: [],
   });
+  const WEB_SOURCES_AUTO_DISMISS_MS = 7000;
+  const WEB_SOURCES_UNSPOKEN_SAFETY_MS = 12000;
   const [webSourcesState, setWebSourcesState] = useState<{
     query: string;
     sources: WebSearchSource[];
   } | null>(null);
+  const webSourcesStateRef = useRef(webSourcesState);
+  webSourcesStateRef.current = webSourcesState;
+  const webSourcesDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const webSourcesTurnSpokenRef = useRef(false);
+  const webSourcesShownAtRef = useRef(0);
+  const clearWebSourcesDismissTimer = useCallback(() => {
+    if (webSourcesDismissTimerRef.current) {
+      clearTimeout(webSourcesDismissTimerRef.current);
+      webSourcesDismissTimerRef.current = null;
+    }
+  }, []);
+  const dismissWebSources = useCallback(() => {
+    clearWebSourcesDismissTimer();
+    webSourcesTurnSpokenRef.current = false;
+    webSourcesShownAtRef.current = 0;
+    if (webSourcesStateRef.current !== null) {
+      webSourcesStateRef.current = null;
+      setWebSourcesState(null);
+    }
+  }, [clearWebSourcesDismissTimer]);
+  useEffect(() => {
+    return () => clearWebSourcesDismissTimer();
+  }, [clearWebSourcesDismissTimer]);
   const [musicDuckGain, setMusicDuckGain] = useState<number>(1);
   const musicDuckerRef = useRef(createMusicDucker());
   const musicDuckGainRef = useRef<number>(1);
@@ -1157,6 +1186,30 @@ const App: React.FC = () => {
       lastInteractionTimeRef.current = Date.now();
     }
   }, [emoState.isSpeaking, emoState.isListening, emoState.isMoving, emoState.isThinking]);
+
+  useEffect(() => {
+    clearWebSourcesDismissTimer();
+    if (!webSourcesState) {
+      webSourcesTurnSpokenRef.current = false;
+      webSourcesShownAtRef.current = 0;
+      return;
+    }
+    if (emoState.isSpeaking) {
+      webSourcesTurnSpokenRef.current = true;
+      return;
+    }
+    const delayMs = webSourcesTurnSpokenRef.current
+      ? WEB_SOURCES_AUTO_DISMISS_MS
+      : WEB_SOURCES_UNSPOKEN_SAFETY_MS;
+    webSourcesDismissTimerRef.current = setTimeout(() => {
+      webSourcesDismissTimerRef.current = null;
+      webSourcesTurnSpokenRef.current = false;
+      webSourcesShownAtRef.current = 0;
+      webSourcesStateRef.current = null;
+      setWebSourcesState(null);
+    }, delayMs);
+    return () => clearWebSourcesDismissTimer();
+  }, [webSourcesState, emoState.isSpeaking, clearWebSourcesDismissTimer]);
 
   const captionChunks = React.useMemo(() => splitCaptionChunks(liveAIResponse), [liveAIResponse]);
   const totalCaptionChars = captionChunks.length > 0 ? captionChunks[captionChunks.length - 1].end : 0;
@@ -4643,6 +4696,31 @@ const App: React.FC = () => {
           if (trimmedTranscript) {
             if (!isBackchannelOnlyTranscript(trimmedTranscript)) {
               pendingContinueAfterPlaybackRef.current = null;
+              const activeWebSources = webSourcesStateRef.current;
+              if (
+                activeWebSources &&
+                webSourcesTurnSpokenRef.current &&
+                Date.now() - webSourcesShownAtRef.current >= 1500 &&
+                countWords(trimmedTranscript) >= 2
+              ) {
+                const lowerTranscript = trimmedTranscript.toLowerCase();
+                const isExplicitFollowUp =
+                  /\b(more|details?|source|sources|link|links|website|article|that|it|this)\b|(?:अझ|थप|त्यो|यसको|त्यसको|लिंक|स्रोत|जानकारी)/iu.test(
+                    lowerTranscript
+                  );
+                const queryTokens = activeWebSources.query
+                  .toLowerCase()
+                  .split(/[^\p{L}\p{M}\p{N}]+/u)
+                  .filter(
+                    (tok) =>
+                      tok.length >= 3 &&
+                      !['the', 'and', 'for', 'with', 'about', 'what', 'where', 'when', 'who', 'how', 'from', 'nepal', 'news', 'today', 'latest'].includes(tok)
+                  );
+                const sharesTopic = queryTokens.some((tok) => lowerTranscript.includes(tok));
+                if (!isExplicitFollowUp && !sharesTopic) {
+                  dismissWebSources();
+                }
+              }
             }
             if (!latestUtteranceTranscriptRef.current || latestUtteranceFirstTranscriptAtRef.current === null) {
               latestUtteranceFirstTranscriptAtRef.current = Date.now();
@@ -5644,8 +5722,16 @@ const App: React.FC = () => {
           };
         },
         onWebSearch: async (args) => {
+          clearWebSourcesDismissTimer();
+          webSourcesTurnSpokenRef.current = false;
+          if (
+            webSourcesStateRef.current &&
+            webSourcesStateRef.current.query.trim().toLowerCase() !== args.query.trim().toLowerCase()
+          ) {
+            dismissWebSources();
+          }
           const controller = new AbortController();
-          const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
+          const timeoutId = window.setTimeout(() => controller.abort(), 16_000);
           try {
             const response = await fetch('/api/web/search', {
               method: 'POST',
@@ -5654,13 +5740,28 @@ const App: React.FC = () => {
               signal: controller.signal,
             });
             const data = await response.json().catch(() => ({} as Record<string, unknown>));
+            if (response.status === 404 || data?.status === 'no_results') {
+              dismissWebSources();
+              const message =
+                typeof data?.error === 'string' && data.error.trim()
+                  ? data.error.trim()
+                  : 'No matching public web results were found for that query.';
+              return {
+                status: 'no_results',
+                found: false,
+                query: typeof data?.query === 'string' ? data.query : args.query,
+                message,
+              };
+            }
             if (!response.ok) {
+              dismissWebSources();
               const message =
                 typeof data?.error === 'string' && data.error.trim()
                   ? data.error.trim()
                   : `Web search failed (HTTP ${response.status}).`;
               return {
                 status: 'error',
+                found: false,
                 error: message,
                 quotaExceeded: Boolean(data?.quotaExceeded || response.status === 429 || response.status === 403),
               };
@@ -5685,25 +5786,91 @@ const App: React.FC = () => {
                   .filter((item: WebSearchSource | null): item is WebSearchSource => item !== null)
                   .slice(0, 6)
               : [];
+            const safeResults: WebSearchResultItem[] = Array.isArray(data?.results)
+              ? data.results
+                  .map((r: unknown): WebSearchResultItem | null => {
+                    if (!r || typeof r !== 'object') return null;
+                    const rec = r as Record<string, unknown>;
+                    const validUrl = validatePublicWebUrl(rec.url);
+                    if (!validUrl) return null;
+                    const snippet = typeof rec.snippet === 'string' ? rec.snippet.trim() : '';
+                    if (!snippet) return null;
+                    const hostname =
+                      typeof rec.hostname === 'string' && rec.hostname.trim()
+                        ? rec.hostname.trim()
+                        : new URL(validUrl).hostname.replace(/^www\./, '');
+                    const title =
+                      typeof rec.title === 'string' && rec.title.trim()
+                        ? rec.title.trim().slice(0, 120)
+                        : hostname;
+                    const origin: WebSearchResultItem['origin'] =
+                      rec.origin === 'wikipedia' || rec.origin === 'openstreetmap' || rec.origin === 'google_news'
+                        ? rec.origin
+                        : hostname.includes('wikipedia.org')
+                          ? 'wikipedia'
+                          : hostname.includes('openstreetmap.org')
+                            ? 'openstreetmap'
+                            : 'google_news';
+                    return { title, snippet, origin, url: validUrl, hostname };
+                  })
+                  .filter((item: WebSearchResultItem | null): item is WebSearchResultItem => item !== null)
+                  .slice(0, 6)
+              : [];
+            const mode: WebSearchMode =
+              data?.mode === 'public_fallback' ? 'public_fallback' : 'google_search';
+            const rawAnswer =
+              (typeof data?.answer === 'string' && data.answer.trim()) ||
+              (typeof data?.summary === 'string' && data.summary.trim()) ||
+              '';
+            const resolvedAnswer =
+              rawAnswer ||
+              (safeResults.length > 0
+                ? safeResults.slice(0, 3).map((r) => r.snippet).join(' | ')
+                : safeSources.length > 0
+                  ? safeSources.slice(0, 4).map((s) => `${s.title} (${s.hostname})`).join(' | ')
+                  : '');
+            if (!resolvedAnswer && safeResults.length === 0 && safeSources.length === 0) {
+              dismissWebSources();
+              return {
+                status: 'no_results',
+                found: false,
+                query: typeof data?.query === 'string' ? data.query : args.query,
+                message: 'No matching public web results were found for that query.',
+              };
+            }
             if (safeSources.length > 0) {
-              setWebSourcesState({ query: args.query, sources: safeSources });
+              clearWebSourcesDismissTimer();
+              webSourcesTurnSpokenRef.current = false;
+              webSourcesShownAtRef.current = Date.now();
+              const nextSourcesState = { query: args.query, sources: safeSources };
+              webSourcesStateRef.current = nextSourcesState;
+              setWebSourcesState(nextSourcesState);
+            } else {
+              dismissWebSources();
             }
             return {
               status: 'ok',
-              answer: typeof data?.answer === 'string' ? data.answer : '',
+              found: true,
+              query: typeof data?.query === 'string' ? data.query : args.query,
+              mode,
+              answer: resolvedAnswer,
+              summary: resolvedAnswer,
               sources: safeSources,
+              ...(safeResults.length > 0 ? { results: safeResults } : {}),
               cached: Boolean(data?.cached),
             };
           } catch (err) {
+            dismissWebSources();
             const isAbort = err instanceof DOMException && err.name === 'AbortError';
             if (isAbort) {
               return {
                 status: 'error',
+                found: false,
                 error: 'Web search timed out. Please try again in a moment.',
               };
             }
             console.error('[App] Web search request failed:', err);
-            return { status: 'error', error: 'Could not reach the web search service.' };
+            return { status: 'error', found: false, error: 'Could not reach the web search service.' };
           } finally {
             window.clearTimeout(timeoutId);
           }
@@ -6014,6 +6181,7 @@ const App: React.FC = () => {
     setLiveUserTranscript('');
     setChatTranscriptMessages([]);
     setShowTranscriptPanel(false);
+    dismissWebSources();
     activeChatUserMsgIdRef.current = null;
     activeChatAssistantMsgIdRef.current = null;
     resetMusicDucking();
@@ -6126,7 +6294,10 @@ const App: React.FC = () => {
             </div>
             <button
               type="button"
-              onClick={() => setWebSourcesState(null)}
+              onClick={(e) => {
+                e.stopPropagation();
+                dismissWebSources();
+              }}
               aria-label="Dismiss web sources"
               className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
             >

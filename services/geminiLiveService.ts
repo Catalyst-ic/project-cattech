@@ -14,7 +14,12 @@ import {
     resolveEffectivePetPersonaConfig,
     type PetPersonaConfig,
 } from "../utils/petPersona";
-import type { WebSearchSource } from "../utils/webSearchUtils";
+import {
+    buildWebSearchToolPayload,
+    type WebSearchMode,
+    type WebSearchResultItem,
+    type WebSearchSource,
+} from "../utils/webSearchUtils";
 export type { WebSearchSource };
 
 const NON_SPEECH_MARKER_REGEX =
@@ -234,11 +239,17 @@ export interface WebSearchArgs {
 }
 
 export interface WebSearchResult {
-    status: 'ok' | 'error';
+    status: 'ok' | 'no_results' | 'error';
+    found?: boolean;
+    query?: string;
+    mode?: WebSearchMode;
     answer?: string;
+    summary?: string;
     sources?: WebSearchSource[];
+    results?: WebSearchResultItem[];
     cached?: boolean;
     error?: string;
+    message?: string;
     quotaExceeded?: boolean;
 }
 
@@ -1779,12 +1790,13 @@ export class GeminiLiveService {
                             }
                         }
 
-                        if (webResult.status === 'ok') {
+                        const formattedWebResult = buildWebSearchToolPayload(webResult, query);
+                        if (formattedWebResult.status === 'ok') {
                             this.lastAIResponse += ` [Searched Web: ${query.slice(0, 60)}]`;
                         }
 
                         toolResponses.push({
-                            response: { result: webResult },
+                            response: { result: formattedWebResult },
                             id: fc.id,
                             name: fc.name
                         });

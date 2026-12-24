@@ -444,6 +444,130 @@ export function buildSnippetFallbackAnswer(snippets: WebSearchSnippet[]): string
   return snippets
     .slice(0, 3)
     .map((s) => s.snippet)
-    .join(" ");
+    .join(" | ");
 }
+
+export type WebSearchMode = "google_search" | "public_fallback";
+
+export interface WebSearchResultItem {
+  title: string;
+  snippet: string;
+  origin: WebSearchSnippet["origin"];
+  url: string;
+  hostname: string;
+}
+
+export interface WebSearchToolInput {
+  status: "ok" | "no_results" | "error";
+  answer?: string;
+  summary?: string;
+  query?: string;
+  mode?: WebSearchMode;
+  sources?: WebSearchSource[];
+  results?: WebSearchResultItem[];
+  cached?: boolean;
+  error?: string;
+  message?: string;
+  quotaExceeded?: boolean;
+}
+
+function truncateText(text: string, maxChars: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars - 1).trimEnd()}…`;
+}
+
+/**
+ * Formats a search handler result into a compact, fact-first payload for Gemini Live toolResponse.
+ * Strips opaque RSS redirect URLs so synthesized text and fallback snippets stay prominent.
+ */
+export function buildWebSearchToolPayload(
+  result: WebSearchToolInput,
+  fallbackQuery: string
+): Record<string, unknown> {
+  const query = (result.query || fallbackQuery || "").trim();
+
+  if (result.status === "no_results") {
+    return {
+      status: "no_results",
+      found: false,
+      query,
+      message: result.message || result.error || "No matching web results were found for that query.",
+    };
+  }
+
+  if (result.status !== "ok") {
+    return {
+      status: "error",
+      found: false,
+      query,
+      error: result.error || "Web search failed unexpectedly.",
+      ...(result.quotaExceeded ? { quotaExceeded: true } : {}),
+    };
+  }
+
+  const safeResults = Array.isArray(result.results)
+    ? result.results.filter(
+        (r): r is WebSearchResultItem =>
+          Boolean(r) &&
+          typeof r.snippet === "string" &&
+          r.snippet.trim().length > 0
+      )
+    : [];
+
+  const keyFacts = safeResults
+    .slice(0, WEB_SEARCH_MAX_SOURCES)
+    .map((r) => `[${r.origin}] ${truncateText(r.snippet, 220)}`);
+
+  const rawSummary =
+    (typeof result.summary === "string" && result.summary.trim()) ||
+    (typeof result.answer === "string" && result.answer.trim()) ||
+    "";
+
+  const summary =
+    rawSummary ||
+    (safeResults.length > 0
+      ? safeResults
+          .slice(0, 3)
+          .map((r) => truncateText(r.snippet, 220))
+          .join(" | ")
+      : Array.isArray(result.sources) && result.sources.length > 0
+        ? result.sources
+            .slice(0, 4)
+            .map((s) => `${s.title} (${s.hostname})`)
+            .join(" | ")
+        : "");
+
+  const compactSources = Array.isArray(result.sources)
+    ? result.sources
+        .filter((s) => Boolean(s && (s.title || s.hostname)))
+        .slice(0, WEB_SEARCH_MAX_SOURCES)
+        .map((s) => ({
+          title: truncateText(s.title || s.hostname, 120),
+          site: s.hostname || extractHostnameLabel(s.url),
+        }))
+    : [];
+
+  if (!summary && keyFacts.length === 0 && compactSources.length === 0) {
+    return {
+      status: "no_results",
+      found: false,
+      query,
+      message: "No matching web results were found for that query.",
+    };
+  }
+
+  return {
+    status: "ok",
+    found: true,
+    query,
+    sourceType: result.mode === "public_fallback" ? "public_web_fallback" : "google_search",
+    summary,
+    answer: summary,
+    ...(keyFacts.length > 0 ? { keyFacts } : {}),
+    ...(compactSources.length > 0 ? { sources: compactSources } : {}),
+    ...(result.cached ? { cached: true } : {}),
+  };
+}
+
 

@@ -5,6 +5,7 @@ import {
   buildSnippetSynthesisPrompt,
   buildWebSearchCacheKey,
   buildWebSearchPrompt,
+  buildWebSearchToolPayload,
   dedupeSearchSnippets,
   extractUrlCitations,
   extractUrlsFromText,
@@ -190,4 +191,99 @@ test("public web search parsers decode RSS/Wikipedia/Nominatim cleanly and skip 
   assert.match(buildSnippetSynthesisPrompt("Yomari Punhi", merged), /\[1\]/);
   assert.match(buildSnippetFallbackAnswer(merged), /Yomari Punhi/);
 });
+
+test("buildWebSearchToolPayload preserves public fallback facts, strips RSS redirect URLs, and distinguishes no_results from errors", () => {
+  const fallbackPayload = buildWebSearchToolPayload(
+    {
+      status: "ok",
+      mode: "public_fallback",
+      query: "Yomari Punhi Nepal",
+      answer: "Yomari Punhi is a Newar harvest festival celebrated in Nepal.",
+      results: [
+        {
+          title: "Yomari Punhi - Wikipedia",
+          snippet: "Yomari Punhi: festival marking the end of the rice harvest.",
+          origin: "wikipedia",
+          url: "https://en.wikipedia.org/wiki/Yomari_Punhi",
+          hostname: "en.wikipedia.org",
+        },
+        {
+          title: "Yomari Punhi celebrated - THT",
+          snippet: "Yomari Punhi celebrated across Nepal. Source: The Himalayan Times.",
+          origin: "google_news",
+          url: "https://news.google.com/rss/articles/CBMiVeryLongOpaqueRedirectToken?oc=5",
+          hostname: "news.google.com",
+        },
+      ],
+      sources: [
+        {
+          url: "https://en.wikipedia.org/wiki/Yomari_Punhi",
+          title: "Yomari Punhi",
+          hostname: "en.wikipedia.org",
+        },
+        {
+          url: "https://news.google.com/rss/articles/CBMiVeryLongOpaqueRedirectToken?oc=5",
+          title: "Yomari Punhi celebrated - THT",
+          hostname: "news.google.com",
+        },
+      ],
+    },
+    "Yomari Punhi Nepal"
+  );
+
+  assert.equal(fallbackPayload.status, "ok");
+  assert.equal(fallbackPayload.found, true);
+  assert.equal(fallbackPayload.sourceType, "public_web_fallback");
+  assert.equal(fallbackPayload.summary, "Yomari Punhi is a Newar harvest festival celebrated in Nepal.");
+  assert.equal(fallbackPayload.answer, fallbackPayload.summary);
+  assert.deepEqual(fallbackPayload.keyFacts, [
+    "[wikipedia] Yomari Punhi: festival marking the end of the rice harvest.",
+    "[google_news] Yomari Punhi celebrated across Nepal. Source: The Himalayan Times.",
+  ]);
+  assert.deepEqual(fallbackPayload.sources, [
+    { title: "Yomari Punhi", site: "en.wikipedia.org" },
+    { title: "Yomari Punhi celebrated - THT", site: "news.google.com" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(fallbackPayload), /CBMiVeryLongOpaqueRedirectToken/);
+
+  // Empty answer on HTTP 200 fallback still derives summary from results
+  const derivedPayload = buildWebSearchToolPayload(
+    {
+      status: "ok",
+      mode: "public_fallback",
+      answer: "",
+      results: [
+        {
+          title: "Sorauli Durga Mandir",
+          snippet: "Sorauli Durga Mandir, Sainamaina-02, Rupandehi, Nepal",
+          origin: "openstreetmap",
+          url: "https://www.openstreetmap.org/?mlat=27.69&mlon=83.35",
+          hostname: "openstreetmap.org",
+        },
+      ],
+    },
+    "Sorauli Nepal"
+  );
+  assert.equal(derivedPayload.status, "ok");
+  assert.equal(derivedPayload.found, true);
+  assert.match(String(derivedPayload.summary), /Sorauli Durga Mandir/);
+
+  // Distinct no_results vs error
+  const noResults = buildWebSearchToolPayload(
+    { status: "no_results", message: "Nothing found." },
+    "xyz123"
+  );
+  assert.equal(noResults.status, "no_results");
+  assert.equal(noResults.found, false);
+  assert.equal(noResults.message, "Nothing found.");
+
+  const errPayload = buildWebSearchToolPayload(
+    { status: "error", error: "Upstream 502", quotaExceeded: false },
+    "xyz123"
+  );
+  assert.equal(errPayload.status, "error");
+  assert.equal(errPayload.found, false);
+  assert.equal(errPayload.error, "Upstream 502");
+});
+
 

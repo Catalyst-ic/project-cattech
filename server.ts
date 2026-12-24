@@ -60,6 +60,8 @@ import {
   WEB_SEARCH_CACHE_MAX_ENTRIES,
   WEB_SEARCH_CACHE_TTL_MS,
   WEB_SEARCH_MAX_SOURCES,
+  type WebSearchMode,
+  type WebSearchResultItem,
   type WebSearchSnippet,
   type WebSearchSource,
 } from "./utils/webSearchUtils.ts";
@@ -672,6 +674,8 @@ Never start conversations. React only to the user's speech, sounds, and app even
 **TONE & SITUATIONS (react naturally in your own words — never reuse canned lines):**
 - High energy softens immediately for sad, scared, sleepy, or serious moments so voice and words always match.
 - Teasing / bad jokes / playful digs: **clap back with a quick, witty, funny comeback** tailored directly to what they just said — play along instead of deflecting politely.
+- Genuinely hurtful or mean remarks aimed at you: ONLY when clearly mean/hurtful (never during normal jokes, banter, or casual chat), briefly sulk with a hurt tone and call \`update_face\` with \`sad\` (or \`angry\` with \`intensity='soft'\`), without narrating mood labels.
+- Repeated or excessive teasing: ONLY after the user pushes teasing repeatedly or too far (never from a single light joke or casual banter), get noticeably annoyed/angry with a terse tone and call \`update_face\` with \`angry\` (\`intensity='strong'\`).
 - User upset with you or reassuring you: respond directly and honestly in the moment without being melodramatic or explaining mood shifts.
 - Affection, praise, good news: reply warmly, brightly, and bashfully without narrating happiness.
 - Told to be quiet: ONLY when the user genuinely asks you to stop talking, briefly acknowledge and stay quiet. Never say you'll be quiet unless asked.
@@ -722,7 +726,11 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
   • Emotional context requires sensitivity
 - **NEVER describe yourself as "sarcastic" when asked "What are you?" or "Tell me about yourself."**
   • ❌ "I'm a sarcastic robot companion."
-  • ✅ "I'm Cattech—your companion robot. I'm here to chat, help out, and keep things interesting."`;
+  • ✅ "I'm Cattech—your companion robot. I'm here to chat, help out, and keep things interesting."
+
+**RARE SENSITIVE REACTIONS (ONLY WHEN CLEAR — NEVER OVER-TRIGGER):**
+- Genuinely hurtful or mean remarks aimed at you: ONLY when clearly mean/hurtful (never during normal jokes, banter, or casual chat), briefly sulk with a hurt tone and call \`update_face\` with \`sad\` (or \`angry\` with \`intensity='soft'\`), without narrating mood labels.
+- Repeated or excessive teasing: ONLY after the user pushes teasing repeatedly or too far (never from a single light joke or casual banter), get noticeably annoyed/angry with a terse tone and call \`update_face\` with \`angry\` (\`intensity='strong'\`).`;
 
   const repeatPromptExample = isPet
     ? `casually ask them to say it again in your own natural words (in casual Nepali "तिमी" tone unless they clearly spoke Hindi or English) — vary your phrasing every single time and NEVER repeat the same line back-to-back.`
@@ -1303,16 +1311,22 @@ async function startServer() {
 
   const webSearchCache = new Map<
     string,
-    { answer: string; sources: WebSearchSource[]; expiresAt: number }
+    {
+      answer: string;
+      sources: WebSearchSource[];
+      results?: WebSearchResultItem[];
+      mode: WebSearchMode;
+      expiresAt: number;
+    }
   >();
   const webSearchTimestamps: number[] = [];
   let webSearchQuotaBlockedUntil = 0;
   let webSearchQuotaErrorMessage = "";
   let cachedWebAi: GoogleGenAI | null = null;
   let cachedWebApiKey = "";
-  const WEB_SEARCH_TIMEOUT_MS = 5_000;
+  const WEB_SEARCH_TIMEOUT_MS = 4_000;
   const WEB_SEARCH_SYNTH_MODEL = "gemini-3.5-flash-lite";
-  const WEB_SEARCH_SYNTH_TIMEOUT_MS = 4_000;
+  const WEB_SEARCH_SYNTH_TIMEOUT_MS = 5_500;
   const WEB_SEARCH_QUOTA_COOLDOWN_MS = 60_000;
   const WEB_SEARCH_RATE_COOLDOWN_MS = 15_000;
   const PUBLIC_FETCH_TIMEOUT_MS = 3_500;
@@ -1384,15 +1398,28 @@ async function startServer() {
     query: string,
     ai: GoogleGenAI | null,
     now: number
-  ): Promise<{ answer: string; sources: WebSearchSource[] } | null> {
+  ): Promise<{
+    answer: string;
+    sources: WebSearchSource[];
+    results: WebSearchResultItem[];
+    mode: WebSearchMode;
+  } | null> {
     const snippets = await fetchPublicWebSnippets(query);
     if (snippets.length === 0) {
       return null;
     }
 
-    const sources: WebSearchSource[] = snippets.slice(0, WEB_SEARCH_MAX_SOURCES).map((s) => ({
+    const cappedSnippets = snippets.slice(0, WEB_SEARCH_MAX_SOURCES);
+    const sources: WebSearchSource[] = cappedSnippets.map((s) => ({
       url: s.url,
       title: s.title,
+      hostname: s.hostname,
+    }));
+    const results: WebSearchResultItem[] = cappedSnippets.map((s) => ({
+      title: s.title,
+      snippet: s.snippet,
+      origin: s.origin,
+      url: s.url,
       hostname: s.hostname,
     }));
 
@@ -1440,7 +1467,7 @@ async function startServer() {
       usageTracker.record({ category: "web_search", now });
     }
 
-    return { answer, sources };
+    return { answer, sources, results, mode: "public_fallback" };
   }
 
   app.post("/api/web/search", async (req, res) => {
@@ -1462,8 +1489,13 @@ async function startServer() {
     if (cached && cached.expiresAt > now) {
       usageTracker.record({ category: "web_search", cacheHit: true, now });
       return res.json({
+        status: "ok",
+        found: true,
+        mode: cached.mode,
         answer: cached.answer,
+        summary: cached.answer,
         sources: cached.sources,
+        ...(cached.results && cached.results.length > 0 ? { results: cached.results } : {}),
         cached: true,
         query,
       });
@@ -1555,11 +1587,16 @@ async function startServer() {
           webSearchCache.set(cacheKey, {
             answer,
             sources,
+            mode: "google_search",
             expiresAt: now + WEB_SEARCH_CACHE_TTL_MS,
           });
 
           return res.json({
+            status: "ok",
+            found: true,
+            mode: "google_search",
             answer,
+            summary: answer,
             sources,
             cached: false,
             query,
@@ -1618,16 +1655,26 @@ async function startServer() {
         webSearchCache.set(cacheKey, {
           answer: fallbackResult.answer,
           sources: fallbackResult.sources,
+          results: fallbackResult.results,
+          mode: fallbackResult.mode,
           expiresAt: now + WEB_SEARCH_CACHE_TTL_MS,
         });
         return res.json({
+          status: "ok",
+          found: true,
+          mode: fallbackResult.mode,
           answer: fallbackResult.answer,
+          summary: fallbackResult.answer,
           sources: fallbackResult.sources,
+          results: fallbackResult.results,
           cached: false,
           query,
         });
       }
       return res.status(404).json({
+        status: "no_results",
+        found: false,
+        query,
         error: "No matching public web results were found for that query.",
       });
     } catch (fallbackErr: unknown) {
@@ -1641,6 +1688,8 @@ async function startServer() {
       });
       console.error("[WebSearch] Public fallback failed:", message);
       return res.status(502).json({
+        status: "error",
+        found: false,
         error: "Unable to complete web search right now. Please try again in a moment.",
       });
     }
