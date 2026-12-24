@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  classifyApiError,
   computeUsageRatio,
   createApiUsageTracker,
   extractTokenCounts,
@@ -144,3 +145,45 @@ test("formatUsdEstimate, formatTokenCount, and computeUsageRatio format edge cas
   assert.equal(computeUsageRatio(5000, 1000), 1);
   assert.equal(computeUsageRatio(10, 0), 0);
 });
+
+test("classifyApiError and createApiUsageTracker record real quota, billing, and rate-limit errors", () => {
+  const billing429 = classifyApiError(
+    429,
+    "429 You exceeded your current quota, please check your plan and billing details."
+  );
+  assert.equal(billing429.code, "quota_exceeded");
+
+  assert.equal(classifyApiError(429, "Resource exhausted: too many requests").code, "rate_limited");
+  assert.equal(classifyApiError(403, "API key permission denied").code, "billing_or_auth");
+  assert.equal(classifyApiError(504, "Web search timed out after 8 seconds.").code, "timeout");
+
+  const tracker = createApiUsageTracker({ now: Date.parse("2026-12-23T03:00:00Z") });
+  tracker.record({
+    category: "web_search",
+    error: true,
+    errorStatus: 429,
+    errorMessage: "429 You exceeded your current quota, please check your plan and billing details.",
+    now: Date.parse("2026-12-23T03:01:00Z"),
+  });
+  tracker.record({
+    category: "affect",
+    error: true,
+    errorStatus: 504,
+    errorMessage: "Web search timed out after 8 seconds.",
+    now: Date.parse("2026-12-23T03:02:00Z"),
+  });
+
+  const snap = tracker.getSnapshot({ hasServerApiKey: true, now: Date.parse("2026-12-23T03:02:30Z") });
+  assert.equal(snap.totals.errors, 2);
+  assert.equal(snap.totals.quotaErrors, 1);
+  assert.equal(snap.categories.web_search.quotaErrors, 1);
+  assert.equal(snap.lastQuotaError?.code, "quota_exceeded");
+  assert.equal(snap.lastQuotaError?.status, 429);
+  assert.equal(snap.lastApiError?.code, "timeout");
+
+  tracker.reset(Date.parse("2026-12-23T03:03:00Z"));
+  const cleared = tracker.getSnapshot({ now: Date.parse("2026-12-23T03:03:00Z") });
+  assert.equal(cleared.totals.quotaErrors, 0);
+  assert.equal(cleared.lastQuotaError, null);
+});
+

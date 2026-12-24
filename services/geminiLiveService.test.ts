@@ -1267,3 +1267,127 @@ test("handleServerMessage forwards late userTranscript when <no speech> preceded
   }
 });
 
+test("handleServerMessage forwards video_captions app_control, get_video_context, and music_video_control payload", async () => {
+  const sentPayloads: any[] = [];
+  const appCalls: Array<{ action: string; setting?: string; enabled?: boolean }> = [];
+  const contextTopics: Array<string | undefined> = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onAppControl: (args) => {
+      appCalls.push(args);
+      return {
+        status: "ok",
+        state: { video_captions: Boolean(args.enabled) },
+      };
+    },
+    onGetVideoContext: async (topic) => {
+      contextTopics.push(topic);
+      return {
+        status: "ok",
+        title: "बुद्धिमानी भ्यागुता र मुर्ख माछा",
+        channel: "Yala Kids Channel",
+        durationSec: 1178,
+        currentTimeSec: 37,
+        transcript: "[0:00] एकादेशमा एउटा बुद्धिमानी भ्यागुता थियो...",
+        transcriptAvailable: true,
+        videoCaptions: false,
+      };
+    },
+    onVideoControl: async () => ({
+      title: "बुद्धिमानी भ्यागुता र मुर्ख माछा",
+      transcript: "[0:00] एकादेशमा एउटा बुद्धिमानी भ्यागुता थियो...",
+      transcriptAvailable: true,
+    }),
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  await handle({
+    type: "toolCall",
+    functionCalls: [
+      { id: "ac-1", name: "app_control", args: { action: "set_setting", setting: "video_captions", enabled: false } },
+      { id: "vc-1", name: "get_video_context", args: { topic: "10 line summary" } },
+      { id: "mvc-1", name: "music_video_control", args: { fullscreen: false } },
+    ],
+  });
+
+  assert.deepEqual(appCalls, [{ action: "set_setting", setting: "video_captions", enabled: false }]);
+  assert.deepEqual(contextTopics, ["10 line summary"]);
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.status, "ok");
+  assert.equal(sentPayloads[0].functionResponses[0].response.result.state.video_captions, false);
+  assert.equal(sentPayloads[0].functionResponses[1].response.result.transcriptAvailable, true);
+  assert.match(sentPayloads[0].functionResponses[1].response.result.transcript, /भ्यागुता/);
+  assert.equal(sentPayloads[0].functionResponses[2].response.result.fullscreen, false);
+  assert.equal(sentPayloads[0].functionResponses[2].response.result.transcriptAvailable, true);
+});
+
+test("handleServerMessage reliably emits Cattech spoken reply via onModelText at turnComplete even after tool tags or held streaming openers", async () => {
+  const sentPayloads: any[] = [];
+  const emittedCaptions: string[] = [];
+
+  const service = new GeminiLiveService({} as AudioContext, {
+    onAudioData: () => {},
+    onFaceUpdate: () => {},
+    onInterrupted: () => {},
+    onTurnComplete: () => {},
+    onModelText: (text) => emittedCaptions.push(text),
+    onWebSearch: async () => ({
+      status: "ok",
+      answer: "Kathmandu is 24°C and clear.",
+    }),
+  });
+
+  (service as unknown as { hasSentSetup: boolean }).hasSentSetup = true;
+  (service as unknown as { websocket: unknown }).websocket = {
+    readyState: 1,
+    bufferedAmount: 0,
+    send: (raw: string) => sentPayloads.push(JSON.parse(raw)),
+  };
+
+  const handle = (service as unknown as {
+    handleServerMessage: (data: unknown) => Promise<void>;
+  }).handleServerMessage.bind(service);
+
+  // Case 1: Short reply (< 4 normalized chars) after a tool call appends "[Searched Web: ...]" to lastAIResponse
+  await handle({
+    type: "toolCall",
+    functionCalls: [{ id: "ws-cap-1", name: "search_web", args: { query: "weather Kathmandu" } }],
+  });
+  await handle({ type: "outputTranscript", text: "24°" });
+  await handle({ type: "turnComplete" });
+
+  assert.equal(
+    emittedCaptions[emittedCaptions.length - 1],
+    "24°",
+    "turnComplete must emit spokenTranscript even when search_web populated lastAIResponse"
+  );
+
+  // Case 2: Pending non-speech opener followed by final spoken reply after a tool call
+  emittedCaptions.length = 0;
+  await handle({ type: "inputTranscript", text: "Tell me more" });
+  await handle({
+    type: "toolCall",
+    functionCalls: [{ id: "ws-cap-2", name: "search_web", args: { query: "Kathmandu tonight" } }],
+  });
+  await handle({ type: "outputTranscript", text: "No" });
+  await handle({ type: "turnComplete" });
+
+  assert.equal(
+    emittedCaptions[emittedCaptions.length - 1],
+    "No",
+    "turnComplete must flush pending short outputTranscript after tool call"
+  );
+});

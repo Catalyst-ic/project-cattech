@@ -9,11 +9,12 @@ import {
   type CattechPersonality,
   type MusicControlResult,
   type QueueControlResult,
+  type VideoContextResult,
   type VideoControlResult,
   type WebSearchSource
 } from './services/geminiLiveService';
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem, VideoChapter, VideoChatMessage } from './types';
-import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle, Globe, ExternalLink } from 'lucide-react';
+import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle, Globe, ExternalLink, MessageSquare } from 'lucide-react';
 import { analyzeVoiceBand, createVadState, downsampleBuffer, evaluateVoiceActivity, resetVadState } from './utils/audioUtils';
 import {
   createStreamingTimeStretcher,
@@ -332,7 +333,78 @@ const App: React.FC = () => {
     } catch {
       // Ignore storage errors
     }
+    if (!showCaptions) {
+      activeChatAssistantMsgIdRef.current = null;
+      activeVideoAssistantMsgIdRef.current = null;
+    }
   }, [showCaptions]);
+  const [showUserTranscription, setShowUserTranscription] = useState<boolean>(() => {
+    try {
+      localStorage.removeItem('cattech_show_transcription');
+      const saved = localStorage.getItem('cattech_show_user_transcription');
+      return saved === 'true';
+    } catch {
+      return false;
+    }
+  });
+  const showUserTranscriptionRef = useRef(showUserTranscription);
+  showUserTranscriptionRef.current = showUserTranscription;
+  useEffect(() => {
+    try {
+      localStorage.setItem('cattech_show_user_transcription', String(showUserTranscription));
+    } catch {
+      // Ignore storage errors
+    }
+    if (!showUserTranscription) {
+      if (liveUserTranscriptTimerRef.current) {
+        clearTimeout(liveUserTranscriptTimerRef.current);
+        liveUserTranscriptTimerRef.current = null;
+      }
+      setLiveUserTranscript('');
+      activeChatUserMsgIdRef.current = null;
+      activeVideoUserMsgIdRef.current = null;
+    }
+  }, [showUserTranscription]);
+  const [showTranscriptPanel, setShowTranscriptPanel] = useState(false);
+  useEffect(() => {
+    if (!showCaptions && !showUserTranscription) {
+      setShowTranscriptPanel(false);
+    }
+  }, [showCaptions, showUserTranscription]);
+  const [liveUserTranscript, setLiveUserTranscript] = useState('');
+  const liveUserTranscriptTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [chatTranscriptMessages, setChatTranscriptMessages] = useState<
+    Array<{ id: string; role: 'user' | 'assistant'; text: string; time: string }>
+  >([]);
+  const chatTranscriptIdSeqRef = useRef(0);
+  const activeChatUserMsgIdRef = useRef<string | null>(null);
+  const activeChatAssistantMsgIdRef = useRef<string | null>(null);
+  const chatTranscriptEndRef = useRef<HTMLDivElement | null>(null);
+  const scheduleLiveUserTranscriptClear = useCallback((delayMs = 4000) => {
+    if (liveUserTranscriptTimerRef.current) {
+      clearTimeout(liveUserTranscriptTimerRef.current);
+    }
+    liveUserTranscriptTimerRef.current = setTimeout(() => {
+      liveUserTranscriptTimerRef.current = null;
+      setLiveUserTranscript('');
+    }, delayMs);
+  }, []);
+  useEffect(() => {
+    if (showTranscriptPanel) {
+      chatTranscriptEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [chatTranscriptMessages, showTranscriptPanel]);
+  useEffect(() => {
+    return () => {
+      if (liveUserTranscriptTimerRef.current) {
+        clearTimeout(liveUserTranscriptTimerRef.current);
+        liveUserTranscriptTimerRef.current = null;
+      }
+    };
+  }, []);
+  const [videoCaptions, setVideoCaptions] = useState<boolean>(false);
+  const videoCaptionsRef = useRef(videoCaptions);
+  videoCaptionsRef.current = videoCaptions;
   const [showStatusOverlay, setShowStatusOverlay] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('cattech_show_status_overlay');
@@ -399,12 +471,17 @@ const App: React.FC = () => {
   const musicSearchEpochRef = useRef<number>(0);
   const musicPlaybackNonceRef = useRef<number>(0);
   const activeTrackMetaRef = useRef<{ queryKey: string; mode: 'original' | 'karaoke'; videoId?: string; title?: string; artist?: string } | null>(null);
+  const latestVideoTimeSecRef = useRef<number>(0);
   const latestVideoMetaRef = useRef<{
+    videoId?: string;
     title: string;
     channel: string;
     durationSec: number;
     description: string;
     chapters: VideoChapter[];
+    transcriptText?: string;
+    transcriptFetched?: boolean;
+    transcriptPromise?: Promise<string>;
   } | null>(null);
   const [videoChatMessages, setVideoChatMessages] = useState<VideoChatMessage[]>([]);
   const videoChatIdSeqRef = useRef(0);
@@ -603,6 +680,7 @@ const App: React.FC = () => {
   >([]);
   const heldSuppressedDurationSecRef = useRef<number>(0);
   const heldSuppressedCaptionRef = useRef<string>('');
+  const heldSuppressedCaptionAtRef = useRef<number>(0);
   const HELD_SUPPRESSED_MAX_SEC = 12;
   const playAudioBufferRef = useRef<(buffer: AudioBuffer) => void>(() => {});
   const applyReplayedModelTextRef = useRef<(cleanText: string) => void>(() => {});
@@ -704,6 +782,7 @@ const App: React.FC = () => {
       const wasSuppressed = suppressInterruptedTurnRef.current;
       const heldChunks = heldSuppressedChunksRef.current;
       const heldCaption = heldSuppressedCaptionRef.current;
+      const heldCaptionAt = heldSuppressedCaptionAtRef.current;
       const firstTranscriptAt = firstConfirmingTranscriptAtRef.current;
       const sawBoundary = sawServerBoundarySinceSuppressRef.current;
       const boundaryAt = options?.boundaryAt ?? lastServerBoundaryAtRef.current;
@@ -716,6 +795,7 @@ const App: React.FC = () => {
       heldSuppressedChunksRef.current = [];
       heldSuppressedDurationSecRef.current = 0;
       heldSuppressedCaptionRef.current = '';
+      heldSuppressedCaptionAtRef.current = 0;
 
       if (wasSuppressed) {
         console.log('[suppress]', 'cleared', reason);
@@ -735,6 +815,10 @@ const App: React.FC = () => {
         : firstTranscriptAt !== null
           ? heldChunks.filter(c => c.arrivedAt >= firstTranscriptAt)
           : heldChunks;
+      const canReplayHeldCaptionFromTranscript =
+        reason === 'turn_complete' &&
+        firstTranscriptAt !== null &&
+        heldCaptionAt >= firstTranscriptAt;
 
       if (
         toReplay.length > 0 &&
@@ -753,7 +837,7 @@ const App: React.FC = () => {
         if (heldCaption) {
           applyReplayedModelTextRef.current(heldCaption);
         }
-      } else if (!hasBoundary && heldCaption) {
+      } else if ((!hasBoundary || canReplayHeldCaptionFromTranscript) && heldCaption) {
         applyReplayedModelTextRef.current(heldCaption);
       }
     },
@@ -2040,7 +2124,7 @@ const App: React.FC = () => {
 
     const now = ctx.currentTime;
     const isStartOfResponse = audioSourcesRef.current.length === 0;
-    const BRIDGE_DURATION = 0.03; // Tiny audio buffer lead-in to avoid clicks
+    const BRIDGE_DURATION = 0.08; // Small jitter lead-in to avoid clicks and start-of-turn underrun stutters
     const MAX_GAP_TOLERANCE = 0.1; // 100ms tolerance to consider chunks consecutive
 
     if (isStartOfResponse) {
@@ -2216,25 +2300,27 @@ const App: React.FC = () => {
         pendingOutputBuffersRef.current.shift();
       }
       pendingOutputBuffersRef.current.push(buffer);
+      if (isResumingOutputRef.current) {
+        // A soft-interrupt resume is already in flight; queue silently until it resolves
+        return;
+      }
       recordAudioDrop('ctx suspended');
       setIsAudioBlocked(true);
 
-      if (!isResumingOutputRef.current) {
-        isResumingOutputRef.current = true;
-        void ctx.resume()
-          .then(() => {
-            isResumingOutputRef.current = false;
-            if (ctx.state === 'running') {
-              flushPendingOutputBuffers();
-            } else {
-              setIsAudioBlocked(true);
-            }
-          })
-          .catch(() => {
-            isResumingOutputRef.current = false;
+      isResumingOutputRef.current = true;
+      void ctx.resume()
+        .then(() => {
+          isResumingOutputRef.current = false;
+          if (ctx.state === 'running') {
+            flushPendingOutputBuffers();
+          } else {
             setIsAudioBlocked(true);
-          });
-      }
+          }
+        })
+        .catch(() => {
+          isResumingOutputRef.current = false;
+          setIsAudioBlocked(true);
+        });
       return;
     }
 
@@ -2427,6 +2513,7 @@ const App: React.FC = () => {
     liveAIResponseRef.current = '';
     setLiveAIResponse('');
     setTypedCount(0);
+    activeChatAssistantMsgIdRef.current = null;
     if (accentRestoreTimerRef.current) {
       clearTimeout(accentRestoreTimerRef.current);
       accentRestoreTimerRef.current = null;
@@ -2509,7 +2596,10 @@ const App: React.FC = () => {
   const resumeOutputCtxAfterPause = useCallback((onRunning?: () => void) => {
     const pendingSuspend = outputSuspendPromiseRef.current;
     const doResume = () => {
-      if (pendingInterruptRef.current) return;
+      if (pendingInterruptRef.current) {
+        isResumingOutputRef.current = false;
+        return;
+      }
       const outCtx = outputAudioContextRef.current;
       if (outCtx && outCtx.state !== 'running' && outCtx.state !== 'closed') {
         isResumingOutputRef.current = true;
@@ -2522,10 +2612,12 @@ const App: React.FC = () => {
             isResumingOutputRef.current = false;
           });
       } else {
+        isResumingOutputRef.current = false;
         onRunning?.();
       }
     };
     if (pendingSuspend) {
+      isResumingOutputRef.current = true;
       void pendingSuspend.finally(doResume);
     } else {
       doResume();
@@ -3005,6 +3097,7 @@ const App: React.FC = () => {
     musicActiveRef.current = true;
     musicMediaTypeRef.current = 'music';
     latestVideoMetaRef.current = null;
+    latestVideoTimeSecRef.current = 0;
     setVideoChatMessages([]);
     activeVideoUserMsgIdRef.current = null;
     activeVideoAssistantMsgIdRef.current = null;
@@ -3378,6 +3471,54 @@ const App: React.FC = () => {
     advanceQueue();
   }, [advanceQueue]);
 
+  const fetchVideoTranscriptText = useCallback(async (videoId: string): Promise<string> => {
+    if (!videoId) return '';
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 5000);
+    try {
+      const res = await fetch(`/api/video/transcript?videoId=${encodeURIComponent(videoId)}`, {
+        signal: controller.signal,
+      });
+      if (!res.ok) return '';
+      const data = await res.json().catch(() => null) as { transcriptText?: string } | null;
+      const text = typeof data?.transcriptText === 'string' ? data.transcriptText.trim() : '';
+      if (latestVideoMetaRef.current?.videoId === videoId) {
+        latestVideoMetaRef.current.transcriptText = text;
+        latestVideoMetaRef.current.transcriptFetched = true;
+      }
+      return text;
+    } catch {
+      return '';
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }, []);
+
+  const ensureActiveVideoTranscript = useCallback(async (maxWaitMs = 3500): Promise<string> => {
+    const meta = latestVideoMetaRef.current;
+    if (!meta) return '';
+    if (meta.transcriptFetched) {
+      return meta.transcriptText || '';
+    }
+    const videoId = meta.videoId || activeTrackMetaRef.current?.videoId;
+    if (!videoId) return '';
+    if (!meta.transcriptPromise) {
+      meta.transcriptPromise = fetchVideoTranscriptText(videoId).finally(() => {
+        if (latestVideoMetaRef.current?.videoId === videoId) {
+          latestVideoMetaRef.current.transcriptFetched = true;
+        }
+      });
+    }
+    try {
+      return await Promise.race([
+        meta.transcriptPromise,
+        new Promise<string>((resolve) => window.setTimeout(() => resolve(meta.transcriptText || ''), maxWaitMs)),
+      ]);
+    } catch {
+      return meta.transcriptText || '';
+    }
+  }, [fetchVideoTranscriptText]);
+
   const playYouTubeVideoFromQuery = useCallback(async (
     rawQuery: string,
     startOffset: number = 0,
@@ -3396,6 +3537,7 @@ const App: React.FC = () => {
     musicCurrentQueryRef.current = cleanQuery;
     activeTrackMetaRef.current = null;
     latestVideoMetaRef.current = null;
+    latestVideoTimeSecRef.current = Math.max(0, startOffset);
     setVideoChatMessages([]);
     activeVideoUserMsgIdRef.current = null;
     activeVideoAssistantMsgIdRef.current = null;
@@ -3502,12 +3644,16 @@ const App: React.FC = () => {
       title: video.title,
       artist: video.channel,
     };
+    latestVideoTimeSecRef.current = clampedStartOffset;
+    const transcriptPromise = fetchVideoTranscriptText(video.videoId);
     latestVideoMetaRef.current = {
+      videoId: video.videoId,
       title: video.title,
       channel: video.channel,
       durationSec: video.durationSec,
       description: video.description,
       chapters: video.chapters,
+      transcriptPromise,
     };
 
     setEmoState(prev => ({
@@ -3544,7 +3690,7 @@ const App: React.FC = () => {
       description: video.description.slice(0, 1200),
       chapters: video.chapters.slice(0, 16),
     };
-  }, [closeQueuePanel, resetFaceToNeutralForMusic, resetMusicDucking, resumeRestingFaceAfterMusic, stopAudioPlayback]);
+  }, [closeQueuePanel, fetchVideoTranscriptText, resetFaceToNeutralForMusic, resetMusicDucking, resumeRestingFaceAfterMusic, stopAudioPlayback]);
 
   const dismissMediaPicker = useCallback(() => {
     setMediaPickerState(prev => (prev.isOpen ? { ...prev, isOpen: false } : prev));
@@ -3585,12 +3731,15 @@ const App: React.FC = () => {
         title: candidate.title,
         artist: candidate.subtitle,
       };
+      latestVideoTimeSecRef.current = startOffset;
       latestVideoMetaRef.current = {
+        videoId: candidate.videoId,
         title: candidate.title,
         channel: candidate.subtitle,
         durationSec: candidate.durationSec || 0,
         description: candidate.description || '',
         chapters: candidate.chapters || [],
+        transcriptPromise: fetchVideoTranscriptText(candidate.videoId),
       };
       setEmoState(prev => ({
         ...prev,
@@ -3621,6 +3770,7 @@ const App: React.FC = () => {
       musicMediaTypeRef.current = 'music';
       musicModeRef.current = mode;
       latestVideoMetaRef.current = null;
+      latestVideoTimeSecRef.current = 0;
       activeTrackMetaRef.current = {
         queryKey: normalizeMusicQuery(query),
         mode,
@@ -3655,9 +3805,9 @@ const App: React.FC = () => {
         },
       }));
     }
-  }, [closeQueuePanel, resetFaceToNeutralForMusic, stopAudioPlayback]);
+  }, [closeQueuePanel, fetchVideoTranscriptText, resetFaceToNeutralForMusic, stopAudioPlayback]);
 
-  const handleAskAboutVideo = useCallback((question: string, currentTimeSec: number) => {
+  const handleAskAboutVideo = useCallback(async (question: string, currentTimeSec: number) => {
     const cleanQuestion = question.trim();
     if (!cleanQuestion) return;
 
@@ -3675,6 +3825,7 @@ const App: React.FC = () => {
       },
     ]);
 
+    const transcript = await ensureActiveVideoTranscript(3200);
     const meta = latestVideoMetaRef.current;
     const prompt = buildVideoContextPrompt({
       title: meta?.title || activeTrackMetaRef.current?.title || 'YouTube Video',
@@ -3683,17 +3834,19 @@ const App: React.FC = () => {
       currentTimeSec,
       description: meta?.description,
       chapters: meta?.chapters,
+      transcript,
       question: cleanQuestion,
     });
 
     geminiServiceRef.current?.sendText(prompt);
-  }, []);
+  }, [ensureActiveVideoTranscript]);
 
   const handleStopMusic = useCallback(() => {
     stopAudioPlayback();
     musicSearchEpochRef.current += 1;
     activeTrackMetaRef.current = null;
     latestVideoMetaRef.current = null;
+    latestVideoTimeSecRef.current = 0;
     musicQueueRef.current = [];
     musicHistoryRef.current = [];
     musicCurrentQueryRef.current = undefined;
@@ -4503,7 +4656,28 @@ const App: React.FC = () => {
             ) {
               lastConfirmedInterruptRef.current.transcript = trimmedTranscript;
             }
-            if (musicActiveRef.current && musicMediaTypeRef.current === 'video' && !videoFullscreenRef.current) {
+            if (showUserTranscriptionRef.current) {
+              if (liveUserTranscriptTimerRef.current) {
+                clearTimeout(liveUserTranscriptTimerRef.current);
+                liveUserTranscriptTimerRef.current = null;
+              }
+              setLiveUserTranscript(trimmedTranscript);
+              const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+              if (!activeChatUserMsgIdRef.current) {
+                const newMsgId = `chat-u-${++chatTranscriptIdSeqRef.current}`;
+                activeChatUserMsgIdRef.current = newMsgId;
+                setChatTranscriptMessages(prev => [
+                  ...prev.slice(-99),
+                  { id: newMsgId, role: 'user', text: trimmedTranscript, time: nowTime },
+                ]);
+              } else {
+                const targetId = activeChatUserMsgIdRef.current;
+                setChatTranscriptMessages(prev =>
+                  prev.map(msg => (msg.id === targetId ? { ...msg, text: trimmedTranscript } : msg))
+                );
+              }
+            }
+            if (showUserTranscriptionRef.current && musicActiveRef.current && musicMediaTypeRef.current === 'video' && !videoFullscreenRef.current) {
               if (!activeVideoUserMsgIdRef.current) {
                 const newUserMsgId = `vid-u-${++videoChatIdSeqRef.current}`;
                 activeVideoUserMsgIdRef.current = newUserMsgId;
@@ -4632,6 +4806,7 @@ const App: React.FC = () => {
               resetQuestionFace();
               setTypedCount(0);
               activeVideoAssistantMsgIdRef.current = null;
+              activeChatAssistantMsgIdRef.current = null;
             }
             if (!pendingInterruptRef.current) {
               pendingContinueAfterPlaybackRef.current = null;
@@ -4644,9 +4819,32 @@ const App: React.FC = () => {
                 checkNoAudibleAudioPlayed();
               }, 1500);
             }
+            if (!liveAIResponseRef.current && typedCountRef.current !== 0) {
+              setTypedCount(0);
+            }
             liveAIResponseRef.current = validText;
             setLiveAIResponse(validText);
-            if (musicActiveRef.current && musicMediaTypeRef.current === 'video' && !videoFullscreenRef.current) {
+            if (showUserTranscriptionRef.current) {
+              activeChatUserMsgIdRef.current = null;
+              scheduleLiveUserTranscriptClear(3500);
+            }
+            if (showCaptionsRef.current) {
+              const nowTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+              if (!activeChatAssistantMsgIdRef.current) {
+                const newMsgId = `chat-a-${++chatTranscriptIdSeqRef.current}`;
+                activeChatAssistantMsgIdRef.current = newMsgId;
+                setChatTranscriptMessages(prev => [
+                  ...prev.slice(-99),
+                  { id: newMsgId, role: 'assistant', text: validText, time: nowTime },
+                ]);
+              } else {
+                const targetId = activeChatAssistantMsgIdRef.current;
+                setChatTranscriptMessages(prev =>
+                  prev.map(msg => (msg.id === targetId ? { ...msg, text: validText } : msg))
+                );
+              }
+            }
+            if (showCaptionsRef.current && musicActiveRef.current && musicMediaTypeRef.current === 'video' && !videoFullscreenRef.current) {
               activeVideoUserMsgIdRef.current = null;
               if (!activeVideoAssistantMsgIdRef.current) {
                 const newAssistantMsgId = `vid-a-${++videoChatIdSeqRef.current}`;
@@ -4759,6 +4957,7 @@ const App: React.FC = () => {
             } else {
               if (isRealSpeechText) {
                 heldSuppressedCaptionRef.current = cleanText;
+                heldSuppressedCaptionAtRef.current = Date.now();
               }
               return;
             }
@@ -4767,6 +4966,16 @@ const App: React.FC = () => {
             liveAIResponseRef.current = '';
             setLiveAIResponse('');
             setTypedCount(0);
+            if (activeVideoAssistantMsgIdRef.current) {
+              const suppressedMsgId = activeVideoAssistantMsgIdRef.current;
+              activeVideoAssistantMsgIdRef.current = null;
+              setVideoChatMessages((prev) => prev.filter((msg) => msg.id !== suppressedMsgId));
+            }
+            if (activeChatAssistantMsgIdRef.current) {
+              const suppressedChatMsgId = activeChatAssistantMsgIdRef.current;
+              activeChatAssistantMsgIdRef.current = null;
+              setChatTranscriptMessages((prev) => prev.filter((msg) => msg.id !== suppressedChatMsgId));
+            }
             return;
           }
 
@@ -4923,6 +5132,9 @@ const App: React.FC = () => {
           }
           const prevTurnAlreadyCompleted = aiTurnCompletedRef.current;
           aiTurnCompletedRef.current = true;
+          activeChatUserMsgIdRef.current = null;
+          activeChatAssistantMsgIdRef.current = null;
+          scheduleLiveUserTranscriptClear(3500);
           flushPetTimeStretcher();
           modelCalledFaceInTurnRef.current = false;
           modelAffectTurnEpochRef.current += 1;
@@ -5012,6 +5224,7 @@ const App: React.FC = () => {
         onAppControl: ({ action, setting, enabled }) => {
           const buildStateSnapshot = (overrides?: Record<string, unknown>) => ({
             captions: showCaptionsRef.current,
+            video_captions: videoCaptionsRef.current,
             status_overlay: showStatusOverlayRef.current,
             settings_panel: showSettingsRef.current,
             camera_enabled: enableCameraRef.current,
@@ -5036,10 +5249,21 @@ const App: React.FC = () => {
             };
           }
 
+          const extraOverrides: Record<string, unknown> = {};
           switch (setting) {
             case 'captions':
               showCaptionsRef.current = enabled;
               setShowCaptions(enabled);
+              // Safety net: if user says "turn off captions" during active YouTube video, turn off YT captions too
+              if (!enabled && musicActiveRef.current && musicMediaTypeRef.current === 'video') {
+                videoCaptionsRef.current = false;
+                setVideoCaptions(false);
+                extraOverrides.video_captions = false;
+              }
+              break;
+            case 'video_captions':
+              videoCaptionsRef.current = enabled;
+              setVideoCaptions(enabled);
               break;
             case 'status_overlay':
               showStatusOverlayRef.current = enabled;
@@ -5088,7 +5312,7 @@ const App: React.FC = () => {
 
           return {
             status: 'ok',
-            state: buildStateSnapshot({ [setting]: enabled }),
+            state: buildStateSnapshot({ [setting]: enabled, ...extraOverrides }),
           };
         },
         onMusicControl: async (action, metadata) => {
@@ -5116,6 +5340,7 @@ const App: React.FC = () => {
             musicSearchEpochRef.current += 1;
             activeTrackMetaRef.current = null;
             latestVideoMetaRef.current = null;
+            latestVideoTimeSecRef.current = 0;
             musicActiveRef.current = false;
             musicMediaTypeRef.current = 'music';
             videoFullscreenRef.current = false;
@@ -5419,11 +5644,14 @@ const App: React.FC = () => {
           };
         },
         onWebSearch: async (args) => {
+          const controller = new AbortController();
+          const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
           try {
             const response = await fetch('/api/web/search', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify(args),
+              signal: controller.signal,
             });
             const data = await response.json().catch(() => ({} as Record<string, unknown>));
             if (!response.ok) {
@@ -5431,7 +5659,11 @@ const App: React.FC = () => {
                 typeof data?.error === 'string' && data.error.trim()
                   ? data.error.trim()
                   : `Web search failed (HTTP ${response.status}).`;
-              return { status: 'error', error: message };
+              return {
+                status: 'error',
+                error: message,
+                quotaExceeded: Boolean(data?.quotaExceeded || response.status === 429 || response.status === 403),
+              };
             }
             const safeSources: WebSearchSource[] = Array.isArray(data?.sources)
               ? data.sources
@@ -5463,11 +5695,20 @@ const App: React.FC = () => {
               cached: Boolean(data?.cached),
             };
           } catch (err) {
+            const isAbort = err instanceof DOMException && err.name === 'AbortError';
+            if (isAbort) {
+              return {
+                status: 'error',
+                error: 'Web search timed out. Please try again in a moment.',
+              };
+            }
             console.error('[App] Web search request failed:', err);
             return { status: 'error', error: 'Could not reach the web search service.' };
+          } finally {
+            window.clearTimeout(timeoutId);
           }
         },
-        onVideoControl: (fullscreen) => {
+        onVideoControl: async (fullscreen) => {
           videoFullscreenRef.current = fullscreen;
           setEmoState(prev => ({
             ...prev,
@@ -5475,6 +5716,40 @@ const App: React.FC = () => {
               ? { ...prev.musicState, isVideoFullscreen: fullscreen }
               : prev.musicState
           }));
+          if (!fullscreen && musicActiveRef.current && musicMediaTypeRef.current === 'video') {
+            const meta = latestVideoMetaRef.current;
+            const transcript = await ensureActiveVideoTranscript(2500);
+            return {
+              title: meta?.title || activeTrackMetaRef.current?.title || 'YouTube Video',
+              channel: meta?.channel || activeTrackMetaRef.current?.artist || '',
+              durationSec: meta?.durationSec || 0,
+              currentTimeSec: Math.max(0, Math.round(latestVideoTimeSecRef.current || 0)),
+              chapters: (meta?.chapters || []).slice(0, 16),
+              description: (meta?.description || '').slice(0, 1200),
+              transcript: transcript || undefined,
+              transcriptAvailable: Boolean(transcript),
+              videoCaptions: videoCaptionsRef.current,
+            };
+          }
+        },
+        onGetVideoContext: async (): Promise<VideoContextResult> => {
+          if (!musicActiveRef.current || musicMediaTypeRef.current !== 'video') {
+            return { status: 'no_active_video' };
+          }
+          const meta = latestVideoMetaRef.current;
+          const transcript = await ensureActiveVideoTranscript(4000);
+          return {
+            status: 'ok',
+            title: meta?.title || activeTrackMetaRef.current?.title || 'YouTube Video',
+            channel: meta?.channel || activeTrackMetaRef.current?.artist || '',
+            durationSec: meta?.durationSec || 0,
+            currentTimeSec: Math.max(0, Math.round(latestVideoTimeSecRef.current || 0)),
+            description: (meta?.description || '').slice(0, 1200),
+            chapters: (meta?.chapters || []).slice(0, 16),
+            transcript: transcript || undefined,
+            transcriptAvailable: Boolean(transcript),
+            videoCaptions: videoCaptionsRef.current,
+          };
         },
         onEdgeCheck: async (direction: string) => {
           const result = await edgeDetection.checkEdge(direction);
@@ -5728,9 +6003,19 @@ const App: React.FC = () => {
     musicMediaTypeRef.current = 'music';
     videoFullscreenRef.current = false;
     latestVideoMetaRef.current = null;
+    latestVideoTimeSecRef.current = 0;
     setVideoChatMessages([]);
     activeVideoUserMsgIdRef.current = null;
     activeVideoAssistantMsgIdRef.current = null;
+    if (liveUserTranscriptTimerRef.current) {
+      clearTimeout(liveUserTranscriptTimerRef.current);
+      liveUserTranscriptTimerRef.current = null;
+    }
+    setLiveUserTranscript('');
+    setChatTranscriptMessages([]);
+    setShowTranscriptPanel(false);
+    activeChatUserMsgIdRef.current = null;
+    activeChatAssistantMsgIdRef.current = null;
     resetMusicDucking();
     closeQueuePanel();
     musicModeRef.current = 'original';
@@ -5788,8 +6073,16 @@ const App: React.FC = () => {
         isListening={emoState.isListening}
         isMicMuted={isMicMuted}
         isQueueOpen={isQueueOpen}
+        videoCaptions={videoCaptions}
         videoMessages={videoChatMessages}
         onAskAboutVideo={handleAskAboutVideo}
+        onVideoTimeUpdate={(sec) => {
+          latestVideoTimeSecRef.current = sec;
+        }}
+        onToggleVideoCaptions={(enabled) => {
+          videoCaptionsRef.current = enabled;
+          setVideoCaptions(enabled);
+        }}
         onPlaybackError={handlePlaybackError}
         onTrackEnded={handleTrackEnded}
         onStop={handleStopMusic}
@@ -5905,6 +6198,22 @@ const App: React.FC = () => {
 
         {emoState.isConnected && (
           <>
+            {(showCaptions || showUserTranscription) && (
+              <button
+                type="button"
+                aria-label={showTranscriptPanel ? 'Hide live transcript' : 'Show live transcript'}
+                aria-pressed={showTranscriptPanel}
+                title="Live Transcript"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setShowTranscriptPanel(prev => !prev);
+                }}
+                className={`p-3 rounded-full transition-all duration-300 backdrop-blur-md border border-transparent hover:border-white/20 ${showTranscriptPanel ? 'bg-cyan-500/20 text-cyan-400 border-cyan-500/50' : 'bg-white/5 text-white/50 hover:bg-white/10'}`}
+              >
+                <MessageSquare size={24} />
+              </button>
+            )}
+
             <button
               onClick={(e) => {
                 e.stopPropagation();
@@ -5925,6 +6234,80 @@ const App: React.FC = () => {
           </>
         )}
       </div>
+
+      {emoState.isConnected && (showCaptions || showUserTranscription) && showTranscriptPanel && !showSettings && (
+        <aside
+          aria-label="Live chat transcript"
+          onClick={(e) => e.stopPropagation()}
+          className="fixed top-20 right-6 bottom-24 z-50 w-[min(92vw,340px)] flex flex-col rounded-2xl border border-white/10 bg-black/80 backdrop-blur-xl shadow-2xl overflow-hidden pointer-events-auto"
+        >
+          <div className="px-4 py-3 border-b border-white/10 flex items-center justify-between gap-2 shrink-0">
+            <div className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider text-cyan-300">
+              <MessageSquare size={14} />
+              <span>Live Transcript</span>
+            </div>
+            <div className="flex items-center gap-1">
+              {chatTranscriptMessages.length > 0 && (
+                <button
+                  type="button"
+                  aria-label="Clear transcript"
+                  title="Clear transcript"
+                  onClick={() => {
+                    setChatTranscriptMessages([]);
+                    setLiveUserTranscript('');
+                    activeChatUserMsgIdRef.current = null;
+                    activeChatAssistantMsgIdRef.current = null;
+                  }}
+                  className="p-1.5 rounded-lg text-white/40 hover:text-white/80 hover:bg-white/10 transition-colors"
+                >
+                  <Trash2 size={14} />
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Close transcript"
+                onClick={() => setShowTranscriptPanel(false)}
+                className="p-1.5 rounded-lg text-white/40 hover:text-white/80 hover:bg-white/10 transition-colors"
+              >
+                <X size={14} />
+              </button>
+            </div>
+          </div>
+          <div className="flex-1 min-h-0 overflow-y-auto custom-scrollbar px-3.5 py-3 flex flex-col gap-2.5">
+            {chatTranscriptMessages.length === 0 ? (
+              <p className="text-xs text-white/35 text-center my-auto px-4 leading-relaxed">
+                Cattech&apos;s replies and enabled live transcripts will appear here.
+              </p>
+            ) : (
+              chatTranscriptMessages.map((msg) => (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col gap-0.5 ${msg.role === 'user' ? 'items-end' : 'items-start'}`}
+                >
+                  <div className="flex items-center gap-1.5 px-1">
+                    <span className="text-[10px] font-medium text-white/45">
+                      {msg.role === 'user' ? 'You' : 'Cattech'}
+                    </span>
+                    <span className="text-[9px] font-mono text-white/25 tabular-nums">
+                      {msg.time}
+                    </span>
+                  </div>
+                  <div
+                    className={`max-w-[90%] rounded-xl px-3 py-2 text-xs leading-relaxed whitespace-pre-wrap select-text ${
+                      msg.role === 'user'
+                        ? 'bg-cyan-500/15 text-cyan-100 border border-cyan-400/25'
+                        : 'bg-violet-500/15 text-violet-100 border border-violet-400/25'
+                    }`}
+                  >
+                    {msg.text}
+                  </div>
+                </div>
+              ))
+            )}
+            <div ref={chatTranscriptEndRef} />
+          </div>
+        </aside>
+      )}
 
       {emoState.isConnected && demoAudioConfig.holdToTalkEnabled && !showSettings && (
         <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-50 pointer-events-auto">
@@ -5989,7 +6372,7 @@ const App: React.FC = () => {
                   ? emoState.musicState.isVideoFullscreen
                     ? 'top-16 z-50'
                     : 'bottom-[465px] sm:bottom-[245px] z-40'
-                  : 'bottom-8'
+                  : 'bottom-8 z-30'
               }`}
             >
               {isMicMuted ? (
@@ -6027,6 +6410,13 @@ const App: React.FC = () => {
                             </span>
                           )}
                         </>
+                      )}
+                      {showUserTranscription && liveUserTranscript && (
+                        <div className="mt-2.5 flex items-stretch justify-center max-w-[min(86vw,360px)] border-l-2 border-cyan-400/75 pl-2.5">
+                          <span className="text-left text-[11px] leading-relaxed text-cyan-200/90 font-medium tracking-wide">
+                            {liveUserTranscript}
+                          </span>
+                        </div>
                       )}
                       {showCaptions && liveAIResponse && (visibleCaption || isTypingCaption) && (
                         <div className="mt-3 flex items-stretch justify-center max-w-[min(86vw,360px)] border-l-2 border-violet-400 pl-2.5">
@@ -6430,8 +6820,8 @@ const App: React.FC = () => {
                 <div className="mt-4 border-t border-white/10 pt-4 space-y-3">
                   <label className="flex items-center justify-between cursor-pointer">
                     <div>
-                      <span className="text-xs text-white/70 font-medium block">Live Captions</span>
-                      <span className="text-[9px] text-white/30 block">Show spoken reply captions below Cattech&apos;s face</span>
+                      <span className="text-xs text-white/70 font-medium block">Cattech Reply Transcription</span>
+                      <span className="text-[9px] text-white/30 block">Show Cattech&apos;s spoken reply captions &amp; transcript log</span>
                     </div>
                     <div className="relative shrink-0 ml-3">
                       <input
@@ -6442,6 +6832,24 @@ const App: React.FC = () => {
                       />
                       <div className={`w-12 h-6 rounded-full transition-colors ${showCaptions ? 'bg-cyan-500' : 'bg-gray-600'}`}>
                         <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${showCaptions ? 'translate-x-6' : 'translate-x-0'}`} />
+                      </div>
+                    </div>
+                  </label>
+
+                  <label className="flex items-center justify-between cursor-pointer">
+                    <div>
+                      <span className="text-xs text-white/70 font-medium block">User Speech Transcription</span>
+                      <span className="text-[9px] text-white/30 block">Show your own live spoken speech transcript</span>
+                    </div>
+                    <div className="relative shrink-0 ml-3">
+                      <input
+                        type="checkbox"
+                        checked={showUserTranscription}
+                        onChange={(e) => setShowUserTranscription(e.target.checked)}
+                        className="sr-only"
+                      />
+                      <div className={`w-12 h-6 rounded-full transition-colors ${showUserTranscription ? 'bg-cyan-500' : 'bg-gray-600'}`}>
+                        <div className={`w-4 h-4 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${showUserTranscription ? 'translate-x-6' : 'translate-x-0'}`} />
                       </div>
                     </div>
                   </label>

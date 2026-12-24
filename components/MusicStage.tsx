@@ -42,6 +42,7 @@ interface YTPlayerOptions {
     rel?: 0 | 1;
     modestbranding?: 0 | 1;
     enablejsapi?: 0 | 1;
+    cc_load_policy?: 0 | 1;
     origin?: string;
     start?: number;
   };
@@ -65,6 +66,9 @@ interface YTPlayerInstance {
   mute?: () => void;
   unMute?: () => void;
   setPlaybackQuality?: (suggestedQuality: string) => void;
+  loadModule?: (moduleName: string) => void;
+  unloadModule?: (moduleName: string) => void;
+  getIframe?: () => HTMLIFrameElement | null;
   destroy: () => void;
 }
 
@@ -186,8 +190,11 @@ interface MusicStageProps {
   isListening?: boolean;
   isMicMuted?: boolean;
   isQueueOpen?: boolean;
+  videoCaptions?: boolean;
   videoMessages?: VideoChatMessage[];
   onAskAboutVideo?: (question: string, currentTimeSec: number) => void;
+  onVideoTimeUpdate?: (seconds: number) => void;
+  onToggleVideoCaptions?: (enabled: boolean) => void;
   onPlaybackError: () => void;
   onTrackEnded: () => void;
   onStop?: () => void;
@@ -213,8 +220,11 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   isListening = false,
   isMicMuted = false,
   isQueueOpen = false,
+  videoCaptions = false,
   videoMessages = [],
   onAskAboutVideo,
+  onVideoTimeUpdate,
+  onToggleVideoCaptions,
   onPlaybackError,
   onTrackEnded,
   onStop,
@@ -308,6 +318,13 @@ export const MusicStage: React.FC<MusicStageProps> = ({
   const onTrackEndedRef = useRef(onTrackEnded);
   onTrackEndedRef.current = onTrackEnded;
 
+  const onVideoTimeUpdateRef = useRef(onVideoTimeUpdate);
+  onVideoTimeUpdateRef.current = onVideoTimeUpdate;
+
+  const videoCaptionsEnabled = Boolean(videoCaptions);
+  const videoCaptionsRef = useRef(videoCaptionsEnabled);
+  videoCaptionsRef.current = videoCaptionsEnabled;
+
   const latestVideoIdRef = useRef(videoId);
   latestVideoIdRef.current = videoId;
 
@@ -328,6 +345,31 @@ export const MusicStage: React.FC<MusicStageProps> = ({
 
   const pendingPlaybackRequestRef = useRef<MusicPlaybackRequest | null>(null);
   const lastHandledPlaybackNonceRef = useRef<number>(0);
+
+  const applyPlayerCaptions = (player: YTPlayerInstance | null, enabled: boolean) => {
+    if (!player || !playerReadyRef.current) return;
+    try {
+      if (enabled) {
+        player.loadModule?.('captions');
+        player.loadModule?.('cc');
+      } else {
+        player.unloadModule?.('captions');
+        player.unloadModule?.('cc');
+      }
+    } catch {
+      // Ignore unsupported YouTube module calls
+    }
+    try {
+      const win = player.getIframe?.()?.contentWindow;
+      if (win) {
+        const func = enabled ? 'loadModule' : 'unloadModule';
+        win.postMessage(JSON.stringify({ event: 'command', func, args: ['captions'] }), '*');
+        win.postMessage(JSON.stringify({ event: 'command', func, args: ['cc'] }), '*');
+      }
+    } catch {
+      // Ignore postMessage errors
+    }
+  };
 
   const executePlaybackRequest = (player: YTPlayerInstance, req: MusicPlaybackRequest) => {
     try {
@@ -595,6 +637,9 @@ export const MusicStage: React.FC<MusicStageProps> = ({
           ...(isVideoFullscreenRef.current ? {} : { suggestedQuality: 'small' }),
         });
         applyCurrentDuckVolumeImmediate(player);
+        if (!videoCaptionsRef.current) {
+          applyPlayerCaptions(player, false);
+        }
         return true;
       } catch {
         // Fall through to recreate player if loadVideoById fails
@@ -651,6 +696,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
           rel: 0,
           modestbranding: 1,
           enablejsapi: 1,
+          cc_load_policy: videoCaptionsRef.current ? 1 : 0,
           ...(origin ? { origin } : {}),
           ...(activeStartOffset > 0 ? { start: Math.floor(activeStartOffset) } : {}),
         },
@@ -662,6 +708,14 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             safeReadBaseVolume(player);
             applyCurrentDuckVolumeImmediate(player);
             applyPreferredQuality(player);
+            applyPlayerCaptions(player, videoCaptionsRef.current);
+            if (!videoCaptionsRef.current) {
+              setTimeout(() => {
+                if (!isCancelledRef.current && playerRef.current === player && !videoCaptionsRef.current) {
+                  applyPlayerCaptions(player, false);
+                }
+              }, 350);
+            }
             const targetVideoId = latestVideoIdRef.current;
             const targetOffset = latestStartOffsetRef.current || 0;
 
@@ -683,6 +737,9 @@ export const MusicStage: React.FC<MusicStageProps> = ({
                 // Ignore loadVideoById error
               }
               applyCurrentDuckVolumeImmediate(player);
+              if (!videoCaptionsRef.current) {
+                applyPlayerCaptions(player, false);
+              }
               return;
             }
 
@@ -719,12 +776,16 @@ export const MusicStage: React.FC<MusicStageProps> = ({
             const endedState = window.YT?.PlayerState?.ENDED ?? YT_PLAYER_STATE.ENDED;
 
             if (event.data === playingState) {
+              const isFirstPlay = !hasPlayedCurrentRef.current;
               hasPlayedAnyRef.current = true;
               hasPlayedCurrentRef.current = true;
               setShowTapToPlay(false);
               setShowLoadingBadge(false);
               setPlaybackStatus('playing');
               applyPreferredQuality(player);
+              if (isFirstPlay || !videoCaptionsRef.current) {
+                applyPlayerCaptions(player, videoCaptionsRef.current);
+              }
               if (duckGainRef.current < 1) {
                 applyCurrentDuckVolumeImmediate(player);
               }
@@ -914,6 +975,12 @@ export const MusicStage: React.FC<MusicStageProps> = ({
     applyPreferredQuality(playerRef.current);
   }, [isActive, isVideoFullscreen]);
 
+  // Sync YouTube closed captions visibility with videoCaptions state
+  useEffect(() => {
+    if (!isActive || !playerRef.current || !playerReadyRef.current) return;
+    applyPlayerCaptions(playerRef.current, videoCaptionsEnabled);
+  }, [isActive, videoCaptionsEnabled]);
+
   // Teardown player when music mode exits
   useEffect(() => {
     if (!isActive) {
@@ -1014,6 +1081,9 @@ export const MusicStage: React.FC<MusicStageProps> = ({
         // Ignore loadVideoById error
       }
       applyCurrentDuckVolumeImmediate(playerRef.current);
+      if (!videoCaptionsRef.current) {
+        applyPlayerCaptions(playerRef.current, false);
+      }
     } else if (!playerRef.current && !isInitializingPlayerRef.current) {
       triedVideoIdsRef.current = new Set([videoId]);
       hasPlayedCurrentRef.current = false;
@@ -1102,6 +1172,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
         const dur = player.getDuration?.() ?? 0;
         if (Number.isFinite(cur) && cur >= 0) {
           setCurrentTimeSec(cur);
+          onVideoTimeUpdateRef.current?.(cur);
         }
         if (Number.isFinite(dur) && dur > 0) {
           setPlayerDurationSec(dur);
@@ -1645,7 +1716,7 @@ export const MusicStage: React.FC<MusicStageProps> = ({
               </span>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0 pr-24 sm:pr-28">
+            <div className="flex items-center gap-2 shrink-0 pr-40 sm:pr-44">
               <span className="text-xs text-white/55 whitespace-nowrap shrink-0 hidden md:inline mr-2">
                 {companionStatusLabel}
               </span>
@@ -1963,6 +2034,25 @@ export const MusicStage: React.FC<MusicStageProps> = ({
                     </button>
                   )}
 
+                  {isVideoMode && onToggleVideoCaptions && (
+                    <button
+                      type="button"
+                      aria-label={videoCaptionsEnabled ? 'Turn off video captions' : 'Turn on video captions'}
+                      aria-pressed={videoCaptionsEnabled}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        onToggleVideoCaptions(!videoCaptionsEnabled);
+                      }}
+                      className={`w-10 h-10 rounded-full border font-mono text-[11px] font-bold flex items-center justify-center transition-colors duration-150 cursor-pointer shrink-0 ${
+                        videoCaptionsEnabled
+                          ? 'bg-cyan-400/25 text-cyan-200 border-cyan-400/45 hover:bg-cyan-400/35'
+                          : 'bg-white/10 hover:bg-white/20 text-white/75 border-white/10'
+                      }`}
+                    >
+                      CC
+                    </button>
+                  )}
+
                   {!isVideoMode && hasQueue && (
                     <button
                       type="button"
@@ -2086,6 +2176,25 @@ export const MusicStage: React.FC<MusicStageProps> = ({
                         <span className="tabular-nums">+10s</span>
                         <RotateCw size={14} />
                       </button>
+
+                      {onToggleVideoCaptions && (
+                        <button
+                          type="button"
+                          aria-label={videoCaptionsEnabled ? 'Turn off video captions' : 'Turn on video captions'}
+                          aria-pressed={videoCaptionsEnabled}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onToggleVideoCaptions(!videoCaptionsEnabled);
+                          }}
+                          className={`h-10 px-3 rounded-lg border text-xs font-mono font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+                            videoCaptionsEnabled
+                              ? 'bg-cyan-400/20 text-cyan-200 border-cyan-400/40 hover:bg-cyan-400/30'
+                              : 'bg-white/[0.06] hover:bg-white/[0.12] text-white/70 hover:text-white border-white/10'
+                          }`}
+                        >
+                          CC
+                        </button>
+                      )}
                     </div>
 
                     {showLoadingBadge && (

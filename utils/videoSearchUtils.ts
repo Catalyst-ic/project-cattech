@@ -44,6 +44,7 @@ export interface VideoContextPromptInput {
   currentTimeSec?: number;
   description?: string;
   chapters?: VideoChapter[];
+  transcript?: string;
   question: string;
 }
 
@@ -224,7 +225,7 @@ export function buildVideoContextPrompt(input: VideoContextPromptInput): string 
       : "0:00";
 
   const lines: string[] = [
-    "[VIDEO COMPANION QUESTION — Answer concisely out loud using the video context below. If a detail is not in the metadata or description, say so clearly instead of guessing.]",
+    "[VIDEO COMPANION QUESTION — Answer concisely out loud using the video context below. If a detail is not in the metadata, description, or transcript, say so clearly instead of guessing.]",
     `Video Title: ${title}`,
   ];
 
@@ -244,6 +245,11 @@ export function buildVideoContextPrompt(input: VideoContextPromptInput): string 
   if (input.description && input.description.trim()) {
     const trimmedDesc = input.description.trim().replace(/\s+/g, " ").slice(0, 900);
     lines.push(`Description: ${trimmedDesc}`);
+  }
+
+  if (input.transcript && input.transcript.trim()) {
+    const trimmedTranscript = input.transcript.trim().replace(/\s+/g, " ").slice(0, 4500);
+    lines.push(`Video Captions/Transcript: ${trimmedTranscript}`);
   }
 
   lines.push(`User Question: ${cleanQuestion}`);

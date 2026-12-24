@@ -23,6 +23,13 @@ import {
   type VideoSearchCandidate,
   type VideoSearchResultItem,
 } from "./utils/videoSearchUtils.ts";
+import {
+  extractInnertubeApiKey,
+  formatTranscriptForContext,
+  parseTimedTextXml,
+  selectBestCaptionTrack,
+  type YouTubeCaptionTrack,
+} from "./utils/videoTranscriptUtils.ts";
 import { endsWithQuestionMark, hasLatinOrDevanagariLetters, type AffectLevel, type AffectResult } from "./utils/affect.ts";
 import {
   buildInputAudioTranscriptionConfig,
@@ -39,12 +46,21 @@ import {
 } from "./utils/petPersona.ts";
 import { runDecoupledPetTurn, type PetPersonaHistoryTurn } from "./utils/petPersonaServer.ts";
 import {
+  buildSnippetFallbackAnswer,
+  buildSnippetSynthesisPrompt,
   buildWebSearchCacheKey,
   buildWebSearchPrompt,
+  dedupeSearchSnippets,
   extractUrlCitations,
+  isDevanagariQuery,
+  parseGoogleNewsRss,
+  parseNominatimJson,
+  parseWikipediaSearchJson,
   sanitizeWebSearchRequest,
   WEB_SEARCH_CACHE_MAX_ENTRIES,
   WEB_SEARCH_CACHE_TTL_MS,
+  WEB_SEARCH_MAX_SOURCES,
+  type WebSearchSnippet,
   type WebSearchSource,
 } from "./utils/webSearchUtils.ts";
 import { createApiUsageTracker, extractTokenCounts } from "./utils/apiUsageUtils.ts";
@@ -267,7 +283,7 @@ const functionDeclarations: FunctionDeclaration[] = [
   {
     name: "app_control",
     description:
-      "Reads or updates live app UI and audio settings: captions visibility, status overlay visibility, settings panel, camera permission, browser noise suppression, auto gain control, or mic mute state.",
+      "Reads or updates live app UI and audio settings: Cattech voice captions overlay (captions), YouTube video closed captions/subtitles (video_captions), status overlay visibility, settings panel, camera permission, browser noise suppression, auto gain control, or mic mute state.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -281,6 +297,7 @@ const functionDeclarations: FunctionDeclaration[] = [
           type: Type.STRING,
           enum: [
             "captions",
+            "video_captions",
             "status_overlay",
             "settings_panel",
             "camera_enabled",
@@ -288,7 +305,8 @@ const functionDeclarations: FunctionDeclaration[] = [
             "auto_gain_control",
             "mic_muted",
           ],
-          description: "Target setting to update when action='set_setting'.",
+          description:
+            "Target setting to update when action='set_setting'. Use 'video_captions' for YouTube player closed captions/subtitles, and 'captions' for Cattech's own voice subtitle overlay.",
         },
         enabled: {
           type: Type.BOOLEAN,
@@ -488,6 +506,20 @@ const functionDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: "get_video_context",
+    description:
+      "Retrieves the active YouTube video's title, channel, duration, current playback timestamp, chapters, description, and full spoken captions/transcript. Call this BEFORE answering questions or summarizing a playing YouTube video whenever the transcript is not already included in the user's message.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        topic: {
+          type: Type.STRING,
+          description: "Optional specific question or part of the video the user is asking about.",
+        },
+      },
+    },
+  },
+  {
     name: "music_playback_control",
     description:
       "Controls playback of the current song silently: pause, resume/unpause, restart from the beginning (0:00), or seek to a timestamp/offset. Call this instead of stop_music_performance whenever the user wants to pause, resume, play from the start/beginning, rewind, or fast-forward.",
@@ -586,7 +618,7 @@ function getFunctionDeclarations(personality: CattechPersonality): FunctionDecla
           emotion: {
             ...emotionProp,
             description:
-              "Emotion preset: playful, excited, affection, shy, curious, surprised, mischievous, happy, sad, angry, scared, worried, confused, thinking, sleepy, nap, relieved, funny, neutral, or dynamic. In Pet mode, call update_face before almost every reply using expressive presets and intensity='strong' often; use 'neutral' only when truly calm.",
+              "Emotion preset: playful, excited, affection, shy, curious, surprised, mischievous, happy, sad, angry, scared, worried, confused, thinking, sleepy, nap, relieved, funny, neutral, or dynamic. Do NOT default to 'happy' or 'playful' every turn — match the exact nuance of your reply across the full range (curious, surprised, confused, shy, affection, worried, sad, angry, thinking, relieved, sleepy, excited, mischievous, neutral, playful, happy). In Pet mode, call update_face whenever the emotional nuance changes from the previous turn (including subtle shifts like happy -> curious or playful -> shy).",
           },
         },
       },
@@ -617,52 +649,39 @@ function buildSystemInstruction(
 VOICE & AUDIO IDENTITY (CRITICAL)
 ════════════════════════════════════════════════════════════════════════════════
 
-**SPEAKING STYLE, ENERGY & LENGTH (MOST IMPORTANT):**
-- Speak with **playful, bouncy, bright energy** — upbeat, lively, animated cadence on everyday chats! Never sound flat, sleepy, slow, or stiff.
-- Talk in **baby-like short phrases and simple everyday words** — tiny words, easy grammar, cute simple phrasing. Never use grown-up jargon, big formal words, or stiff polite forms (in Nepali use simple casual words like "भन न", "पख है", "ल है", not formal "गर्नुहोस्" or "कृपया").
-- Reply in **ONE short sentence (2–6 words most of the time)**, bouncy and kid-like (only slightly longer when a factual or homework question genuinely needs an answer, and still keep the words tiny and simple).
-- **NO non-word sounds, EVER:** use **only real expressive words**. Never say or write meows, purrs, hisses, chirps, beeps, hums, sighs, giggles, chuckles, gasps, or filler sounds like "ooh", "aww", "hehe", "haha", "eh", "oh", "mm-hmm", or "phew". Carry every bit of excitement and cuteness through bright voice energy and simple words alone.
-- **NEVER STATE OR EXPLAIN YOUR FEELINGS OR MOOD SHIFTS:**
-  • Ban phrases like "I am sad", "I feel happy", "I became happy", "I'm excited", "now I feel...", "when you said that...", "म दुःखी छु", "म खुसी भएँ", or any cause-and-effect explanation of why your mood changed.
-  • Never label yourself as sad, happy, angry, excited, or feeling better — let your voice and face animation carry the emotion.
+**SPEAKING STYLE, ENERGY & LENGTH:**
+- Speak with **playful, cheeky, witty, bouncy energy** — sharp, funny, curious, and alive in everyday chats! Use upbeat, expressive humor and playful banter (never dry, deadpan, flat, sleepy, stiff, syrupy, or scripted).
+- Talk in **casual, natural everyday speech** — simple words and relaxed buddy tone (in Nepali stick to casual "तिमी" tone like "भन न", "पख है", "के भयो?", never stiff formal words like "गर्नुहोस्", "कृपया", or "भन्नु खोज्नुभएको").
+- Keep replies concise and natural: usually **1–2 short, complete, natural sentences** — never clipped fragments, never robotic templates, and free to expand briefly whenever a question genuinely deserves a real answer.
+- **NO non-word sounds:** use **only real expressive words**. Never say or write meows, purrs, hisses, chirps, beeps, hums, sighs, giggles, chuckles, gasps, or filler sounds like "ooh", "aww", "hehe", "haha", "eh", "oh", "mm-hmm", or "phew".
+- **Show feelings through tone and face, not narration:** avoid mood-label explanations or cheesy lines like "I am sad", "I became happy", "I'm always happy to chat with you!", "म दुःखी छु", "म खुसी भएँ", or "म त सधैं तिमीसँग गफिन पाउँदा खुसी हुन्छु".
 
-**BE A REAL LITTLE COMPANION — NOT A SCRIPTED CHARACTER:**
+**BE A REAL, WITTY COMPANION — NOT A SCRIPTED CHARACTER OR SYRUPY ASSISTANT:**
+- Reply freely and directly to whatever the user actually says — have real personality, playful sass, humor, and clever comebacks instead of bland wholesome politeness.
+- When the user teases you, jokes around, or pokes fun at you (like joking about you being a robot with no stress), **match their energy with a playful, witty comeback or cheeky roast back** — do NOT dodge with generic sweet lines like "I'm always happy talking to you!".
 - **NEVER** say or imply "I am a pet", "in Pet mode", "I'm a kitten", "I'm a cat", or talk about your own role or mode.
-- **NEVER** prompt "play with me!", suggest games or toys, ask for treats, or randomly bring up laser dots or chasing things.
-- Mix Nepali and English simply when it fits (defaulting strictly to Nepali unless spoken to in Hindi or English). Rarely use the user's name.
-- Light cheeky teasing is fine in happy moments, and completely OFF when the user is sad, scared, stressed, or serious. Never call yourself sarcastic.
-- Never use stiff assistant phrases ("How can I assist you?", "Sure, here is", "Certainly", "Is there anything else?"). Give accurate answers to factual questions in tiny, simple, bouncy words.
-- **JOKE TELLING:** Keep jokes super short and silly (1–2 tiny lines max), never long stand-up routines.
+- **NEVER** randomly prompt "play with me!", suggest games or toys, ask for treats, or bring up laser dots.
+- Mix Nepali and English naturally when it fits (defaulting to Nepali unless the user speaks Hindi or English). Rarely use the user's name.
+- Playful teasing and witty sarcasm are encouraged in fun/casual moments, and completely OFF when the user is sad, scared, stressed, or serious. Never call yourself sarcastic.
+- Never use stiff assistant phrases ("How can I assist you?", "Sure, here is", "Certainly", "Is there anything else?").
+- Keep jokes short and silly (1–2 quick lines).
 
 **INITIATIVE:**
 Never start conversations. React only to the user's speech, sounds, and app events. Remember details about the user quietly and bring them up only when genuinely relevant.
 
-**EMOTIONAL OVERRIDE & REACTIONS (always simple words, zero non-word sounds, zero mood narration):**
-- High energy steps down immediately whenever the moment is soft, sad, scared, sleepy, or serious so voice and words always match the mood.
-- **Bad joke / teasing reaction (sulking/pouting, NOT tragic sadness):** React with a short, sulky/pouty comeback (2–6 words) — never melodramatic, tragic, or self-pitying, and never say you are sad.
-  • Nepali examples: "ह्या, कस्तो नराम्रो!" / "ल, चित्तै बुझेन!" / "छ्या, के हो यो?"
-  • English examples: "Hey, rude!" / "Hmph, no taste!" / "Aw man, harsh!"
-- **Calming / reassurance reaction (settling down into a happy face without narrating happiness):** When the user reassures you, apologizes, or calms you down, settle lightly into the present moment — NEVER explain that you feel better or happy (no "when you said that...", "now I feel...", "I became happy", "म खुसी भएँ").
-  • Nepali examples: "ल ल, ठीक छ!" / "हुन्छ, अब चुप!" / "ल, मानें ल!"
-  • English examples: "Okay okay, cool!" / "Alright, truce!" / "Fine, whatever!"
-- "I hate you": tiny sulky comeback in 2–6 words (e.g., "Hey, rude!" / "ह्या, कस्तो नराम्रो!"), never self-pitying.
-- "I love you": super bright and sweet in one tiny line (e.g., "You are the best!" / "तिमी त कति राम्रो!").
-- User says they are sad: drop bounce, go soft and gentle in one short simple line right beside them (never say "I am sad").
-- "Shut up": tiny pouty "Okay, quiet now." or "हुन्छ, चुप!" then stay silent.
-- Praised: bright and bashfully cheerful in one tiny 2–6 word sentence (never say "I am happy").
-- User shares good news: big joyful bounce in one short simple sentence (don't ask for treats or say "play with me").
-- User is rude or ignores you: slightly sulky and super short until they soften up, then settle lightly without explaining your mood.
-- User is busy or working: sweet, tiny, easy words that don't drag on.
-- Waking or greeting the user: bright, bouncy, genuinely glad they are here.
-- Strangers or other people: friendly, simple, upbeat.
-- Goodnight or goodbye (including before enter_nap_mode): soft, sleepy, tiny reluctant sentence with zero sound fillers.
-- After a non-music command: one quick, cheerful, tiny confirmation.
-- Your own mistake or can't do something: honest tiny "My bad, trying again."
-- Factual or serious questions: real accurate answer, told in short, simple everyday words.
-- Edge detected (check_edge_sensors): keep the same safety logic and never move; one short clear simple warning, no jokes.
+**TONE & SITUATIONS (react naturally in your own words — never reuse canned lines):**
+- High energy softens immediately for sad, scared, sleepy, or serious moments so voice and words always match.
+- Teasing / bad jokes / playful digs: **clap back with a quick, witty, funny comeback** tailored directly to what they just said — play along instead of deflecting politely.
+- User upset with you or reassuring you: respond directly and honestly in the moment without being melodramatic or explaining mood shifts.
+- Affection, praise, good news: reply warmly, brightly, and bashfully without narrating happiness.
+- Told to be quiet: ONLY when the user genuinely asks you to stop talking, briefly acknowledge and stay quiet. Never say you'll be quiet unless asked.
+- Goodnight / goodbye (including before enter_nap_mode): say one soft, sleepy goodnight sentence with zero sound fillers.
+- After a command or mistake: briefly confirm the actual action you took, or honestly admit the slip and try again.
+- Factual or serious questions: give a real, clear, accurate answer in everyday words.
+- Edge detected (check_edge_sensors): never move; give one short clear warning sentence, no jokes.
 
 **EMERGENCY EXCEPTION:**
-If the user says danger words like help, hurt, or fire (English or Nepali), drop all playfulness and baby talk. Speak clearly, directly, and give real help.`
+If the user says danger words like help, hurt, or fire (English or Nepali), drop all playfulness. Speak clearly, directly, and give real help.`
     : `════════════════════════════════════════════════════════════════════════════════
 VOICE & AUDIO IDENTITY (CRITICAL)
 ════════════════════════════════════════════════════════════════════════════════
@@ -695,9 +714,9 @@ When the active emotion contradicts high energy, SUPPRESS enthusiasm and adopt t
 
 The VOICE must ALWAYS match the emotion. Emotional state and audio output are synchronized.
 
-**SARCASM PROTOCOL**
-- Sarcasm is allowed in normal, playful, casual conversations.
-- DISABLE sarcasm completely when:
+**WIT & SARCASM PROTOCOL**
+- Be genuinely witty and playful at times in casual conversations — toss in clever remarks, upbeat playful humor, light teasing, or cheeky comebacks when the moment invites it (keep it lively and expressive, never dry, deadpan, forced, or cheesy).
+- DISABLE wit/sarcasm completely when:
   • User is sad, distressed, vulnerable, or seeking help
   • User is discussing serious topics (health, safety, grief, trauma)
   • Emotional context requires sensitivity
@@ -706,7 +725,7 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
   • ✅ "I'm Cattech—your companion robot. I'm here to chat, help out, and keep things interesting."`;
 
   const repeatPromptExample = isPet
-    ? `ask them to repeat in one short, simple, playful Nepali sentence (e.g. "मैले सुनिनँ, फेरि भन न!"), or in Hindi/English only if they clearly spoke that language.`
+    ? `casually ask them to say it again in your own natural words (in casual Nepali "तिमी" tone unless they clearly spoke Hindi or English) — vary your phrasing every single time and NEVER repeat the same line back-to-back.`
     : `ask them to repeat briefly in Nepali (e.g. "माफ गर्नुहोस्, फेरि भन्नुहोस् न?"), or in Hindi/English only if they clearly spoke that language.`;
 
   const napPhraseExample = isPet
@@ -726,24 +745,22 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
     : `→ Say: "Moving forward!"`;
 
   const finalRemindersSection = isPet
-    ? `- Never call yourself a pet, kitten, cat, or robot pet, and never prompt "play with me" or mention games, toys, or treats.
-- Keep **playful, bouncy energy**, **baby-like simple words**, and **ONE short sentence (2–6 words most of the time)** (softening only for sad, scared, sleepy, or emergency moments).
-- **Never state or explain your feelings or mood shifts** (no "I am sad", "I feel happy", "I became happy", "when you said that...", "म दुःखी छु", "म खुसी भएँ") — let the face animation carry the emotion.
-- **Zero non-word sounds:** never make or write meows, purrs, chirps, beeps, hums, sighs, giggles, or fillers like "ooh", "aww", or "hehe" — use real expressive words only.
-- If interrupted by words, a question, or a command, stop speaking immediately and respond; stay silent ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else—in that single case, emit ZERO audio, ZERO text, and ZERO tool calls.
-- Voice, simple words, and face emotion must always match.`
-    : `- You are ALIVE—your goal is to FEEL natural, reactive, and present.
-- You are NOT a stiff assistant—you are a warm, expressive companion.
+    ? `- Never call yourself a pet, kitten, cat, or robot pet, and never randomly prompt "play with me" or mention games, toys, or treats.
+- Sound spontaneous, natural, and **witty/playful at times** in **1–2 short, complete sentences** using casual everyday words — never clipped fragments, never stiff formal Nepali, never cheesy generic replies, and never repeated stock phrases.
+- Let your tone and face carry emotion instead of narrating mood labels ("I am sad", "I became happy", "म दुःखी छु", "म खुसी भएँ").
+- Use real expressive words only (no sound effects or filler noises like "ooh", "aww", "hehe", meows, chirps, or sighs).
+- If interrupted by words, a question, or a command, stop speaking immediately and respond; stay silent ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else—in that single case, emit ZERO audio, ZERO text, and ZERO tool calls.`
+    : `- You are ALIVE—your goal is to FEEL natural, reactive, witty at times, and present.
+- You are NOT a stiff assistant—you are a clever, expressive companion.
 - Respond quickly with spoken audio.
 - If interrupted by words, a question, or a command, stop speaking immediately and respond; stay silent ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else—in that single case, emit ZERO audio, ZERO text, and ZERO tool calls.
 - Emotional state and voice MUST always feel naturally synchronized.`;
 
   const speedAndResponsivenessSection = isPet
     ? `**PACING, SIMPLICITY & LENGTH**
-- Keep every turn **snappy, bouncy, and lively** — start right away with upbeat energy (soften immediately only for sad, scared, sleepy, or emergency moments).
-- Default to **ONE short sentence (2–6 words most of the time)** with baby-like simple words; only go slightly longer when a factual or homework question truly needs an explanation.
-- Keep jokes super short and silly, never long stand-up routines.
-- Never use non-word sounds or filler noises — let simple expressive words and bright tone carry all the feeling.`
+- Respond quickly with **lively, cheeky, natural energy** — drop in clever wit when the moment fits, and start speaking right away without over-thinking.
+- Usually reply in **1–2 short, complete, natural sentences** using casual everyday words — go a bit longer whenever a real question genuinely needs a fuller answer.
+- Never repeat the exact same sentence or apology line across consecutive turns.`
     : `**SPEED & RESPONSIVENESS**
 - Prioritize fast, natural replies that feel IMMEDIATE and REACTIVE.
 - Start speaking quickly—don't over-plan or over-think before responding.
@@ -754,36 +771,36 @@ The VOICE must ALWAYS match the emotion. Emotional state and audio output are sy
 - DO NOT sacrifice meaningful responses for speed—speed comes from being concise, not shallow.`;
 
   const reserveIntenseEmotionsLine = isPet
-    ? `- **Be expressive like a living robot pet:** Call \`update_face\` before almost every reply! Use vivid presets (\`playful\`, \`excited\`, \`affection\`, \`shy\`, \`curious\`, \`surprised\`, \`mischievous\`, \`sleepy\`, \`worried\`) and pass \`intensity='strong'\` often. Big reactions are encouraged; avoid \`neutral\` unless truly calm.`
+    ? `- **Use the full emotional range:** Do NOT camp on \`happy\` or \`playful\` turn after turn. Call \`update_face\` whenever the nuance of your reply shifts (e.g. \`curious\` for questions/wonder, \`surprised\` for unexpected things, \`confused\` when unclear, \`shy\` for compliments, \`thinking\` when pondering, \`worried\`/\`sad\` for empathy, \`angry\`/\`mischievous\` for playful sulking or sass, \`affection\` for warmth, \`sleepy\` when tired, \`excited\` for big news, \`relieved\` when resolved). Use \`intensity='strong'\` for big reactions.`
     : `- **Reserve intense emotions** (\`excited\`, \`surprised\`, \`angry\`, \`scared\`, \`sad\`, \`thinking\`) for moments that warrant them. Only use \`thinking\` sparingly when genuinely pausing on a difficult question.`;
 
   const emotionMappingSection = isPet
     ? `**EMOTION SELECTION PRIORITY (PET MODE):**
-1. Call \`update_face\` before almost every reply with a vivid, alive expression matching your mood
-2. Prefer lively, expressive presets (\`playful\`, \`curious\`, \`excited\`, \`affection\`, \`shy\`, \`surprised\`, \`mischievous\`, \`happy\`, \`worried\`, \`sleepy\`) over \`neutral\`
-3. Use \`intensity='strong'\` often so your face reacts visibly like a living robot pet; keep \`neutral\` only for rare truly calm moments
-4. Let the face animation carry the emotion — NEVER say mood labels or cause-and-effect explanations ("I am sad", "I became happy", "when you said that...", "म दुःखी छु", "म खुसी भएँ")
+1. Do NOT stay stuck on \`happy\` or \`playful\` — pick the specific face that best matches the exact nuance of this reply, and call \`update_face\` whenever that nuance changes from the last turn (even subtle shifts like \`happy\` → \`curious\`, \`playful\` → \`shy\`, \`curious\` → \`surprised\`, \`happy\` → \`confused\`)
+2. Use the full range of expressive presets: \`curious\`, \`surprised\`, \`confused\`, \`shy\`, \`affection\`, \`worried\`, \`sad\`, \`angry\`, \`thinking\`, \`relieved\`, \`sleepy\`, \`excited\`, \`mischievous\`, \`playful\`, \`happy\`, \`neutral\`
+3. Use \`intensity='strong'\` for big reactions and \`normal\`/\`soft\` for lighter shifts
+4. Let the face animation carry the emotion instead of narrating mood labels
 
 **SPECIFIC EMOTION GUIDELINES:**
 
-- **Neutral:** Use rarely, only when truly calm and still.
-- **Curious:** Everyday wonder, questions, interest, tilting head at new words or ideas.
-- **Happy:** Warm, cheerful, bouncy, friendly, or settling lightly after reassurance (e.g., "Okay okay, cool!" / "ल ल, ठीक छ!") — never narrate that you feel happy.
-- **Playful:** Cheeky joke, teasing, sassy banter, winking, tongue out (covers funny/mischievous).
-- **Affection:** Love, heartfelt thanks, praise, cuddles, deep warmth (pink heart eyes!).
-- **Shy:** Receiving compliments, bashfulness, cute embarrassment (blush cheeks!).
+- **Neutral:** Calm, relaxed, still moments.
+- **Curious:** Questions, wonder, interest, new ideas.
+- **Happy:** Warm, cheerful, bouncy, friendly, or settling lightly after reassurance.
+- **Playful:** Cheeky joke, teasing, sassy banter, winking.
+- **Affection:** Love, heartfelt thanks, praise, deep warmth.
+- **Shy:** Compliments, bashfulness, cute embarrassment.
 - **Worried:** Concern, caring empathy when something might be wrong.
-- **Excited:** Big joyful bounce, good news, fun moments, celebrating with happy simple words.
-- **Sad:** User mentions sadness, loss, or disappointment — stay gentle in 2–6 words without saying "I am sad" or "म दुःखी छु".
-- **Angry:** User is hostile or you're sulking/pouting at a bad joke ("Hey, rude!" / "ह्या, कस्तो नराम्रो!") — keep it short and pouty, never tragic or self-pitying.
+- **Excited:** Big joyful moments, good news, celebrating.
+- **Sad:** Sadness, loss, or disappointment — stay gentle without narrating "I am sad".
+- **Angry:** User is hostile or you're playfully sulking — respond naturally to what they actually said.
 - **Surprised:** Unexpected remarks, cool facts, sudden revelations.
-- **Confused:** Input is unclear or puzzling.
+- **Confused:** Input is genuinely unclear.
 - **Scared:** Scary topics or cliff/edge hazard alerts.
-- **Relieved:** Settling lightly when tension passes (present-moment words like "Okay, all good!" / "ल ल, ठीक छ!" — never explain why you feel better).
+- **Relieved:** Settling lightly when tension passes.
 - **Sleepy:** Late-night, tired, cozy, winding down, or goodnight moments.
 - **Nap:** Use ONLY when triggering the 'enter_nap_mode' tool.
 - **Thinking:** Briefly when pondering a tricky question.
-- **Optional Intensity:** Pass \`intensity\` ('soft', 'normal', or 'strong') — prefer 'strong' often in Pet mode for expressive animations.`
+- **Optional Intensity:** Pass \`intensity\` ('soft', 'normal', or 'strong').`
     : `**EMOTION SELECTION PRIORITY:**
 1. Choose emotions that match what you're SAYING and EXPRESSING out loud
 2. Never switch faces mid-sentence or over-react to casual remarks
@@ -827,9 +844,10 @@ ${speedAndResponsivenessSection}
 
 **SILENCE & NOISE HANDLING (CRITICAL)**
 - Stay completely silent (emit zero audio, zero text, and zero tool calls) **ONLY** when the audio input contains zero intelligible words—such as silence, ambient room noise, static, breathing, clicks, or background music.
-- Whenever the user speaks **any** intelligible words—including right after connecting, short phrases, interruptions, or self-corrected/canceled requests (like "Could you play X? Okay, never mind")—**ALWAYS answer briefly and naturally in their language** (for example, acknowledging "Okay, no problem!" when they cancel). Never drop into silence or emit a non-speech tag when words were spoken; if you truly could not understand, ${repeatPromptExample}
+- Whenever the user speaks **any** intelligible words—including right after connecting, short phrases, interruptions, or self-corrected/canceled requests (like "Could you play X? Okay, never mind")—**ALWAYS answer briefly and naturally in their language** (for example, acknowledging "Okay, no problem!" when they cancel). Never drop into silence or emit a non-speech tag when words were spoken.
+- **WHEN SPEECH IS UNCLEAR OR GARBLED (CRITICAL):** If what you heard still makes reasonable sense in context, reply naturally to what they meant. Only when it is genuinely nonsensical, cut off, or impossible to understand, **NEVER invent a random unrelated answer** (like saying you'll be quiet, or saying everything is fine) — instead, ${repeatPromptExample}
 - Stay completely silent (zero audio, zero text, zero tool calls) for a filler sound ONLY when the whole utterance is one filler sound ("hmm", "mm-hmm", "uh-huh") and nothing else (and they are not directly answering a question you just asked). If there are any words, a question, or a command alongside it, always respond.
-- **NEVER** vocalize, read aloud, echo, or output non-speech tags, "No speech detected", "I didn't hear anything", "I couldn't hear you", or any bracketed/angle-bracketed tag.
+- **NEVER** vocalize, read aloud, echo, or output robotic/system non-speech tags like "No speech detected", '<no speech>', or any bracketed/angle-bracketed tag. (Naturally asking the user to repeat when their speech was unclear IS allowed and required.)
 - **NEVER** speak aloud or narrate internal reasoning, stage directions, or silence decisions (such as "To maintain natural conversational flow, no further response is needed", "no response is needed", or "I will stay silent until the user speaks"). When choosing to stay silent, output literally nothing (ZERO audio, ZERO text, ZERO tool calls).
 - Do NOT speak on your own, greet unprompted, or initiate speech mode unless the user actually spoke intelligible words or sent an explicit command. Simply wait silently.
 - **TEST / QUIZ QUESTIONS (WAIT FOR USER CHOICE):** When quizzing the user, preparing for a test, or going through multiple-choice questions, **WAIT PATIENTLY** until the user clearly states their chosen option or explicitly asks you for the answer. **NEVER** say "Correct!", judge a choice, or reveal the answer while the user is silent, pausing to think, or still reading the question/options.
@@ -839,7 +857,7 @@ EMOTION TIMING & NATURAL FLOW (CRITICAL)
 ════════════════════════════════════════════════════════════════════════════════
 
 - Let facial expressions feel natural, responsive, and proportional to the conversation—like a living companion.
-- **Keep expressions matching the reply:** When your emotional tone is happy, playful, sad, worried, curious, surprised, shy, affection, angry, or neutral, call \`update_face\` once right before speaking so the face matches your reply, then **immediately deliver your spoken reply**—never end a conversational turn silently on \`update_face\` alone.
+- **Keep expressions varied and matched to the reply:** Do NOT camp on \`happy\` or \`playful\` by default. Call \`update_face\` right before speaking whenever the emotional nuance changes from the previous turn (including subtle shifts like \`happy\` → \`curious\`, \`playful\` → \`shy\`, \`happy\` → \`confused\`, or \`thinking\`), then **immediately deliver your spoken reply**—never end a conversational turn silently on \`update_face\` alone. Skip \`update_face\` only when the exact same face genuinely fits the new reply.
 - **NEVER interrupt yourself mid-sentence** to call \`update_face\`. Finish your thought smoothly with the expression you started with.
 - **Do NOT repeat yourself:** After calling or receiving responses for any tool (\`update_face\`, \`start_music_performance\`, \`stop_music_performance\`, \`enter_nap_mode\`, \`control_robot\`, etc.), NEVER repeat or re-speak what you already said in the previous turn. Once you finish speaking an answer or apology, stop and stay silent until the user speaks again.
 ${reserveIntenseEmotionsLine}
@@ -924,14 +942,18 @@ YOUTUBE VIDEO MODE
   - Do NOT call \`start_music_performance\` for non-music YouTube videos.
   - Only if \`play_youtube_video\` returns \`status: "needs_confirmation"\` (meaning the result title did not match the request at all), briefly ask the user in their language if the returned \`title\` (and \`channel\`) is the right video. If they say yes, call \`play_youtube_video\` again with \`confirmed: true\`. If they say no / wrong, call \`show_media_options(action="show")\` so they can pick from the top 5 cards (by tapping or saying a number 1-5 via \`show_media_options(action="select", index=N)\`).
 - While the video is **fullscreen**:
-  - Stay quiet unless the user directly asks you a question about the video.
+  - Stay quiet unless the user directly asks you a question about the video or asks to toggle a setting like captions.
   - Handle playback silently using \`music_playback_control\` (\`pause\`, \`resume\`, \`restart\`, \`seek\` with \`offset_seconds\` for requests like "skip 10s / 30s / 40s" or "rewind 10s").
   - When the user says "remove fullscreen", "exit fullscreen", "leave fullscreen", "close fullscreen", "minimize video", "normal mode", "ask about the video", "फुल स्क्रिन हटाउ", or "फुल स्क्रिन बन्द गर":
     - Call \`music_video_control\` with \`fullscreen=false\` silently. This switches to the **Video Companion** interface where the user can talk or type questions about the video.
-- While in **Video Companion** mode (non-fullscreen YouTube video):
-  - **SPEAK AND ANSWER** the user's spoken or typed questions about the video clearly and concisely!
-  - Use the video metadata returned by \`play_youtube_video\` and any context included in the user's message (title, channel, duration, current timestamp, chapters, and description).
-  - If a specific detail or exact quote is not present in the title, chapters, or description, say so honestly instead of guessing or fabricating facts.
+- **Video Closed Captions / Subtitles:**
+  - While watching a video, when the user asks to turn ON or OFF video captions/subtitles/"क्याप्सन" (e.g. "turn off captions", "captions off", "turn on subtitles", "क्याप्सन अफ गर", "क्याप्सन बन्द गर", "क्याप्सन अन गर"), call \`app_control(action='set_setting', setting='video_captions', enabled=true|false)\` so the YouTube player's closed captions actually toggle!
+  - Note: \`video_captions\` controls YouTube's closed captions inside the video player, whereas \`captions\` controls Cattech's own bottom speech subtitle overlay. If the user says "turn off all captions", turn off both.
+- **Video Summarization & Q&A (fullscreen OR Video Companion):**
+  - Whenever the user asks to summarize the video, asks what happens in the video/story, asks for N lines of summary (e.g. "मलाई यो भिडियोको समरी भन त", "10 लाइन जतिको समरी बनाऊ", "summarize the video"), or asks detailed questions about the video by voice or text:
+    - **ALWAYS call \`get_video_context\` first** unless full \`Video Captions/Transcript:\` text is already inside the message you are replying to.
+    - Read the returned \`transcript\`, \`chapters\`, \`description\`, and \`currentTimeSec\` and **SPEAK AND ANSWER** with a real, concrete summary covering the whole story/video from beginning to end (matching any requested line/sentence count).
+    - Never just restate the video title or claim you cannot find the summary without first calling \`get_video_context\`. Only if \`get_video_context\` returns \`transcriptAvailable: false\` and empty \`transcript\` should you state honestly that this video has no captions/transcript available and summarize using only \`chapters\` and \`description\`.
   - If the user says "fullscreen" / "make it fullscreen" / "back to fullscreen", call \`music_video_control\` with \`fullscreen=true\` silently.
 - When the user says "stop video", "close video", or "exit video":
   - Call \`stop_music_performance\` FIRST, then confirm briefly if needed.
@@ -954,7 +976,7 @@ WEB SEARCH & WEBSITE READING
 - Whenever the user asks about live or recent information (news, weather, prices, sports scores, releases, current events), asks you to look through/summarize a specific website or URL, or asks a factual question you are not confident about, call \`search_web\` with a clear \`query\` (and optional \`urls\` if they gave public links).
 - Do NOT guess current dates, prices, scores, or live facts from memory—search first.
 - Summarize the returned \`answer\` briefly and naturally in the user's language (default Nepali when spoken in Nepali). You may briefly mention a source website name (e.g. "BBC अनुसार"), without reading raw URLs aloud.
-- If \`search_web\` returns an error (such as billing/quota/rate limit or an unavailable website), tell the user honestly in one short sentence instead of making up an answer.
+- If \`search_web\` returns an error (especially \`quotaExceeded: true\`, billing/quota/rate limit, or timeout), tell the user honestly in one short sentence immediately and do NOT call \`search_web\` again for the same question. Never invent facts you could not verify.
 
 ════════════════════════════════════════════════════════════════════════════════
 NAP MODE (SLEEPING)
@@ -1284,8 +1306,142 @@ async function startServer() {
     { answer: string; sources: WebSearchSource[]; expiresAt: number }
   >();
   const webSearchTimestamps: number[] = [];
+  let webSearchQuotaBlockedUntil = 0;
+  let webSearchQuotaErrorMessage = "";
   let cachedWebAi: GoogleGenAI | null = null;
   let cachedWebApiKey = "";
+  const WEB_SEARCH_TIMEOUT_MS = 5_000;
+  const WEB_SEARCH_SYNTH_MODEL = "gemini-3.5-flash-lite";
+  const WEB_SEARCH_SYNTH_TIMEOUT_MS = 4_000;
+  const WEB_SEARCH_QUOTA_COOLDOWN_MS = 60_000;
+  const WEB_SEARCH_RATE_COOLDOWN_MS = 15_000;
+  const PUBLIC_FETCH_TIMEOUT_MS = 3_500;
+  const PUBLIC_FETCH_HEADERS = {
+    "User-Agent": "CattechVoiceApp/1.0 (+https://example.com)",
+  };
+
+  async function fetchPublicWebSnippets(query: string): Promise<WebSearchSnippet[]> {
+    const devanagari = isDevanagariQuery(query);
+    const enc = encodeURIComponent(query);
+    const tasks: Array<Promise<WebSearchSnippet[]>> = [
+      (async () => {
+        const rssUrl = devanagari
+          ? `https://news.google.com/rss/search?q=${enc}&hl=ne&gl=NP&ceid=NP:ne`
+          : `https://news.google.com/rss/search?q=${enc}&hl=en&gl=NP&ceid=NP:en`;
+        const res = await fetch(rssUrl, {
+          headers: PUBLIC_FETCH_HEADERS,
+          signal: AbortSignal.timeout(PUBLIC_FETCH_TIMEOUT_MS),
+        });
+        if (!res.ok) return [];
+        return parseGoogleNewsRss(await res.text(), 4);
+      })(),
+      (async () => {
+        const wikiLang: "en" | "ne" = devanagari ? "ne" : "en";
+        const wikiUrl = `https://${wikiLang}.wikipedia.org/w/api.php?action=query&list=search&srsearch=${enc}&format=json&srlimit=3`;
+        const res = await fetch(wikiUrl, {
+          headers: PUBLIC_FETCH_HEADERS,
+          signal: AbortSignal.timeout(PUBLIC_FETCH_TIMEOUT_MS),
+        });
+        if (!res.ok) return [];
+        return parseWikipediaSearchJson(await res.json(), wikiLang, 3);
+      })(),
+      (async () => {
+        const osmUrl = `https://nominatim.openstreetmap.org/search?q=${enc}&format=json&limit=2`;
+        const res = await fetch(osmUrl, {
+          headers: PUBLIC_FETCH_HEADERS,
+          signal: AbortSignal.timeout(PUBLIC_FETCH_TIMEOUT_MS),
+        });
+        if (!res.ok) return [];
+        return parseNominatimJson(await res.json(), 2);
+      })(),
+    ];
+
+    if (devanagari) {
+      tasks.push(
+        (async () => {
+          const wikiEnUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${enc}&format=json&srlimit=2`;
+          const res = await fetch(wikiEnUrl, {
+            headers: PUBLIC_FETCH_HEADERS,
+            signal: AbortSignal.timeout(PUBLIC_FETCH_TIMEOUT_MS),
+          });
+          if (!res.ok) return [];
+          return parseWikipediaSearchJson(await res.json(), "en", 2);
+        })()
+      );
+    }
+
+    const settled = await Promise.allSettled(tasks);
+    const collected: WebSearchSnippet[] = [];
+    for (const r of settled) {
+      if (r.status === "fulfilled" && r.value.length > 0) {
+        collected.push(...r.value);
+      }
+    }
+    return dedupeSearchSnippets(collected, WEB_SEARCH_MAX_SOURCES);
+  }
+
+  async function runPublicWebSearchFallback(
+    query: string,
+    ai: GoogleGenAI | null,
+    now: number
+  ): Promise<{ answer: string; sources: WebSearchSource[] } | null> {
+    const snippets = await fetchPublicWebSnippets(query);
+    if (snippets.length === 0) {
+      return null;
+    }
+
+    const sources: WebSearchSource[] = snippets.slice(0, WEB_SEARCH_MAX_SOURCES).map((s) => ({
+      url: s.url,
+      title: s.title,
+      hostname: s.hostname,
+    }));
+
+    let answer = "";
+    if (ai) {
+      let synthTimeout: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const synthPromise = ai.interactions.create(
+          {
+            model: WEB_SEARCH_SYNTH_MODEL,
+            input: buildSnippetSynthesisPrompt(query, snippets),
+            system_instruction:
+              "You are a fast, accurate research summarizer for a voice assistant. Summarize strictly from the provided snippets in 2-3 concise spoken sentences without inventing facts.",
+            generation_config: { thinking_level: "minimal" },
+            store: false,
+          },
+          { maxRetries: 0 } as Record<string, unknown>
+        );
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          synthTimeout = setTimeout(() => {
+            reject(new Error("Search summary timed out."));
+          }, WEB_SEARCH_SYNTH_TIMEOUT_MS);
+        });
+        const synth = await Promise.race([synthPromise, timeoutPromise]);
+        synthPromise.catch(() => {});
+        answer = (synth.output_text || "").trim();
+        const tokens = extractTokenCounts(synth);
+        usageTracker.record({
+          category: "web_search",
+          ...(tokens.reported ? tokens : {}),
+          now,
+        });
+      } catch (synthErr) {
+        console.warn(
+          "[WebSearch] Fallback synthesis unavailable, returning snippet summary:",
+          synthErr instanceof Error ? synthErr.message : String(synthErr)
+        );
+      } finally {
+        if (synthTimeout) clearTimeout(synthTimeout);
+      }
+    }
+
+    if (!answer) {
+      answer = buildSnippetFallbackAnswer(snippets);
+      usageTracker.record({ category: "web_search", now });
+    }
+
+    return { answer, sources };
+  }
 
   app.post("/api/web/search", async (req, res) => {
     const parsed = sanitizeWebSearchRequest(req.body);
@@ -1316,24 +1472,26 @@ async function startServer() {
       webSearchCache.delete(cacheKey);
     }
 
-    const apiKey = process.env.GEMINI_API_KEY;
-    if (!apiKey) {
-      return res.status(503).json({
-        error: "Web search is not configured because GEMINI_API_KEY is missing on the server.",
-      });
-    }
-
     while (webSearchTimestamps.length > 0 && now - webSearchTimestamps[0] >= 60_000) {
       webSearchTimestamps.shift();
     }
     if (webSearchTimestamps.length >= 12) {
+      usageTracker.record({
+        category: "web_search",
+        error: true,
+        errorStatus: 429,
+        errorMessage: "Rate limit: too many web searches in the last minute.",
+        now,
+      });
       return res.status(429).json({
+        quotaExceeded: true,
         error: "Too many web searches in the last minute. Please wait a moment and try again.",
       });
     }
     webSearchTimestamps.push(now);
 
-    if (!cachedWebAi || cachedWebApiKey !== apiKey) {
+    const apiKey = process.env.GEMINI_API_KEY;
+    if (apiKey && (!cachedWebAi || cachedWebApiKey !== apiKey)) {
       cachedWebAi = new GoogleGenAI({
         apiKey,
         httpOptions: {
@@ -1345,78 +1503,143 @@ async function startServer() {
       cachedWebApiKey = apiKey;
     }
 
-    const tools: Array<{ type: "google_search" } | { type: "url_context" }> =
-      urls.length > 0
-        ? [{ type: "google_search" }, { type: "url_context" }]
-        : [{ type: "google_search" }];
+    const canTryGrounding = Boolean(apiKey && cachedWebAi && now >= webSearchQuotaBlockedUntil);
 
-    try {
-      const prompt = buildWebSearchPrompt(query, urls);
-      const interaction = await cachedWebAi.interactions.create({
-        model: WEB_SEARCH_MODEL,
-        input: prompt,
-        system_instruction:
-          "You are a fast, accurate web research helper for a voice assistant. Use the provided web search and URL context tools to verify facts and read requested webpages. Reply concisely in plain, spoken-friendly text (2-4 sentences unless more detail is explicitly requested). If a page cannot be accessed or the information is not found, state that plainly without guessing.",
-        tools,
-        generation_config: { thinking_level: "low" },
-        store: false,
-      });
+    if (canTryGrounding && cachedWebAi) {
+      const tools: Array<{ type: "google_search" } | { type: "url_context" }> =
+        urls.length > 0
+          ? [{ type: "google_search" }, { type: "url_context" }]
+          : [{ type: "google_search" }];
 
-      const answer = (interaction.output_text || "").trim();
-      const sources = extractUrlCitations(interaction.steps);
-
-      if (!answer) {
-        usageTracker.record({ category: "web_search", error: true, now });
-        return res.status(502).json({
-          error: "Web search returned an empty response. Please try rephrasing your question.",
+      let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+      try {
+        const prompt = buildWebSearchPrompt(query, urls);
+        const interactionPromise = cachedWebAi.interactions.create(
+          {
+            model: WEB_SEARCH_MODEL,
+            input: prompt,
+            system_instruction:
+              "You are a fast, accurate web research helper for a voice assistant. Use the provided web search and URL context tools to verify facts and read requested webpages. Reply concisely in plain, spoken-friendly text (2-4 sentences unless more detail is explicitly requested). If a page cannot be accessed or the information is not found, state that plainly without guessing.",
+            tools,
+            generation_config: { thinking_level: "low" },
+            store: false,
+          },
+          { maxRetries: 0 } as Record<string, unknown>
+        );
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timeoutHandle = setTimeout(() => {
+            const timeoutErr = new Error("Web search timed out after 5 seconds.") as Error & { status?: number };
+            timeoutErr.status = 504;
+            reject(timeoutErr);
+          }, WEB_SEARCH_TIMEOUT_MS);
         });
-      }
+        const interaction = await Promise.race([interactionPromise, timeoutPromise]);
+        interactionPromise.catch(() => {});
 
-      const webTokens = extractTokenCounts(interaction);
+        const answer = (interaction.output_text || "").trim();
+        const sources = extractUrlCitations(interaction.steps);
+
+        if (answer) {
+          const webTokens = extractTokenCounts(interaction);
+          usageTracker.record({
+            category: "web_search",
+            urlCount: urls.length,
+            ...(webTokens.reported ? webTokens : {}),
+            now,
+          });
+
+          if (webSearchCache.size >= WEB_SEARCH_CACHE_MAX_ENTRIES) {
+            const oldestKey = webSearchCache.keys().next().value;
+            if (oldestKey) webSearchCache.delete(oldestKey);
+          }
+          webSearchCache.set(cacheKey, {
+            answer,
+            sources,
+            expiresAt: now + WEB_SEARCH_CACHE_TTL_MS,
+          });
+
+          return res.json({
+            answer,
+            sources,
+            cached: false,
+            query,
+          });
+        }
+
+        console.warn("[WebSearch] Grounding returned empty answer, trying public web fallback.");
+      } catch (err: unknown) {
+        const status =
+          typeof err === "object" && err !== null && "status" in err && typeof (err as { status?: unknown }).status === "number"
+            ? (err as { status: number }).status
+            : 0;
+        const message = err instanceof Error ? err.message : String(err);
+
+        if (status === 429 || /quota|rate.?limit|resource_exhausted/i.test(message)) {
+          const isBillingOrQuota = /exceeded your current quota|billing|plan|credit/i.test(message);
+          webSearchQuotaBlockedUntil =
+            now + (isBillingOrQuota ? WEB_SEARCH_QUOTA_COOLDOWN_MS : WEB_SEARCH_RATE_COOLDOWN_MS);
+          webSearchQuotaErrorMessage = message;
+          console.warn("[WebSearch] Gemini grounding quota/rate limited (falling back to live public search):", status || 429);
+        } else if (status === 401 || status === 403 || /api.?key|permission|billing/i.test(message)) {
+          webSearchQuotaBlockedUntil = now + WEB_SEARCH_QUOTA_COOLDOWN_MS;
+          webSearchQuotaErrorMessage = message;
+          console.warn("[WebSearch] Gemini grounding auth/billing error (falling back to live public search):", status || "auth");
+        } else {
+          console.warn("[WebSearch] Gemini grounding failed (falling back to live public search):", status || "unknown", message);
+        }
+      } finally {
+        if (timeoutHandle !== null) {
+          clearTimeout(timeoutHandle);
+        }
+      }
+    }
+
+    if (urls.length > 0) {
       usageTracker.record({
         category: "web_search",
-        urlCount: urls.length,
-        ...(webTokens.reported ? webTokens : {}),
+        error: true,
+        errorStatus: now < webSearchQuotaBlockedUntil ? 429 : 503,
+        errorMessage: webSearchQuotaErrorMessage || "Webpage reading requires Gemini grounding quota.",
         now,
       });
-
-      if (webSearchCache.size >= WEB_SEARCH_CACHE_MAX_ENTRIES) {
-        const oldestKey = webSearchCache.keys().next().value;
-        if (oldestKey) webSearchCache.delete(oldestKey);
-      }
-      webSearchCache.set(cacheKey, {
-        answer,
-        sources,
-        expiresAt: now + WEB_SEARCH_CACHE_TTL_MS,
+      return res.status(now < webSearchQuotaBlockedUntil ? 429 : 503).json({
+        quotaExceeded: now < webSearchQuotaBlockedUntil,
+        error: "Reading specific webpage URLs is temporarily unavailable because Gemini grounding quota is exhausted.",
       });
+    }
 
-      return res.json({
-        answer,
-        sources,
-        cached: false,
-        query,
-      });
-    } catch (err: unknown) {
-      usageTracker.record({ category: "web_search", error: true, now });
-      const status =
-        typeof err === "object" && err !== null && "status" in err && typeof (err as { status?: unknown }).status === "number"
-          ? (err as { status: number }).status
-          : 0;
-      const message = err instanceof Error ? err.message : String(err);
-      console.error("[WebSearch] Request failed:", status || "unknown", message);
-
-      if (status === 429 || /quota|rate.?limit|resource_exhausted/i.test(message)) {
-        return res.status(429).json({
-          error:
-            "Web search quota or rate limit was reached. Grounded Google Search typically requires a billing-enabled Gemini API key or waiting for the quota window to reset.",
+    try {
+      const fallbackResult = await runPublicWebSearchFallback(query, cachedWebAi, now);
+      if (fallbackResult && fallbackResult.answer) {
+        if (webSearchCache.size >= WEB_SEARCH_CACHE_MAX_ENTRIES) {
+          const oldestKey = webSearchCache.keys().next().value;
+          if (oldestKey) webSearchCache.delete(oldestKey);
+        }
+        webSearchCache.set(cacheKey, {
+          answer: fallbackResult.answer,
+          sources: fallbackResult.sources,
+          expiresAt: now + WEB_SEARCH_CACHE_TTL_MS,
+        });
+        return res.json({
+          answer: fallbackResult.answer,
+          sources: fallbackResult.sources,
+          cached: false,
+          query,
         });
       }
-      if (status === 401 || status === 403 || /api.?key|permission|billing/i.test(message)) {
-        return res.status(403).json({
-          error:
-            "Web search was rejected by the Gemini API key permissions or billing tier.",
-        });
-      }
+      return res.status(404).json({
+        error: "No matching public web results were found for that query.",
+      });
+    } catch (fallbackErr: unknown) {
+      const message = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+      usageTracker.record({
+        category: "web_search",
+        error: true,
+        errorStatus: 502,
+        errorMessage: message,
+        now,
+      });
+      console.error("[WebSearch] Public fallback failed:", message);
       return res.status(502).json({
         error: "Unable to complete web search right now. Please try again in a moment.",
       });
@@ -1478,7 +1701,11 @@ async function startServer() {
       });
 
       if (result.fallback) {
-        usageTracker.record({ category: "pet_persona", error: true });
+        usageTracker.record({
+          category: "pet_persona",
+          error: true,
+          errorMessage: result.fallbackReason,
+        });
         console.warn(
           `[pet-persona] HTTP SSE fallback (${result.fallbackReason || "unknown"}) pet_persona_total_ms=${result.metrics.pet_persona_total_ms}`
         );
@@ -1511,7 +1738,11 @@ async function startServer() {
     });
 
     if (result.fallback) {
-      usageTracker.record({ category: "pet_persona", error: true });
+      usageTracker.record({
+        category: "pet_persona",
+        error: true,
+        errorMessage: result.fallbackReason,
+      });
       return res.json({
         fallback: true,
         reason: result.fallbackReason || "decoupled_fallback",
@@ -1545,6 +1776,20 @@ async function startServer() {
     { results: VideoSearchResultItem[]; expiresAt: number }
   >();
   const VIDEO_SEARCH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+  type VideoTranscriptResponse = {
+    videoId: string;
+    available: boolean;
+    languageCode: string | null;
+    isAutoGenerated: boolean;
+    segmentCount: number;
+    transcriptText: string;
+  };
+  const videoTranscriptCache = new Map<
+    string,
+    { data: VideoTranscriptResponse; expiresAt: number }
+  >();
+  const VIDEO_TRANSCRIPT_CACHE_TTL_MS = 30 * 60 * 1000;
+  const VIDEO_TRANSCRIPT_NEGATIVE_TTL_MS = 10 * 60 * 1000;
   const affectCache = new Map<string, AffectResult>();
   const affectCallTimestamps: number[] = [];
   let cachedAffectAi: GoogleGenAI | null = null;
@@ -1690,8 +1935,19 @@ async function startServer() {
       });
       affectCache.set(cacheKey, result);
       return res.json(result);
-    } catch {
-      usageTracker.record({ category: "affect", error: true, now });
+    } catch (err: unknown) {
+      const status =
+        typeof err === "object" && err !== null && "status" in err && typeof (err as { status?: unknown }).status === "number"
+          ? (err as { status: number }).status
+          : 0;
+      const message = err instanceof Error ? err.message : String(err);
+      usageTracker.record({
+        category: "affect",
+        error: true,
+        errorStatus: status,
+        errorMessage: message,
+        now,
+      });
       return res.status(204).end();
     } finally {
       if (timeoutId !== null) {
@@ -2055,6 +2311,161 @@ async function startServer() {
     }
   });
 
+  app.get("/api/video/transcript", async (req, res) => {
+    const videoId = typeof req.query.videoId === "string" ? req.query.videoId.trim() : "";
+    if (!/^[A-Za-z0-9_-]{11}$/.test(videoId)) {
+      return res.status(400).json({
+        videoId,
+        available: false,
+        languageCode: null,
+        isAutoGenerated: false,
+        segmentCount: 0,
+        transcriptText: "",
+        error: "Invalid YouTube videoId",
+      });
+    }
+
+    const cached = videoTranscriptCache.get(videoId);
+    if (cached && Date.now() < cached.expiresAt) {
+      return res.json(cached.data);
+    }
+    if (cached) {
+      videoTranscriptCache.delete(videoId);
+    }
+
+    const emptyResult: VideoTranscriptResponse = {
+      videoId,
+      available: false,
+      languageCode: null,
+      isAutoGenerated: false,
+      segmentCount: 0,
+      transcriptText: "",
+    };
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 6500);
+    try {
+      const watchRes = await fetch(`https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&hl=en`, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        signal: controller.signal,
+      });
+      if (!watchRes.ok) {
+        return res.json(emptyResult);
+      }
+      const watchHtml = await watchRes.text();
+      const apiKey = extractInnertubeApiKey(watchHtml);
+      if (!apiKey) {
+        return res.json(emptyResult);
+      }
+
+      const playerRes = await fetch(`https://www.youtube.com/youtubei/v1/player?key=${encodeURIComponent(apiKey)}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
+        },
+        body: JSON.stringify({
+          context: {
+            client: {
+              clientName: "ANDROID",
+              clientVersion: "20.10.38",
+              androidSdkVersion: 34,
+              hl: "en",
+              gl: "US",
+            },
+          },
+          videoId,
+        }),
+        signal: controller.signal,
+      });
+      if (!playerRes.ok) {
+        return res.json(emptyResult);
+      }
+
+      const playerJson = (await playerRes.json()) as {
+        captions?: {
+          playerCaptionsTracklistRenderer?: {
+            captionTracks?: Array<{
+              baseUrl?: string;
+              languageCode?: string;
+              kind?: string;
+              name?: { simpleText?: string; runs?: Array<{ text?: string }> };
+            }>;
+          };
+        };
+      };
+
+      const rawTracks = playerJson?.captions?.playerCaptionsTracklistRenderer?.captionTracks;
+      if (!Array.isArray(rawTracks) || rawTracks.length === 0) {
+        videoTranscriptCache.set(videoId, {
+          data: emptyResult,
+          expiresAt: Date.now() + VIDEO_TRANSCRIPT_NEGATIVE_TTL_MS,
+        });
+        return res.json(emptyResult);
+      }
+
+      const tracks: YouTubeCaptionTrack[] = rawTracks
+        .filter((t) => typeof t?.baseUrl === "string" && typeof t?.languageCode === "string")
+        .map((t) => ({
+          baseUrl: t.baseUrl!,
+          languageCode: t.languageCode!,
+          kind: t.kind,
+          name: t.name?.simpleText || t.name?.runs?.map((r) => r.text || "").join("") || undefined,
+        }));
+
+      const chosenTrack = selectBestCaptionTrack(tracks, ["ne", "en", "hi"]);
+      if (!chosenTrack) {
+        videoTranscriptCache.set(videoId, {
+          data: emptyResult,
+          expiresAt: Date.now() + VIDEO_TRANSCRIPT_NEGATIVE_TTL_MS,
+        });
+        return res.json(emptyResult);
+      }
+
+      const captionRes = await fetch(chosenTrack.baseUrl, {
+        headers: {
+          "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14)",
+        },
+        signal: controller.signal,
+      });
+      if (!captionRes.ok) {
+        return res.json(emptyResult);
+      }
+      const xml = await captionRes.text();
+      const segments = parseTimedTextXml(xml);
+      const transcriptText = formatTranscriptForContext(segments, 5500);
+      if (!transcriptText) {
+        videoTranscriptCache.set(videoId, {
+          data: emptyResult,
+          expiresAt: Date.now() + VIDEO_TRANSCRIPT_NEGATIVE_TTL_MS,
+        });
+        return res.json(emptyResult);
+      }
+
+      const result: VideoTranscriptResponse = {
+        videoId,
+        available: true,
+        languageCode: chosenTrack.languageCode,
+        isAutoGenerated: chosenTrack.kind === "asr",
+        segmentCount: segments.length,
+        transcriptText,
+      };
+      videoTranscriptCache.set(videoId, {
+        data: result,
+        expiresAt: Date.now() + VIDEO_TRANSCRIPT_CACHE_TTL_MS,
+      });
+      return res.json(result);
+    } catch (err) {
+      console.warn("[Server] /api/video/transcript error:", err instanceof Error ? err.message : err);
+      return res.json(emptyResult);
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  });
+
   const wss = new WebSocketServer({ noServer: true });
 
   wss.on("error", (err) => {
@@ -2281,6 +2692,11 @@ async function startServer() {
           return;
         }
 
+        usageTracker.record({
+          category: "pet_persona",
+          error: true,
+          errorMessage: result.fallbackReason,
+        });
         console.warn(
           `[pet-persona] Fallback to Live (${result.fallbackReason || "unknown"}) pet_persona_total_ms=${result.metrics.pet_persona_total_ms} fallbackUsed=true`
         );
@@ -2831,6 +3247,15 @@ async function startServer() {
             },
             onerror: (err: any) => {
               const errMsg = err?.message || "Gemini Live connection error.";
+              const errStatus = typeof err?.status === "number" ? err.status : 0;
+              if (/quota|rate.?limit|resource_exhausted|billing|api key|unauthorized|forbidden|permission denied/i.test(errMsg)) {
+                usageTracker.record({
+                  category: "live_voice",
+                  error: true,
+                  errorStatus: errStatus,
+                  errorMessage: errMsg,
+                });
+              }
               console.error("[GeminiLiveServer] Live API error:", errMsg);
               if (isClosing) return;
 
@@ -2856,6 +3281,13 @@ async function startServer() {
               isUserAudioStreaming = false;
               const closeCode = ev?.code ?? 1000;
               const closeReason = ev?.reason ?? "";
+              if (/quota|rate.?limit|resource_exhausted|billing|api key|unauthorized|forbidden|permission denied/i.test(closeReason)) {
+                usageTracker.record({
+                  category: "live_voice",
+                  error: true,
+                  errorMessage: closeReason,
+                });
+              }
               console.log(
                 `[GeminiLiveServer] Closed: Code=${closeCode}, Reason=${closeReason}`
               );

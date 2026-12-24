@@ -344,12 +344,12 @@ if(stbyPhase=='none'&&!fl){
     if(idleStage=='yawnWait'&&idleElapsed<IDLE_NAP_MS){
       if(emo!='neutral'&&!sTw){go('neutral',1)}
       else if(!spk&&!thkT&&!fl&&emo=='neutral'&&!sTw&&!cTw&&!yw){
-        idleStage='yawned';yw={t0:now};ywNext=idleElapsed+10000+Math.random()*14000;
+        idleStage='yawned';yw={t0:now};ywNext=idleElapsed+5500+Math.random()*5500;
       }
     }else if(idleStage=='yawned'&&ywNext>0&&idleElapsed>=ywNext&&idleElapsed<IDLE_NAP_MS-1500){
       if(!yw&&!ywCanc&&!spk&&!thkT&&emo=='neutral'){
         yw={t0:now};
-        ywNext=idleElapsed+10000+Math.random()*14000;
+        ywNext=idleElapsed+5500+Math.random()*5500;
       }
     }
   }

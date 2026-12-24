@@ -267,3 +267,183 @@ export function buildWebSearchPrompt(query: string, urls: string[]): string {
     urlList,
   ].join("\n");
 }
+
+export interface WebSearchSnippet {
+  title: string;
+  url: string;
+  hostname: string;
+  snippet: string;
+  origin: "google_news" | "wikipedia" | "openstreetmap";
+}
+
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&#(\d+);/g, (_, num) => {
+      const code = Number(num);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => {
+      const code = parseInt(hex, 16);
+      return Number.isFinite(code) ? String.fromCodePoint(code) : "";
+    });
+}
+
+function stripTagsAndNormalize(input: string): string {
+  return decodeHtmlEntities(input)
+    .replace(/<[^>]+>/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export function isDevanagariQuery(query: string): boolean {
+  return /[\u0900-\u097F]/.test(query);
+}
+
+export function parseGoogleNewsRss(xml: string, maxItems: number = 4): WebSearchSnippet[] {
+  if (!xml || maxItems <= 0) return [];
+  const items: WebSearchSnippet[] = [];
+  const itemMatches = xml.matchAll(/<item>([\s\S]*?)<\/item>/gi);
+  for (const match of itemMatches) {
+    const block = match[1];
+    const rawTitle = block.match(/<title>([\s\S]*?)<\/title>/i)?.[1] ?? "";
+    const rawLink = block.match(/<link>([\s\S]*?)<\/link>/i)?.[1] ?? "";
+    const rawSource = block.match(/<source[^>]*>([\s\S]*?)<\/source>/i)?.[1] ?? "";
+    const rawPubDate = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i)?.[1] ?? "";
+
+    const validUrl = validatePublicWebUrl(decodeHtmlEntities(rawLink).trim());
+    if (!validUrl) continue;
+
+    const title = stripTagsAndNormalize(rawTitle).slice(0, 120);
+    if (!title) continue;
+
+    const sourceName = stripTagsAndNormalize(rawSource);
+    const pubDate = stripTagsAndNormalize(rawPubDate);
+    const snippetParts = [title];
+    if (sourceName && !title.toLowerCase().includes(sourceName.toLowerCase())) {
+      snippetParts.push(`Source: ${sourceName}`);
+    }
+    if (pubDate) {
+      snippetParts.push(`Published: ${pubDate}`);
+    }
+
+    items.push({
+      title,
+      url: validUrl,
+      hostname: extractHostnameLabel(validUrl),
+      snippet: snippetParts.join(". "),
+      origin: "google_news",
+    });
+
+    if (items.length >= maxItems) break;
+  }
+  return items;
+}
+
+export function parseWikipediaSearchJson(
+  data: unknown,
+  lang: "en" | "ne",
+  maxItems: number = 3
+): WebSearchSnippet[] {
+  if (!data || typeof data !== "object" || maxItems <= 0) return [];
+  const searchList = (data as { query?: { search?: unknown } }).query?.search;
+  if (!Array.isArray(searchList)) return [];
+
+  const items: WebSearchSnippet[] = [];
+  for (const entry of searchList) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const title = typeof rec.title === "string" ? rec.title.trim() : "";
+    if (!title) continue;
+    const snippet = typeof rec.snippet === "string" ? stripTagsAndNormalize(rec.snippet) : "";
+    const rawUrl = `https://${lang}.wikipedia.org/wiki/${encodeURIComponent(title.replace(/\s+/g, "_"))}`;
+    const validUrl = validatePublicWebUrl(rawUrl);
+    if (!validUrl) continue;
+
+    items.push({
+      title: title.slice(0, 120),
+      url: validUrl,
+      hostname: `${lang}.wikipedia.org`,
+      snippet: snippet ? `${title}: ${snippet}` : title,
+      origin: "wikipedia",
+    });
+    if (items.length >= maxItems) break;
+  }
+  return items;
+}
+
+export function parseNominatimJson(data: unknown, maxItems: number = 2): WebSearchSnippet[] {
+  if (!Array.isArray(data) || maxItems <= 0) return [];
+  const items: WebSearchSnippet[] = [];
+  for (const entry of data) {
+    if (!entry || typeof entry !== "object") continue;
+    const rec = entry as Record<string, unknown>;
+    const displayName = typeof rec.display_name === "string" ? rec.display_name.trim() : "";
+    const lat = typeof rec.lat === "string" ? rec.lat.trim() : "";
+    const lon = typeof rec.lon === "string" ? rec.lon.trim() : "";
+    if (!displayName || !lat || !lon) continue;
+
+    const placeType = typeof rec.type === "string" ? rec.type.replace(/_/g, " ").trim() : "";
+    const shortTitle = displayName.split(",").slice(0, 2).join(",").trim().slice(0, 120) || displayName.slice(0, 120);
+    const rawUrl = `https://www.openstreetmap.org/?mlat=${encodeURIComponent(lat)}&mlon=${encodeURIComponent(lon)}#map=14/${encodeURIComponent(lat)}/${encodeURIComponent(lon)}`;
+    const validUrl = validatePublicWebUrl(rawUrl);
+    if (!validUrl) continue;
+
+    const snippet = placeType
+      ? `${displayName} (${placeType}; coordinates ${lat}, ${lon})`
+      : `${displayName} (coordinates ${lat}, ${lon})`;
+
+    items.push({
+      title: shortTitle,
+      url: validUrl,
+      hostname: "openstreetmap.org",
+      snippet,
+      origin: "openstreetmap",
+    });
+    if (items.length >= maxItems) break;
+  }
+  return items;
+}
+
+export function dedupeSearchSnippets(
+  snippets: WebSearchSnippet[],
+  maxItems: number = WEB_SEARCH_MAX_SOURCES
+): WebSearchSnippet[] {
+  const seenUrls = new Set<string>();
+  const out: WebSearchSnippet[] = [];
+  for (const item of snippets) {
+    if (!item.url || seenUrls.has(item.url)) continue;
+    seenUrls.add(item.url);
+    out.push(item);
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+export function buildSnippetSynthesisPrompt(query: string, snippets: WebSearchSnippet[]): string {
+  const numbered = snippets
+    .map((s, idx) => `[${idx + 1}] (${s.origin}) ${s.title}\n${s.snippet}`)
+    .join("\n\n");
+  return [
+    `Question: ${query}`,
+    ``,
+    `Retrieved live web results:`,
+    numbered,
+    ``,
+    `Answer the question concisely in 2-3 short, plain, spoken-friendly sentences using ONLY the retrieved facts above. Reply in the same language as the question. If the results do not actually answer the question, state that plainly without guessing.`,
+  ].join("\n");
+}
+
+export function buildSnippetFallbackAnswer(snippets: WebSearchSnippet[]): string {
+  if (snippets.length === 0) return "";
+  return snippets
+    .slice(0, 3)
+    .map((s) => s.snippet)
+    .join(" ");
+}
+

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BarChart3,
   ChevronDown,
   ChevronUp,
@@ -197,6 +198,46 @@ export const ApiUsageMeter: React.FC<ApiUsageMeterProps> = ({ isOpen }) => {
 
       {snapshot && (
         <div className="space-y-3 rounded-2xl border border-white/10 bg-white/[0.03] p-4">
+          {snapshot.lastQuotaError && (
+            <div className="rounded-xl border border-red-500/40 bg-red-500/15 p-3 space-y-2 text-[10px] font-mono">
+              <div className="flex items-start gap-2 text-red-200 font-semibold">
+                <AlertTriangle size={13} className="shrink-0 mt-0.5 text-red-300" />
+                <span>
+                  {snapshot.lastQuotaError.code === 'quota_exceeded'
+                    ? 'Quota / Billing Limit Reached'
+                    : snapshot.lastQuotaError.code === 'billing_or_auth'
+                      ? 'Billing or API Key Issue'
+                      : 'Rate Limit Reached'}
+                  {snapshot.lastQuotaError.status > 0 ? ` (HTTP ${snapshot.lastQuotaError.status})` : ''}
+                </span>
+              </div>
+              <div className="text-red-100/85 leading-relaxed">
+                {snapshot.lastQuotaError.message}{' '}
+                <span className="text-red-100/70">
+                  Last hit on {snapshot.lastQuotaError.category.replace('_', ' ')} ({snapshot.totals.quotaErrors} quota/billing {snapshot.totals.quotaErrors === 1 ? 'error' : 'errors'} this session). Google does not expose remaining credit balance directly here unless BigQuery Billing Export is linked.
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <a
+                  href="https://aistudio.google.com/rate-limit"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-300/35 bg-red-500/20 px-2 py-1 text-[9px] text-red-100 hover:bg-red-500/30 transition"
+                >
+                  Rate Limits <ExternalLink size={10} />
+                </a>
+                <a
+                  href="https://console.cloud.google.com/billing"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/10 px-2 py-1 text-[9px] text-white/85 hover:bg-white/15 transition"
+                >
+                  Check Billing <ExternalLink size={10} />
+                </a>
+              </div>
+            </div>
+          )}
+
           {/* Persistent scope tabs */}
           <div className="grid grid-cols-3 gap-1 rounded-xl bg-black/50 p-1 border border-white/5">
             {(
@@ -302,9 +343,11 @@ export const ApiUsageMeter: React.FC<ApiUsageMeterProps> = ({ isOpen }) => {
               aria-label="Monthly search grounding quota usage"
               className={`block h-2 w-full appearance-none overflow-hidden rounded-full bg-white/10 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-white/10 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:transition-all [&::-webkit-progress-value]:duration-300 ${getProgressValueClass(groundingRatio)}`}
             />
-            <div className="text-[10px] font-mono text-white/40">
-              {Math.max(0, snapshot.limits.monthlyGroundingFree - monthGroundingUsed).toLocaleString()} free left (Paid Tier) ·{' '}
-              {snapshot.categories.web_search.lastMinuteCount}/
+            <div className={`text-[10px] font-mono ${snapshot.categories.web_search.quotaErrors > 0 ? 'text-red-300' : 'text-white/40'}`}>
+              {snapshot.categories.web_search.quotaErrors > 0
+                ? `Blocked by real API quota/billing error (${snapshot.categories.web_search.quotaErrors}×) · Local counter may be below Google tier cap`
+                : `${Math.max(0, snapshot.limits.monthlyGroundingFree - monthGroundingUsed).toLocaleString()} est. left (Paid Tier ref.)`}{' '}
+              · {snapshot.categories.web_search.lastMinuteCount}/
               {snapshot.limits.webSearchPerMinuteLimit} this min
             </div>
           </div>
@@ -376,6 +419,15 @@ export const ApiUsageMeter: React.FC<ApiUsageMeterProps> = ({ isOpen }) => {
                 · {formatUsdEstimate(snapshot.categories.pet_persona.estimatedCostUsd)}
               </span>
             </div>
+            {snapshot.totals.errors > 0 && (
+              <div className="flex items-center justify-between gap-2 text-amber-300/90 pt-1">
+                <span>Failed API Calls</span>
+                <span>
+                  {snapshot.totals.errors} total
+                  {snapshot.totals.quotaErrors > 0 ? ` (${snapshot.totals.quotaErrors} quota/billing)` : ''}
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Account-wide Google Cloud Billing Export (BigQuery) */}

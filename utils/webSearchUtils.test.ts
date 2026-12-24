@@ -1,10 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  buildSnippetFallbackAnswer,
+  buildSnippetSynthesisPrompt,
   buildWebSearchCacheKey,
   buildWebSearchPrompt,
+  dedupeSearchSnippets,
   extractUrlCitations,
   extractUrlsFromText,
+  isDevanagariQuery,
+  parseGoogleNewsRss,
+  parseNominatimJson,
+  parseWikipediaSearchJson,
   sanitizeWebSearchRequest,
   validatePublicWebUrl,
 } from "./webSearchUtils.ts";
@@ -123,3 +130,64 @@ test("buildWebSearchPrompt includes URL list only when URLs are supplied", () =>
   assert.match(withUrls, /Webpage URLs to read:/);
   assert.match(withUrls, /1\. https:\/\/example\.com\/post/);
 });
+
+test("public web search parsers decode RSS/Wikipedia/Nominatim cleanly and skip unsafe URLs", () => {
+  assert.equal(isDevanagariQuery("बुटवल नेपाल"), true);
+  assert.equal(isDevanagariQuery("Butwal Nepal"), false);
+
+  const news = parseGoogleNewsRss(
+    `<rss><channel>
+      <item>
+        <title><![CDATA[Yomari Punhi &amp; Jyapu Day celebrated]]></title>
+        <link>https://news.google.com/rss/articles/abc123</link>
+        <source>Khabarhub</source>
+        <pubDate>Thu, 24 Dec 2026 08:00:00 GMT</pubDate>
+      </item>
+      <item>
+        <title>Blocked Local</title>
+        <link>http://127.0.0.1/secret</link>
+      </item>
+    </channel></rss>`,
+    3
+  );
+  assert.equal(news.length, 1);
+  assert.equal(news[0].title, "Yomari Punhi & Jyapu Day celebrated");
+  assert.equal(news[0].hostname, "news.google.com");
+  assert.match(news[0].snippet, /Khabarhub/);
+
+  const wiki = parseWikipediaSearchJson(
+    {
+      query: {
+        search: [
+          { title: "Yomari Punhi", snippet: "<span class=\"searchmatch\">Yomari</span> festival in Nepal." },
+        ],
+      },
+    },
+    "en",
+    2
+  );
+  assert.equal(wiki.length, 1);
+  assert.equal(wiki[0].url, "https://en.wikipedia.org/wiki/Yomari_Punhi");
+  assert.equal(wiki[0].snippet, "Yomari Punhi: Yomari festival in Nepal.");
+
+  const places = parseNominatimJson(
+    [
+      {
+        display_name: "Manigram, Tilottama, Rupandehi, Nepal",
+        lat: "27.6291",
+        lon: "83.4731",
+        type: "town",
+      },
+    ],
+    2
+  );
+  assert.equal(places.length, 1);
+  assert.equal(places[0].title, "Manigram, Tilottama");
+  assert.equal(places[0].hostname, "openstreetmap.org");
+
+  const merged = dedupeSearchSnippets([...news, ...wiki, ...news, ...places], 5);
+  assert.equal(merged.length, 3);
+  assert.match(buildSnippetSynthesisPrompt("Yomari Punhi", merged), /\[1\]/);
+  assert.match(buildSnippetFallbackAnswer(merged), /Yomari Punhi/);
+});
+

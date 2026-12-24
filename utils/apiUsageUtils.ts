@@ -44,12 +44,23 @@ export interface ExtractedTokenCounts {
   reported: boolean;
 }
 
+export type ApiErrorCode = "quota_exceeded" | "billing_or_auth" | "rate_limited" | "timeout" | "error";
+
+export interface ApiErrorRecord {
+  category: UsageCategory;
+  status: number;
+  code: ApiErrorCode;
+  message: string;
+  at: string;
+}
+
 export interface CategoryUsageBucket {
   requests: number;
   reportedRequests: number;
   estimatedRequests: number;
   cacheHits: number;
   errors: number;
+  quotaErrors: number;
   inputTokens: number;
   outputTokens: number;
   thoughtTokens: number;
@@ -71,6 +82,7 @@ export interface ApiUsageSnapshot {
     estimatedRequests: number;
     cacheHits: number;
     errors: number;
+    quotaErrors: number;
     inputTokens: number;
     outputTokens: number;
     thoughtTokens: number;
@@ -95,6 +107,8 @@ export interface ApiUsageSnapshot {
       turns: number;
     };
   };
+  lastApiError: ApiErrorRecord | null;
+  lastQuotaError: ApiErrorRecord | null;
   limits: {
     monthlyGroundingUsed: number;
     monthlyGroundingFree: number;
@@ -113,6 +127,8 @@ export interface UsageRecordOptions {
   category: UsageCategory;
   cacheHit?: boolean;
   error?: boolean;
+  errorStatus?: number;
+  errorMessage?: string;
   inputTokens?: number;
   outputTokens?: number;
   thoughtTokens?: number;
@@ -140,6 +156,7 @@ function makeBucket(): CategoryUsageBucket {
     estimatedRequests: 0,
     cacheHits: 0,
     errors: 0,
+    quotaErrors: 0,
     inputTokens: 0,
     outputTokens: 0,
     thoughtTokens: 0,
@@ -147,6 +164,45 @@ function makeBucket(): CategoryUsageBucket {
     toolUseTokens: 0,
     totalTokens: 0,
     estimatedCostUsd: 0,
+  };
+}
+
+export function classifyApiError(status: number, rawMessage?: string): {
+  code: ApiErrorCode;
+  summary: string;
+} {
+  const msg = String(rawMessage || "").replace(/\s+/g, " ").trim();
+  const isBillingOrQuotaExceeded =
+    /exceeded your current quota|check your plan and billing|billing|insufficient.*credit|payment required|quota.*exceeded/i.test(
+      msg
+    );
+  if (isBillingOrQuotaExceeded || status === 402) {
+    return {
+      code: "quota_exceeded",
+      summary: "API quota or billing credits exceeded. Check your plan, credits, or billing tier.",
+    };
+  }
+  if (status === 429 || /rate.?limit|resource_exhausted|too many requests|quota/i.test(msg)) {
+    return {
+      code: "rate_limited",
+      summary: "API rate limit or quota window hit. Wait briefly or upgrade your tier.",
+    };
+  }
+  if (status === 401 || status === 403 || /api.?key|permission.?denied|unauthorized|forbidden/i.test(msg)) {
+    return {
+      code: "billing_or_auth",
+      summary: "API key permission or billing tier rejected this request.",
+    };
+  }
+  if (status === 504 || /timeout|timed out|abort/i.test(msg)) {
+    return {
+      code: "timeout",
+      summary: "The upstream request timed out.",
+    };
+  }
+  return {
+    code: "error",
+    summary: msg ? msg.slice(0, 160) : "Upstream API request failed.",
   };
 }
 
@@ -302,6 +358,32 @@ export function createApiUsageTracker(options?: {
   let affect = makeBucket();
   let petPersona = makeBucket();
   let liveVoice = { ...makeBucket(), sessions: 0, turns: 0 };
+  let lastApiError: ApiErrorRecord | null = null;
+  let lastQuotaError: ApiErrorRecord | null = null;
+
+  const recordErrorMeta = (target: CategoryUsageBucket, entry: UsageRecordOptions, now: number) => {
+    target.errors += 1;
+    const status = typeof entry.errorStatus === "number" && Number.isFinite(entry.errorStatus)
+      ? Math.max(0, Math.round(entry.errorStatus))
+      : 0;
+    const classified = classifyApiError(status, entry.errorMessage);
+    const recordObj: ApiErrorRecord = {
+      category: entry.category,
+      status,
+      code: classified.code,
+      message: classified.summary,
+      at: new Date(now).toISOString(),
+    };
+    lastApiError = recordObj;
+    if (
+      classified.code === "quota_exceeded" ||
+      classified.code === "rate_limited" ||
+      classified.code === "billing_or_auth"
+    ) {
+      target.quotaErrors += 1;
+      lastQuotaError = recordObj;
+    }
+  };
 
   const pruneWindow = (arr: number[], now: number) => {
     while (arr.length > 0 && now - arr[0] >= 60_000) {
@@ -361,7 +443,7 @@ export function createApiUsageTracker(options?: {
       webSearch.requests += 1;
 
       if (entry.error) {
-        webSearch.errors += 1;
+        recordErrorMeta(webSearch, entry, now);
         return;
       }
 
@@ -407,7 +489,7 @@ export function createApiUsageTracker(options?: {
       affect.requests += 1;
 
       if (entry.error) {
-        affect.errors += 1;
+        recordErrorMeta(affect, entry, now);
         return;
       }
 
@@ -433,7 +515,7 @@ export function createApiUsageTracker(options?: {
       dailyRequestsUsed += 1;
       petPersona.requests += 1;
       if (entry.error) {
-        petPersona.errors += 1;
+        recordErrorMeta(petPersona, entry, now);
         return;
       }
       const hasReported = addTokenCounts(petPersona, entry);
@@ -459,7 +541,7 @@ export function createApiUsageTracker(options?: {
       liveVoice.requests += 1;
       liveVoice.turns += 1;
       if (entry.error) {
-        liveVoice.errors += 1;
+        recordErrorMeta(liveVoice, entry, now);
         return;
       }
       const hasReported = addTokenCounts(liveVoice, entry);
@@ -491,6 +573,8 @@ export function createApiUsageTracker(options?: {
     affect = makeBucket();
     petPersona = makeBucket();
     liveVoice = { ...makeBucket(), sessions: 0, turns: 0 };
+    lastApiError = null;
+    lastQuotaError = null;
   };
 
   const getSnapshot = (snapshotOpts?: { hasServerApiKey?: boolean; now?: number }): ApiUsageSnapshot => {
@@ -521,6 +605,7 @@ export function createApiUsageTracker(options?: {
         estimatedRequests: sum("estimatedRequests"),
         cacheHits: sum("cacheHits"),
         errors: sum("errors"),
+        quotaErrors: sum("quotaErrors"),
         inputTokens: sum("inputTokens"),
         outputTokens: sum("outputTokens"),
         thoughtTokens: sum("thoughtTokens"),
@@ -543,6 +628,8 @@ export function createApiUsageTracker(options?: {
         pet_persona: { ...petPersona },
         live_voice: { ...liveVoice },
       },
+      lastApiError,
+      lastQuotaError,
       limits: {
         monthlyGroundingUsed,
         monthlyGroundingFree: rates.googleSearchFreeMonthly,

@@ -195,12 +195,26 @@ export interface MediaOptionsResult {
 
 export type AppControlSetting =
     | 'captions'
+    | 'video_captions'
     | 'status_overlay'
     | 'settings_panel'
     | 'camera_enabled'
     | 'noise_suppression'
     | 'auto_gain_control'
     | 'mic_muted';
+
+export interface VideoContextResult {
+    status: 'ok' | 'no_active_video';
+    title?: string;
+    channel?: string;
+    durationSec?: number;
+    currentTimeSec?: number;
+    description?: string;
+    chapters?: Array<{ timeSec: number; label: string }>;
+    transcript?: string;
+    transcriptAvailable?: boolean;
+    videoCaptions?: boolean;
+}
 
 export interface AppControlArgs {
     action: 'get_state' | 'set_setting';
@@ -225,6 +239,7 @@ export interface WebSearchResult {
     sources?: WebSearchSource[];
     cached?: boolean;
     error?: string;
+    quotaExceeded?: boolean;
 }
 
 interface ServiceConfig {
@@ -272,7 +287,8 @@ interface ServiceConfig {
         index?: number,
         args?: MediaOptionsArgs
     ) => Promise<MediaOptionsResult | void> | MediaOptionsResult | void;
-    onVideoControl?: (fullscreen: boolean) => void;
+    onVideoControl?: (fullscreen: boolean) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
+    onGetVideoContext?: (topic?: string) => Promise<VideoContextResult | void> | VideoContextResult | void;
     onEdgeCheck?: (direction: string) => Promise<{ detected: boolean; direction?: string; distance?: number }>;
     onWebSearch?: (
         args: WebSearchArgs
@@ -343,6 +359,7 @@ export class GeminiLiveService {
     private suppressDuplicateTurn: boolean = false;
     private suppressNonSpeechTurn: boolean = false;
     private emittedCaptionInTurn: boolean = false;
+    private lastEmittedCaptionText: string = "";
     private reportedEmptyOrNoSpeechInTurn: boolean = false;
     private lastLoggedUserTranscript: string = "";
     private lastCompletedAiTurn: LastCompletedAiTurn | null = null;
@@ -385,6 +402,7 @@ export class GeminiLiveService {
         this.suppressDuplicateTurn = false;
         this.suppressNonSpeechTurn = false;
         this.emittedCaptionInTurn = false;
+        this.lastEmittedCaptionText = "";
         this.reportedEmptyOrNoSpeechInTurn = false;
         this.lastLoggedUserTranscript = "";
         this.lastCompletedAiTurn = null;
@@ -685,6 +703,7 @@ export class GeminiLiveService {
         this.suppressDuplicateTurn = false;
         this.suppressNonSpeechTurn = false;
         this.emittedCaptionInTurn = false;
+        this.lastEmittedCaptionText = "";
         this.reportedEmptyOrNoSpeechInTurn = false;
         this.lastLoggedUserTranscript = "";
         this.lastCompletedAiTurn = null;
@@ -1361,6 +1380,7 @@ export class GeminiLiveService {
                         "show_media_options",
                         "music_queue_control",
                         "music_video_control",
+                        "get_video_context",
                         "music_playback_control",
                         "stop_music_performance",
                         "check_edge_sensors",
@@ -1518,6 +1538,7 @@ export class GeminiLiveService {
                         const action = rawArgs.action === 'set_setting' ? 'set_setting' : 'get_state';
                         const validSettings: AppControlSetting[] = [
                             'captions',
+                            'video_captions',
                             'status_overlay',
                             'settings_panel',
                             'camera_enabled',
@@ -1810,11 +1831,41 @@ export class GeminiLiveService {
                     } else if (fc.name === 'music_video_control') {
                         const args = (fc.args || {}) as any;
                         const fullscreen = Boolean(args.fullscreen);
+                        let controlResult: Record<string, unknown> = { status: 'ok', fullscreen };
                         if (this.config.onVideoControl) {
-                            this.config.onVideoControl(fullscreen);
+                            try {
+                                const resolved = await this.config.onVideoControl(fullscreen);
+                                if (resolved && typeof resolved === 'object') {
+                                    controlResult = { status: 'ok', fullscreen, ...resolved };
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] music_video_control handler error:', err);
+                            }
                         }
                         toolResponses.push({
-                            response: { result: { status: 'ok', fullscreen } },
+                            response: { result: controlResult },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'get_video_context') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const topic = typeof rawArgs.topic === 'string' && rawArgs.topic.trim()
+                            ? rawArgs.topic.trim()
+                            : undefined;
+                        let videoContext: VideoContextResult = { status: 'no_active_video' };
+                        if (this.config.onGetVideoContext) {
+                            try {
+                                const resolved = await this.config.onGetVideoContext(topic);
+                                if (resolved && typeof resolved === 'object') {
+                                    videoContext = resolved;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] get_video_context handler error:', err);
+                                videoContext = { status: 'no_active_video' };
+                            }
+                        }
+                        toolResponses.push({
+                            response: { result: videoContext },
                             id: fc.id,
                             name: fc.name
                         });
@@ -1977,6 +2028,7 @@ export class GeminiLiveService {
                                     this.clearPendingDuplicateAudio();
                                     this.clearPendingFaceUpdate();
                                     this.emittedCaptionInTurn = false;
+                                    this.lastEmittedCaptionText = "";
                                     this.config.onModelText?.("");
                                     this.config.onInterrupted('suppressed');
                                     console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
@@ -2015,6 +2067,7 @@ export class GeminiLiveService {
                 this.clearPendingFaceUpdate();
                 if (this.emittedCaptionInTurn) {
                     this.emittedCaptionInTurn = false;
+                    this.lastEmittedCaptionText = "";
                     this.config.onModelText?.("");
                 }
                 if (hadAudioOrText) {
@@ -2046,6 +2099,7 @@ export class GeminiLiveService {
                 this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 this.emittedCaptionInTurn = false;
+                this.lastEmittedCaptionText = "";
                 this.config.onModelText?.("");
                 this.config.onInterrupted('suppressed');
                 console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
@@ -2066,6 +2120,7 @@ export class GeminiLiveService {
             this.lastAIResponse = cleanText;
             if (dupDecision === 'distinct' && !shouldWaitForMoreText) {
                 this.emittedCaptionInTurn = true;
+                this.lastEmittedCaptionText = this.lastAIResponse;
                 this.config.onModelText?.(this.lastAIResponse);
             }
             return;
@@ -2101,6 +2156,7 @@ export class GeminiLiveService {
                 this.clearPendingFaceUpdate();
                 if (this.emittedCaptionInTurn) {
                     this.emittedCaptionInTurn = false;
+                    this.lastEmittedCaptionText = "";
                     this.config.onModelText?.("");
                 }
                 if (hadAudioOrText) {
@@ -2117,6 +2173,7 @@ export class GeminiLiveService {
             if (!cleanedForDisplay || isStandaloneNoSpeechOutput(cleanedForDisplay)) {
                 if (this.emittedCaptionInTurn) {
                     this.emittedCaptionInTurn = false;
+                    this.lastEmittedCaptionText = "";
                     this.config.onModelText?.("");
                 }
                 return;
@@ -2138,6 +2195,7 @@ export class GeminiLiveService {
                 this.clearPendingDuplicateAudio();
                 this.clearPendingFaceUpdate();
                 this.emittedCaptionInTurn = false;
+                this.lastEmittedCaptionText = "";
                 this.config.onModelText?.("");
                 this.config.onInterrupted('suppressed');
                 console.warn("[GeminiService] Suppressed unprompted duplicate AI speech turn.");
@@ -2158,6 +2216,7 @@ export class GeminiLiveService {
             this.hasSpeechOrTextInTurn = true;
             if (dupDecision === 'distinct' && !shouldHoldForParaphrase) {
                 this.emittedCaptionInTurn = true;
+                this.lastEmittedCaptionText = cleanedForDisplay;
                 this.config.onModelText?.(cleanedForDisplay);
             }
             return;
@@ -2182,6 +2241,7 @@ export class GeminiLiveService {
             this.suppressDuplicateTurn = false;
             this.suppressNonSpeechTurn = false;
             this.emittedCaptionInTurn = false;
+            this.lastEmittedCaptionText = "";
             this.clearPendingDuplicateAudio();
             this.duplicateTurnDecisionMade = false;
             this.clearPendingFaceUpdate();
@@ -2222,6 +2282,7 @@ export class GeminiLiveService {
                 this.isProcessingInput = false;
                 if (this.emittedCaptionInTurn) {
                     this.emittedCaptionInTurn = false;
+                    this.lastEmittedCaptionText = "";
                     this.config.onModelText?.("");
                 }
                 this.config.onTurnComplete();
@@ -2260,6 +2321,7 @@ export class GeminiLiveService {
                 this.lastLoggedUserTranscript = "";
                 if (this.emittedCaptionInTurn) {
                     this.emittedCaptionInTurn = false;
+                    this.lastEmittedCaptionText = "";
                     this.config.onModelText?.("");
                 }
                 this.config.onInterrupted('suppressed');
@@ -2297,13 +2359,17 @@ export class GeminiLiveService {
             }
 
             if (spokenTranscript) {
+                const wasCaptionEmitted = this.emittedCaptionInTurn;
+                const lastEmittedCaption = this.lastEmittedCaptionText;
+                this.emittedCaptionInTurn = false;
+                this.lastEmittedCaptionText = "";
                 if (!this.lastAIResponse || this.lastAIResponse.startsWith("[AI responded") || /^\[Changed face to:[^\]]+\]$/.test(this.lastAIResponse.trim())) {
                     this.lastAIResponse = spokenTranscript;
-                    this.emittedCaptionInTurn = false;
-                    this.config.onModelText?.(this.lastAIResponse);
                 } else {
-                    this.emittedCaptionInTurn = false;
                     this.lastAIResponse = `${this.lastAIResponse.trim()} ${spokenTranscript}`;
+                }
+                if (!wasCaptionEmitted || lastEmittedCaption !== spokenTranscript) {
+                    this.config.onModelText?.(spokenTranscript);
                 }
                 this.lastCompletedAiTurn = {
                     normalized: normalizeDuplicateTurnText(spokenTranscript),
@@ -2316,6 +2382,7 @@ export class GeminiLiveService {
                     this.config.onModelText?.("");
                 }
                 this.emittedCaptionInTurn = false;
+                this.lastEmittedCaptionText = "";
             }
 
             this.flushUserChatLog();
