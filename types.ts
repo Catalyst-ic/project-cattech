@@ -109,7 +109,6 @@ export interface EmoState {
   movementVector?: { x: number; y: number };
   obstacleDetected?: boolean;
   obstacleDirection?: string;
-  avoidanceEnabled?: boolean;
   musicState?: MusicState;
   edgeDetected?: boolean;
   edgeDirection?: 'front' | 'back' | 'left' | 'right';

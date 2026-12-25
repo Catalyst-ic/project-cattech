@@ -40,17 +40,11 @@ export class BluetoothRobotService {
   private characteristic: BluetoothRemoteGATTCharacteristic | null = null;
   private isConnected: boolean = false;
   private onMovementChange?: (direction: string, isMoving: boolean) => void;
-  private onObstacleDetected?: (direction: string, distance: number) => void;
-  private onObstacleAvoided?: (newDirection: string) => void;
 
   constructor(
-    onMovementChange?: (direction: string, isMoving: boolean) => void,
-    onObstacleDetected?: (direction: string, distance: number) => void,
-    onObstacleAvoided?: (newDirection: string) => void
+    onMovementChange?: (direction: string, isMoving: boolean) => void
   ) {
     this.onMovementChange = onMovementChange;
-    this.onObstacleDetected = onObstacleDetected;
-    this.onObstacleAvoided = onObstacleAvoided;
   }
 
   async connect(): Promise<boolean> {
@@ -97,24 +91,6 @@ export class BluetoothRobotService {
         this.onMovementChange(direction, direction !== 'stop');
       }
     }
-    // Handle obstacle detection
-    else if (response.startsWith('OBSTACLE:')) {
-      const parts = response.split(':');
-      const direction = parts[1];
-      const distance = parseInt(parts[2]);
-      console.log(`[BluetoothRobot] Obstacle detected: ${direction} at ${distance}cm`);
-      if (this.onObstacleDetected) {
-        this.onObstacleDetected(direction, distance);
-      }
-    }
-    // Handle avoidance maneuver
-    else if (response.startsWith('AVOIDING:')) {
-      const newDirection = response.split(':')[1].trim();
-      console.log(`[BluetoothRobot] Avoiding obstacle, new direction: ${newDirection}`);
-      if (this.onObstacleAvoided) {
-        this.onObstacleAvoided(newDirection);
-      }
-    }
     // Handle critical/stuck situations
     else if (response.startsWith('CRITICAL:') || response.startsWith('STUCK:')) {
       console.warn(`[BluetoothRobot] ${response}`);
@@ -125,20 +101,31 @@ export class BluetoothRobotService {
   }
 
   async sendCommand(direction: string): Promise<boolean> {
+    const normalized = direction.trim().toLowerCase();
+    // Never send raw backward or removed ultrasonic avoidance commands over Bluetooth.
+    if (
+      normalized === 'backward' ||
+      normalized === 'avoidance_on' ||
+      normalized === 'avoidance_off'
+    ) {
+      console.warn(`[BluetoothRobot] Blocked disallowed command: ${direction}`);
+      return false;
+    }
+
     if (!this.isConnected || !this.characteristic) {
       console.error('[BluetoothRobot] Not connected');
       return false;
     }
 
     try {
-      console.log('[BluetoothRobot] Sending:', direction);
+      console.log('[BluetoothRobot] Sending:', normalized);
       
       const encoder = new TextEncoder();
-      const data = encoder.encode(direction + '\n');
+      const data = encoder.encode(normalized + '\n');
       await this.characteristic.writeValue(data);
       
-      if (this.onMovementChange && direction !== 'stop') {
-        this.onMovementChange(direction, true);
+      if (this.onMovementChange && normalized !== 'stop') {
+        this.onMovementChange(normalized, true);
       }
       
       return true;
@@ -147,11 +134,6 @@ export class BluetoothRobotService {
       console.error('[BluetoothRobot] Send failed:', error);
       return false;
     }
-  }
-
-  async toggleAvoidance(enabled: boolean): Promise<boolean> {
-    const command = enabled ? 'avoidance_on' : 'avoidance_off';
-    return this.sendCommand(command);
   }
 
   disconnect() {

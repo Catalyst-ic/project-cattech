@@ -20,6 +20,27 @@ import {
     type WebSearchResultItem,
     type WebSearchSource,
 } from "../utils/webSearchUtils";
+import {
+    buildCalendarToolPayload,
+    buildGmailToolPayload,
+    buildTasksCreateToolPayload,
+    buildTasksListToolPayload,
+    type WorkspaceCalendarListArgs,
+    type WorkspaceCalendarListResult,
+    type WorkspaceGmailSearchArgs,
+    type WorkspaceGmailSearchResult,
+    type WorkspaceTasksCreateArgs,
+    type WorkspaceTasksCreateResult,
+    type WorkspaceTasksListArgs,
+    type WorkspaceTasksListResult,
+} from "../utils/workspaceUtils";
+import {
+    appendMemoryTurn,
+    loadMemorySessions,
+    saveMemorySessions,
+    searchPastConversations,
+    seedLegacyRecentConversation,
+} from "../utils/conversationMemory";
 export type { WebSearchSource };
 
 const NON_SPEECH_MARKER_REGEX =
@@ -304,6 +325,18 @@ interface ServiceConfig {
     onWebSearch?: (
         args: WebSearchArgs
     ) => Promise<WebSearchResult | void> | WebSearchResult | void;
+    onWorkspaceGmailSearch?: (
+        args: WorkspaceGmailSearchArgs
+    ) => Promise<WorkspaceGmailSearchResult | void> | WorkspaceGmailSearchResult | void;
+    onWorkspaceCalendarList?: (
+        args: WorkspaceCalendarListArgs
+    ) => Promise<WorkspaceCalendarListResult | void> | WorkspaceCalendarListResult | void;
+    onWorkspaceTasksList?: (
+        args: WorkspaceTasksListArgs
+    ) => Promise<WorkspaceTasksListResult | void> | WorkspaceTasksListResult | void;
+    onWorkspaceTasksCreate?: (
+        args: WorkspaceTasksCreateArgs
+    ) => Promise<WorkspaceTasksCreateResult | void> | WorkspaceTasksCreateResult | void;
     onCommandToolCall?: (toolName: string) => void;
     onEmptyOrNoSpeechModelTurn?: (
         reason: 'suppressed_non_speech' | 'empty_turn',
@@ -391,6 +424,8 @@ export class GeminiLiveService {
         at: number;
     } | null = null;
 
+    private memorySessionId: string = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
     constructor(audioContext: AudioContext, config: ServiceConfig) {
         this.audioContext = audioContext;
         this.config = config;
@@ -431,7 +466,9 @@ export class GeminiLiveService {
 
         // Fresh session must not replay reconnect events or stale turns from a previous run.
         this.conversationSummary = [];
+        this.memorySessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
         try {
+            seedLegacyRecentConversation();
             localStorage.removeItem("cattech_reconnect_trigger");
             localStorage.removeItem("cattech_reconnect_pending_input");
             localStorage.removeItem("cattech_recent_conversation");
@@ -944,6 +981,13 @@ export class GeminiLiveService {
         const summary = this.conversationSummary.join("\n");
         try {
             localStorage.setItem("cattech_recent_conversation", summary);
+            const updatedMemory = appendMemoryTurn(
+                loadMemorySessions(),
+                this.memorySessionId,
+                speaker,
+                content
+            );
+            saveMemorySessions(updatedMemory);
         } catch {
             // Ignore storage errors
         }
@@ -961,6 +1005,26 @@ export class GeminiLiveService {
         }
 
         console.log(`[GeminiService] Context updated: ${speaker} - ${content.substring(0, 50)}...`);
+    }
+
+    pushSafetyContextNote(note: string) {
+        const clean = note.trim();
+        if (!clean) return;
+        const timestamp = new Date().toLocaleTimeString();
+        this.conversationSummary.push(`[${timestamp}] SAFETY: ${clean}`);
+        if (this.conversationSummary.length > 20) {
+            this.conversationSummary = this.conversationSummary.slice(-20);
+        }
+        if (this.websocket?.readyState === WebSocket.OPEN) {
+            try {
+                this.websocket.send(JSON.stringify({
+                    type: "contextUpdate",
+                    conversation: this.conversationSummary.join("\n"),
+                }));
+            } catch {
+                // Ignore socket write errors
+            }
+        }
     }
 
     private buildReconnectInstruction(isReconnection: boolean): string {
@@ -1800,6 +1864,127 @@ export class GeminiLiveService {
                             id: fc.id,
                             name: fc.name
                         });
+                    } else if (fc.name === 'search_gmail') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const query = typeof rawArgs.query === 'string' && rawArgs.query.trim() ? rawArgs.query.trim() : 'in:inbox';
+                        const maxResults = typeof rawArgs.maxResults === 'number' ? rawArgs.maxResults : undefined;
+                        let gmailResult: WorkspaceGmailSearchResult = {
+                            status: 'not_connected',
+                            message: 'Google Workspace is not connected yet. Open Settings to connect your Google account.',
+                        };
+                        if (this.config.onWorkspaceGmailSearch) {
+                            try {
+                                const res = await this.config.onWorkspaceGmailSearch({ query, maxResults });
+                                if (res && typeof res === 'object') {
+                                    gmailResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] search_gmail handler error:', err);
+                                gmailResult = { status: 'error', error: 'Could not search Gmail right now.' };
+                            }
+                        }
+                        toolResponses.push({
+                            response: { result: buildGmailToolPayload(gmailResult, query) },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'list_calendar_events') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const args: WorkspaceCalendarListArgs = {
+                            timeMin: typeof rawArgs.timeMin === 'string' ? rawArgs.timeMin : undefined,
+                            timeMax: typeof rawArgs.timeMax === 'string' ? rawArgs.timeMax : undefined,
+                            query: typeof rawArgs.query === 'string' ? rawArgs.query : undefined,
+                            maxResults: typeof rawArgs.maxResults === 'number' ? rawArgs.maxResults : undefined,
+                        };
+                        let calendarResult: WorkspaceCalendarListResult = {
+                            status: 'not_connected',
+                            message: 'Google Workspace is not connected yet. Open Settings to connect your Google account.',
+                        };
+                        if (this.config.onWorkspaceCalendarList) {
+                            try {
+                                const res = await this.config.onWorkspaceCalendarList(args);
+                                if (res && typeof res === 'object') {
+                                    calendarResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] list_calendar_events handler error:', err);
+                                calendarResult = { status: 'error', error: 'Could not check Google Calendar right now.' };
+                            }
+                        }
+                        toolResponses.push({
+                            response: { result: buildCalendarToolPayload(calendarResult) },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'list_task_reminders') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const args: WorkspaceTasksListArgs = {
+                            showCompleted: typeof rawArgs.showCompleted === 'boolean' ? rawArgs.showCompleted : false,
+                            maxResults: typeof rawArgs.maxResults === 'number' ? rawArgs.maxResults : undefined,
+                        };
+                        let tasksResult: WorkspaceTasksListResult = {
+                            status: 'not_connected',
+                            message: 'Google Workspace is not connected yet. Open Settings to connect your Google account.',
+                        };
+                        if (this.config.onWorkspaceTasksList) {
+                            try {
+                                const res = await this.config.onWorkspaceTasksList(args);
+                                if (res && typeof res === 'object') {
+                                    tasksResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] list_task_reminders handler error:', err);
+                                tasksResult = { status: 'error', error: 'Could not list Google Tasks right now.' };
+                            }
+                        }
+                        toolResponses.push({
+                            response: { result: buildTasksListToolPayload(tasksResult) },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'create_task_reminder') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const title = typeof rawArgs.title === 'string' ? rawArgs.title.trim() : '';
+                        let createResult: WorkspaceTasksCreateResult = {
+                            status: 'not_connected',
+                            message: 'Google Workspace is not connected yet. Open Settings to connect your Google account.',
+                        };
+                        if (!title) {
+                            createResult = { status: 'error', error: 'A reminder title is required.' };
+                        } else if (this.config.onWorkspaceTasksCreate) {
+                            try {
+                                const res = await this.config.onWorkspaceTasksCreate({
+                                    title,
+                                    notes: typeof rawArgs.notes === 'string' ? rawArgs.notes : undefined,
+                                    due: typeof rawArgs.due === 'string' ? rawArgs.due : undefined,
+                                });
+                                if (res && typeof res === 'object') {
+                                    createResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] create_task_reminder handler error:', err);
+                                createResult = { status: 'error', error: 'Could not create the reminder right now.' };
+                            }
+                        }
+                        toolResponses.push({
+                            response: { result: buildTasksCreateToolPayload(createResult) },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'recall_past_conversations') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const query = typeof rawArgs.query === 'string' ? rawArgs.query.trim() : '';
+                        const limit = typeof rawArgs.limit === 'number' ? rawArgs.limit : undefined;
+                        const memoryResult = searchPastConversations(loadMemorySessions(), {
+                            query,
+                            currentSessionId: this.memorySessionId,
+                            limit,
+                        });
+                        toolResponses.push({
+                            response: { result: memoryResult },
+                            id: fc.id,
+                            name: fc.name
+                        });
                     } else if (fc.name === 'music_queue_control') {
                         const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
                         console.log('[GeminiService] music_queue_control received:', rawArgs);
@@ -1962,8 +2147,8 @@ export class GeminiLiveService {
                                     edgeDistance: edgeResult.distance,
                                     safeToMove: !edgeResult.detected,
                                     warningMessage: edgeResult.detected
-                                        ? `DANGER: Edge detected ${edgeResult.distance}cm away in ${edgeResult.direction} direction!`
-                                        : "Safe to proceed"
+                                        ? `Hazard detected by camera in ${edgeResult.direction || 'front'} direction. Movement stopped.`
+                                        : "Camera view appears clear ahead."
                                 }
                             },
                             id: fc.id,

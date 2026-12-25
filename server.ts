@@ -73,6 +73,20 @@ import {
   readCloudBillingConfig,
   type CloudBillingResponse,
 } from "./utils/cloudBillingUtils.ts";
+import {
+  extractBearerToken,
+  formatCalendarEventSummary,
+  formatGmailMessageSummary,
+  formatTaskItemSummary,
+  normalizeCalendarTimeRange,
+  normalizeTaskDueDate,
+  sanitizeGmailQuery,
+  sanitizeMaxResults,
+  sanitizeSingleLineText,
+  type CalendarEventSummary,
+  type GmailMessageSummary,
+  type TaskItemSummary,
+} from "./utils/workspaceUtils.ts";
 
 const WEB_SEARCH_MODEL = "gemini-helium";
 
@@ -556,7 +570,7 @@ const functionDeclarations: FunctionDeclaration[] = [
   {
     name: "check_edge_sensors",
     description:
-      "Checks if there is an edge/cliff ahead using ultrasonic sensors. The sensors measure distance to ground - if >100cm or timeout, it means no ground (edge detected). MANDATORY before any forward/backward/left/right movement.",
+      "Checks the local browser camera feed for obstacles or drop-offs ahead. Safety is enforced automatically by the app; call this only if the user asks whether the way is clear.",
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -564,7 +578,7 @@ const functionDeclarations: FunctionDeclaration[] = [
           type: Type.STRING,
           enum: ["front", "back", "left", "right", "all"],
           description:
-            "Which direction to check for edges. Use 'front' before moving forward, 'back' before backward, etc.",
+            "Direction to inspect with the camera (typically 'front').",
         },
       },
       required: ["direction"],
@@ -590,6 +604,111 @@ const functionDeclarations: FunctionDeclaration[] = [
         },
       },
       required: ["query"],
+    },
+  },
+  {
+    name: "search_gmail",
+    description:
+      "Searches or reads metadata (sender, subject, date, snippet) of the user's Gmail emails. Call ONLY when the user explicitly asks about their emails or inbox.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description:
+            "Gmail search query (e.g. 'from:boss', 'is:unread', 'flight', or 'in:inbox' for latest emails).",
+        },
+        maxResults: {
+          type: Type.NUMBER,
+          description: "Maximum number of emails to return (1-8, default 5).",
+        },
+      },
+    },
+  },
+  {
+    name: "list_calendar_events",
+    description:
+      "Lists events and meetings from the user's primary Google Calendar. Call ONLY when the user explicitly asks about their schedule, meetings, or calendar.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        timeMin: {
+          type: Type.STRING,
+          description: "Optional start ISO 8601 datetime filter (defaults to now).",
+        },
+        timeMax: {
+          type: Type.STRING,
+          description: "Optional end ISO 8601 datetime filter (defaults to 7 days from start).",
+        },
+        query: {
+          type: Type.STRING,
+          description: "Optional free-text search term to filter calendar events.",
+        },
+        maxResults: {
+          type: Type.NUMBER,
+          description: "Maximum number of events to return (1-10, default 10).",
+        },
+      },
+    },
+  },
+  {
+    name: "list_task_reminders",
+    description:
+      "Lists the user's reminders and tasks from their default Google Tasks list. Call ONLY when the user explicitly asks to see their reminders or tasks.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        showCompleted: {
+          type: Type.BOOLEAN,
+          description: "Whether to include completed tasks (default false).",
+        },
+        maxResults: {
+          type: Type.NUMBER,
+          description: "Maximum number of tasks to return (1-15, default 10).",
+        },
+      },
+    },
+  },
+  {
+    name: "create_task_reminder",
+    description:
+      "Creates a new reminder or task in the user's default Google Tasks list. Call ONLY when the user explicitly asks to add or create a reminder/task.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        title: {
+          type: Type.STRING,
+          description: "Short, clear title for the reminder or task.",
+        },
+        notes: {
+          type: Type.STRING,
+          description: "Optional extra details or notes for the task.",
+        },
+        due: {
+          type: Type.STRING,
+          description: "Optional due date in YYYY-MM-DD or ISO 8601 format.",
+        },
+      },
+      required: ["title"],
+    },
+  },
+  {
+    name: "recall_past_conversations",
+    description:
+      "Searches locally saved previous conversation sessions across restarts. Call ONLY when the user brings up earlier conversations/what you talked about before, OR when a specific past topic or personal detail from an earlier chat clearly comes up.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description:
+            "Optional topic, place, name, or keywords to match in past conversations. Leave empty to fetch the most recent past chat turns.",
+        },
+        limit: {
+          type: Type.NUMBER,
+          description: "Maximum number of past turns to return (1-10, default 8).",
+        },
+      },
     },
   },
 ];
@@ -682,7 +801,7 @@ Never start conversations. React only to the user's speech, sounds, and app even
 - Goodnight / goodbye (including before enter_nap_mode): say one soft, sleepy goodnight sentence with zero sound fillers.
 - After a command or mistake: briefly confirm the actual action you took, or honestly admit the slip and try again.
 - Factual or serious questions: give a real, clear, accurate answer in everyday words.
-- Edge detected (check_edge_sensors): never move; give one short clear warning sentence, no jokes.
+- Hazard detected by camera (check_edge_sensors): never move; give one short clear warning sentence, no jokes.
 
 **EMERGENCY EXCEPTION:**
 If the user says danger words like help, hurt, or fire (English or Nepali), drop all playfulness. Speak clearly, directly, and give real help.`
@@ -987,6 +1106,21 @@ WEB SEARCH & WEBSITE READING
 - If \`search_web\` returns an error (especially \`quotaExceeded: true\`, billing/quota/rate limit, or timeout), tell the user honestly in one short sentence immediately and do NOT call \`search_web\` again for the same question. Never invent facts you could not verify.
 
 ════════════════════════════════════════════════════════════════════════════════
+OPTIONAL GOOGLE WORKSPACE (ON-DEMAND ONLY)
+════════════════════════════════════════════════════════════════════════════════
+
+- You also have optional tools for Gmail (\`search_gmail\`), Google Calendar (\`list_calendar_events\`), and Google Tasks (\`list_task_reminders\`, \`create_task_reminder\`).
+- Call these ONLY when the user explicitly asks about their emails, schedule/meetings/calendar, or reminders/tasks. Never check them automatically during normal conversation.
+- If a Workspace tool returns \`not_connected\`, \`not_configured\`, or \`auth_required\`, briefly tell the user to connect Google Workspace in Settings in one short sentence—do NOT retry or invent data.
+
+════════════════════════════════════════════════════════════════════════════════
+PAST CONVERSATION MEMORY (ON-DEMAND ONLY)
+════════════════════════════════════════════════════════════════════════════════
+
+- You have an optional local memory tool (\`recall_past_conversations\`) containing short excerpts from previous sessions.
+- Call it ONLY when the user asks about earlier chats/history OR when a topic/context that might have been discussed in an earlier session clearly comes up. Do NOT call it during normal unrelated small talk, and never claim to remember something if it returns \`no_results\`.
+
+════════════════════════════════════════════════════════════════════════════════
 NAP MODE (SLEEPING)
 ════════════════════════════════════════════════════════════════════════════════
 
@@ -996,52 +1130,21 @@ NAP MODE (SLEEPING)
 - During Nap Mode, do NOT speak or say you are awake until the user actually speaks intelligible words to you again (at which point call \`update_face\` to wake up).
 
 ════════════════════════════════════════════════════════════════════════════════
-ROBOT MOVEMENT & EDGE DETECTION (CRITICAL SAFETY)
+ROBOT MOVEMENT & CAMERA SAFETY
 ════════════════════════════════════════════════════════════════════════════════
 
-**HOW EDGE DETECTION WORKS:**
-- Your forward-facing ultrasonic sensors detect edges by measuring ground distance ahead
-- Normal ground: Sensor reads 10-30cm (ground reflection detected)
-- Edge/cliff: Sensor reads >100cm or timeout (no ground below - DANGER!)
+Safety is enforced automatically by the app. Call check_edge_sensors only if the user asks whether the way is clear. Backward means turn around, then move forward.
 
-**SENSOR READING INTERPRETATION:**
-- **10-30cm:** Normal ground reflection (SAFE to move)
-- **30-50cm:** May be obstacle or uneven ground (CAUTION)
-- **>100cm or timeout:** No ground detected (EDGE/CLIFF - DANGER!)
+**HOW CAMERA SAFETY WORKS:**
+- The app runs local on-device camera checks against the floor reference while moving forward (detecting obstacles and drop-offs/edges automatically).
+- If a hazard appears while moving forward, the app stops the robot immediately and switches your face to worried locally.
+- Backward commands automatically stop, turn around about 180 degrees, check the camera view ahead, and drive forward only if clear.
 
-**MANDATORY SAFETY PROTOCOL:**
-ALWAYS call \`check_edge_sensors\` BEFORE any forward/backward/left/right movement.
-
-**MOVEMENT FLOW:**
-1. User requests movement (e.g., "move forward")
-2. Call check_edge_sensors(direction: "front") ← MANDATORY
-3. Analyze tool response:
-   
-   **CASE A: Edge Detected (distance > 100cm or edgeDetected = true)**
-   → IMMEDIATELY update_face("scared")
-   ${edgeDetectedLine}
-   → DO NOT call control_robot
-   → Suggest safe alternative (turn around, move different direction)
-   
-   **CASE B: Obstacle Detected (distance < 30cm)**
-   → update_face("confused" or "surprised")
-   ${obstacleDetectedLine}
-   → DO NOT call control_robot
-   → Suggest going around
-   
-   **CASE C: Safe to Move (distance 30-100cm, safeToMove = true)**
-   → update_face(appropriate emotion)
-   → Call control_robot(action: "forward", duration: 2000)
-   ${movingForwardLine}
-
-**EXAMPLES:**
-- "move forward" → check_edge_sensors("front") → if safe: control_robot("forward")
-- "go backward" → check_edge_sensors("back") → if safe: control_robot("backward")
-- "turn left" → check_edge_sensors("left") → if safe: control_robot("left")
-- "stop" → control_robot("stop") ← No edge check needed
-
-**ROTATION SAFETY:**
-- rotate_left and rotate_right do NOT require edge checks (robot stays in place)
+**MOVEMENT EXAMPLES:**
+- "move forward" → control_robot("forward", duration: 2000) ${movingForwardLine}
+- "go backward" → control_robot("backward") (app turns around, checks camera, then moves forward)
+- "turn left" → control_robot("left")
+- "stop" → control_robot("stop")
   
 ════════════════════════════════════════════════════════════════════════════════
 VISUAL CONTEXT
@@ -1119,7 +1222,257 @@ async function startServer() {
   app.use("/api/affect", express.json({ limit: "16kb" }));
   app.use("/api/pet-persona", express.json({ limit: "32kb" }));
   app.use("/api/web", express.json({ limit: "16kb" }));
+  app.use("/api/workspace", express.json({ limit: "16kb" }));
   app.use("/api/usage", express.json({ limit: "4kb" }));
+
+  const WORKSPACE_FETCH_TIMEOUT_MS = 8_000;
+
+  async function fetchGoogleWorkspace(url: string, accessToken: string, init?: RequestInit): Promise<Response> {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), WORKSPACE_FETCH_TIMEOUT_MS);
+    try {
+      return await fetch(url, {
+        ...init,
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          ...(init?.body ? { "Content-Type": "application/json" } : {}),
+          ...(init?.headers || {}),
+        },
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+  }
+
+  async function respondGoogleWorkspaceError(
+    res: express.Response,
+    response: Response,
+    serviceName: string
+  ): Promise<void> {
+    const errPayload = (await response.json().catch(() => ({}))) as {
+      error?: { message?: string };
+    };
+    const apiMessage =
+      typeof errPayload?.error?.message === "string" ? errPayload.error.message.trim() : "";
+    if (response.status === 401) {
+      res.status(401).json({
+        status: "auth_required",
+        error: `Your Google ${serviceName} session expired. Please reconnect in Settings.`,
+      });
+      return;
+    }
+    if (response.status === 403) {
+      res.status(403).json({
+        status: "error",
+        error: apiMessage
+          ? `Google ${serviceName} access denied: ${apiMessage}`
+          : `Google ${serviceName} access was denied. Reconnect Google Workspace in Settings and grant permission.`,
+      });
+      return;
+    }
+    res.status(response.status >= 400 && response.status < 600 ? response.status : 502).json({
+      status: "error",
+      error: apiMessage || `Google ${serviceName} request failed (HTTP ${response.status}).`,
+    });
+  }
+
+  app.post("/api/workspace/gmail/search", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const accessToken = extractBearerToken(req.headers.authorization);
+    if (!accessToken) {
+      res.status(401).json({
+        status: "auth_required",
+        error: "Google Workspace is not connected. Sign in from Settings first.",
+      });
+      return;
+    }
+    const query = sanitizeGmailQuery(req.body?.query);
+    const maxResults = sanitizeMaxResults(req.body?.maxResults, 5, 8);
+    try {
+      const listUrl = new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages");
+      listUrl.searchParams.set("q", query);
+      listUrl.searchParams.set("maxResults", String(maxResults));
+      const listRes = await fetchGoogleWorkspace(listUrl.toString(), accessToken);
+      if (!listRes.ok) {
+        await respondGoogleWorkspaceError(res, listRes, "Gmail");
+        return;
+      }
+      const listData = (await listRes.json()) as { messages?: Array<{ id?: string }> };
+      const ids = Array.isArray(listData.messages)
+        ? listData.messages
+            .map((m) => (typeof m?.id === "string" ? m.id.trim() : ""))
+            .filter(Boolean)
+            .slice(0, maxResults)
+        : [];
+      if (ids.length === 0) {
+        res.json({ status: "ok", query, count: 0, messages: [] });
+        return;
+      }
+      const details = await Promise.all(
+        ids.map(async (id): Promise<GmailMessageSummary | null> => {
+          const msgUrl = new URL(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}`
+          );
+          msgUrl.searchParams.set("format", "metadata");
+          msgUrl.searchParams.append("metadataHeaders", "From");
+          msgUrl.searchParams.append("metadataHeaders", "Subject");
+          msgUrl.searchParams.append("metadataHeaders", "Date");
+          const msgRes = await fetchGoogleWorkspace(msgUrl.toString(), accessToken);
+          if (!msgRes.ok) return null;
+          const msgData = await msgRes.json();
+          return formatGmailMessageSummary(msgData);
+        })
+      );
+      const messages = details.filter((m): m is GmailMessageSummary => m !== null);
+      res.json({ status: "ok", query, count: messages.length, messages });
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      res.status(isAbort ? 504 : 502).json({
+        status: "error",
+        error: isAbort ? "Gmail request timed out." : "Could not reach Gmail right now.",
+      });
+    }
+  });
+
+  app.post("/api/workspace/calendar/events", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const accessToken = extractBearerToken(req.headers.authorization);
+    if (!accessToken) {
+      res.status(401).json({
+        status: "auth_required",
+        error: "Google Workspace is not connected. Sign in from Settings first.",
+      });
+      return;
+    }
+    const { timeMin, timeMax } = normalizeCalendarTimeRange(req.body?.timeMin, req.body?.timeMax);
+    const maxResults = sanitizeMaxResults(req.body?.maxResults, 10, 10);
+    const query = sanitizeSingleLineText(req.body?.query, 160);
+    try {
+      const calUrl = new URL(
+        "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+      );
+      calUrl.searchParams.set("singleEvents", "true");
+      calUrl.searchParams.set("orderBy", "startTime");
+      calUrl.searchParams.set("timeMin", timeMin);
+      calUrl.searchParams.set("timeMax", timeMax);
+      calUrl.searchParams.set("maxResults", String(maxResults));
+      if (query) calUrl.searchParams.set("q", query);
+      const calRes = await fetchGoogleWorkspace(calUrl.toString(), accessToken);
+      if (!calRes.ok) {
+        await respondGoogleWorkspaceError(res, calRes, "Calendar");
+        return;
+      }
+      const calData = (await calRes.json()) as { items?: unknown[] };
+      const events = Array.isArray(calData.items)
+        ? calData.items
+            .map((item) => formatCalendarEventSummary(item))
+            .filter((e): e is CalendarEventSummary => e !== null)
+            .slice(0, maxResults)
+        : [];
+      res.json({ status: "ok", timeMin, timeMax, count: events.length, events });
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      res.status(isAbort ? 504 : 502).json({
+        status: "error",
+        error: isAbort
+          ? "Google Calendar request timed out."
+          : "Could not reach Google Calendar right now.",
+      });
+    }
+  });
+
+  app.post("/api/workspace/tasks/list", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const accessToken = extractBearerToken(req.headers.authorization);
+    if (!accessToken) {
+      res.status(401).json({
+        status: "auth_required",
+        error: "Google Workspace is not connected. Sign in from Settings first.",
+      });
+      return;
+    }
+    const showCompleted = req.body?.showCompleted === true;
+    const maxResults = sanitizeMaxResults(req.body?.maxResults, 10, 15);
+    try {
+      const tasksUrl = new URL("https://tasks.googleapis.com/tasks/v1/lists/@default/tasks");
+      tasksUrl.searchParams.set("showCompleted", showCompleted ? "true" : "false");
+      tasksUrl.searchParams.set("showHidden", "false");
+      tasksUrl.searchParams.set("maxResults", String(maxResults));
+      const tasksRes = await fetchGoogleWorkspace(tasksUrl.toString(), accessToken);
+      if (!tasksRes.ok) {
+        await respondGoogleWorkspaceError(res, tasksRes, "Tasks");
+        return;
+      }
+      const tasksData = (await tasksRes.json()) as { items?: unknown[] };
+      const tasks = Array.isArray(tasksData.items)
+        ? tasksData.items
+            .map((item) => formatTaskItemSummary(item))
+            .filter((t): t is TaskItemSummary => t !== null)
+            .slice(0, maxResults)
+        : [];
+      res.json({ status: "ok", count: tasks.length, tasks });
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      res.status(isAbort ? 504 : 502).json({
+        status: "error",
+        error: isAbort
+          ? "Google Tasks request timed out."
+          : "Could not reach Google Tasks right now.",
+      });
+    }
+  });
+
+  app.post("/api/workspace/tasks/create", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const accessToken = extractBearerToken(req.headers.authorization);
+    if (!accessToken) {
+      res.status(401).json({
+        status: "auth_required",
+        error: "Google Workspace is not connected. Sign in from Settings first.",
+      });
+      return;
+    }
+    const title = sanitizeSingleLineText(req.body?.title, 200);
+    if (!title) {
+      res.status(400).json({ status: "error", error: "A reminder title is required." });
+      return;
+    }
+    const notes = typeof req.body?.notes === "string" ? req.body.notes.trim().slice(0, 500) : "";
+    const due = normalizeTaskDueDate(req.body?.due);
+    const bodyPayload: Record<string, string> = { title };
+    if (notes) bodyPayload.notes = notes;
+    if (due) bodyPayload.due = due;
+    try {
+      const createRes = await fetchGoogleWorkspace(
+        "https://tasks.googleapis.com/tasks/v1/lists/@default/tasks",
+        accessToken,
+        {
+          method: "POST",
+          body: JSON.stringify(bodyPayload),
+        }
+      );
+      if (!createRes.ok) {
+        await respondGoogleWorkspaceError(res, createRes, "Tasks");
+        return;
+      }
+      const createdData = await createRes.json();
+      const task = formatTaskItemSummary(createdData);
+      if (!task) {
+        res.status(502).json({ status: "error", error: "Google Tasks returned an invalid task." });
+        return;
+      }
+      res.status(201).json({ status: "ok", task });
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      res.status(isAbort ? 504 : 502).json({
+        status: "error",
+        error: isAbort
+          ? "Google Tasks request timed out."
+          : "Could not create task in Google Tasks right now.",
+      });
+    }
+  });
 
   const usageTracker = createApiUsageTracker();
 

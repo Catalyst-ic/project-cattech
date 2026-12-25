@@ -14,7 +14,7 @@ import {
   type WebSearchSource
 } from './services/geminiLiveService';
 import { EmoEmotion, EmoState, DynamicFaceConfig, VoiceConfig, QueueItem, VideoChapter, VideoChatMessage } from './types';
-import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle, Globe, ExternalLink, MessageSquare } from 'lucide-react';
+import { Power, Loader2, Mic, MicOff, Activity, Sliders, Settings, X, Trash2, Camera, Volume2, PlayCircle, MessageSquare, Mail } from 'lucide-react';
 import { analyzeVoiceBand, createVadState, downsampleBuffer, evaluateVoiceActivity, resetVadState } from './utils/audioUtils';
 import {
   createStreamingTimeStretcher,
@@ -43,6 +43,23 @@ import {
   type WebSearchMode,
   type WebSearchResultItem,
 } from './utils/webSearchUtils';
+import { ContextOverlayCard, type ContextOverlayState } from './components/ContextOverlayCard';
+import { GoogleSignInButton } from './components/GoogleSignInButton';
+import {
+  clearWorkspaceAccessToken,
+  connectWorkspace,
+  disconnectWorkspace,
+  getWorkspaceAccessToken,
+  initWorkspaceAuth,
+  isWorkspaceAuthConfigured,
+} from './services/googleWorkspaceAuth';
+import type {
+  WorkspaceCalendarListResult,
+  WorkspaceGmailSearchResult,
+  WorkspaceTasksCreateResult,
+  WorkspaceTasksListResult,
+  WorkspaceToolStatus,
+} from './utils/workspaceUtils';
 import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex, resolveMoveDestinationIndex, resolveQueueIndex } from './utils/musicQueueUtils';
 import {
   computeQuestionOffAt,
@@ -106,7 +123,15 @@ import {
   type AudioTimelineSnapshot,
   type ConfirmedInterruptState,
 } from './utils/interruptUtils';
-import { EdgeDetectionService } from './services/edgeDetection';
+import { VisionSafetyService, type VisionSafetyReading } from './services/edgeDetection';
+import { VisionDebugOverlay } from './components/VisionDebugOverlay';
+import {
+  RobotSafetyController,
+  performClosedLoopHalfTurn,
+  readStoredHalfTurnMs,
+  saveStoredHalfTurnMs,
+  type SafetyCheckOutcome,
+} from './utils/robotSafetyController';
 import { RobotJoystick, JoystickDirection } from './components/RobotJoystick';
 import { AnimatePresence, motion } from 'framer-motion';
 
@@ -219,7 +244,6 @@ const App: React.FC = () => {
     movementDirection: undefined,
     obstacleDetected: false,
     obstacleDirection: undefined,
-    avoidanceEnabled: true,
     musicState: { isActive: false },
     edgeDetected: false,
     edgeDirection: undefined,
@@ -430,10 +454,23 @@ const App: React.FC = () => {
   const [memoryClearedNotice, setMemoryClearedNotice] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [isRobotConnected, setIsRobotConnected] = useState(false);
-  const [avoidanceEnabled, setAvoidanceEnabled] = useState(true);
   const [autonomousMotionEnabled, setAutonomousMotionEnabled] = useState(true);
   const [enableCamera, setEnableCamera] = useState(true);
   const [isCameraStreaming, setIsCameraStreaming] = useState(false);
+  const [floorCalStatus, setFloorCalStatus] = useState<string | null>(null);
+  const [halfTurnMs, setHalfTurnMs] = useState<number>(() => readStoredHalfTurnMs());
+  const halfTurnMsRef = useRef<number>(halfTurnMs);
+  halfTurnMsRef.current = halfTurnMs;
+  const [isCalibratingTurn, setIsCalibratingTurn] = useState(false);
+  const turnCalStartedAtRef = useRef<number>(0);
+  const isVisionDebug = React.useMemo(() => {
+    try {
+      return typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('visiondebug') === '1';
+    } catch {
+      return false;
+    }
+  }, []);
+  const [visionDebugReading, setVisionDebugReading] = useState<VisionSafetyReading | null>(null);
   const [liveAIResponse, setLiveAIResponse] = useState('');
   const liveAIResponseRef = useRef<string>('');
   liveAIResponseRef.current = liveAIResponse;
@@ -449,6 +486,8 @@ const App: React.FC = () => {
   const outputAnalyserRef = useRef<AnalyserNode | null>(null);
   const outputLevelRef = useRef<number>(0);
   const bluetoothRobotRef = useRef<BluetoothRobotService | null>(null);
+  const visionSafetyRef = useRef<VisionSafetyService | null>(null);
+  const robotSafetyControllerRef = useRef<RobotSafetyController | null>(null);
   const geminiServiceRef = useRef<GeminiLiveService | null>(null);
   const nextStartTimeRef = useRef<number>(0);
   const audioSourcesRef = useRef<AudioBufferSourceNode[]>([]);
@@ -462,6 +501,96 @@ const App: React.FC = () => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoIntervalRef = useRef<any>(null);
+
+  const getVisionSafety = useCallback((): VisionSafetyService => {
+    if (!visionSafetyRef.current) {
+      visionSafetyRef.current = new VisionSafetyService({
+        getVideoElement: () => videoRef.current,
+        getVideoStream: () => videoStreamRef.current,
+        onDebugUpdate: isVisionDebug
+          ? (reading) => setVisionDebugReading(reading)
+          : undefined,
+      });
+    }
+    return visionSafetyRef.current;
+  }, [isVisionDebug]);
+
+  const handleHazardStop = useCallback((outcome: SafetyCheckOutcome) => {
+    const isCliff = outcome.hazardType === 'cliff';
+    const dir = outcome.direction || 'front';
+    const note = outcome.reason || `Camera detected ${isCliff ? 'drop-off' : 'obstacle'} (${dir}); robot stopped.`;
+    setEmoState((prev) => ({
+      ...prev,
+      emotion: EmoEmotion.DYNAMIC,
+      dynamicConfig: { label: 'worried', intensity: 'soft' },
+      isMoving: false,
+      movementDirection: 'stop',
+      obstacleDetected: !isCliff,
+      obstacleDirection: !isCliff ? dir : undefined,
+      edgeDetected: isCliff,
+      edgeDirection: isCliff ? dir : undefined,
+      edgeDistance: isCliff ? 200 : 20,
+    }));
+    // Non-response-triggering contextUpdate so the model knows why movement stopped without firing a turn
+    geminiServiceRef.current?.pushSafetyContextNote(note);
+  }, []);
+
+  const getRobotSafetyController = useCallback((): RobotSafetyController => {
+    if (!robotSafetyControllerRef.current) {
+      robotSafetyControllerRef.current = new RobotSafetyController({
+        sendCommand: async (cmd) => {
+          if (!bluetoothRobotRef.current?.getConnectionStatus()) return false;
+          return bluetoothRobotRef.current.sendCommand(cmd);
+        },
+        checkFront: async () => {
+          const reading = await getVisionSafety().checkEdge('front');
+          return {
+            detected: reading.detected,
+            hazardType: reading.hazardType,
+            direction: reading.direction === 'left' || reading.direction === 'right' ? reading.direction : reading.detected ? 'front' : undefined,
+            clearestSide: reading.clearestSide,
+            reason: reading.reason,
+          };
+        },
+        startMonitoring: (onHazard) => {
+          getVisionSafety().startMonitoring((reading) => {
+            onHazard({
+              detected: reading.detected,
+              hazardType: reading.hazardType,
+              direction: reading.direction === 'left' || reading.direction === 'right' ? reading.direction : reading.detected ? 'front' : undefined,
+              clearestSide: reading.clearestSide,
+              reason: reading.reason,
+            });
+          });
+        },
+        stopMonitoring: () => {
+          getVisionSafety().stopMonitoring();
+        },
+        onHazardStop: handleHazardStop,
+        turnHalf: async ({ isCancelled }) => {
+          await performClosedLoopHalfTurn({
+            sendCommand: async (cmd) => {
+              if (!bluetoothRobotRef.current?.getConnectionStatus()) return false;
+              return bluetoothRobotRef.current.sendCommand(cmd);
+            },
+            fallbackMs: halfTurnMsRef.current,
+            isCancelled,
+          });
+        },
+      });
+    }
+    return robotSafetyControllerRef.current;
+  }, [getVisionSafety, handleHazardStop]);
+
+  useEffect(() => {
+    return () => {
+      visionSafetyRef.current?.dispose();
+    };
+  }, []);
+
+  useEffect(() => {
+    visionSafetyRef.current?.notifyMotionState(Boolean(emoState.isMoving));
+  }, [emoState.isMoving]);
 
   // Use a Ref for enableCamera so the callback always sees the current value
   const enableCameraRef = useRef(enableCamera);
@@ -515,11 +644,8 @@ const App: React.FC = () => {
   });
   const WEB_SOURCES_AUTO_DISMISS_MS = 7000;
   const WEB_SOURCES_UNSPOKEN_SAFETY_MS = 12000;
-  const [webSourcesState, setWebSourcesState] = useState<{
-    query: string;
-    sources: WebSearchSource[];
-  } | null>(null);
-  const webSourcesStateRef = useRef(webSourcesState);
+  const [webSourcesState, setWebSourcesState] = useState<ContextOverlayState | null>(null);
+  const webSourcesStateRef = useRef<ContextOverlayState | null>(webSourcesState);
   webSourcesStateRef.current = webSourcesState;
   const webSourcesDismissTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const webSourcesTurnSpokenRef = useRef(false);
@@ -539,9 +665,129 @@ const App: React.FC = () => {
       setWebSourcesState(null);
     }
   }, [clearWebSourcesDismissTimer]);
+  const showContextOverlay = useCallback((next: ContextOverlayState) => {
+    clearWebSourcesDismissTimer();
+    webSourcesTurnSpokenRef.current = false;
+    webSourcesShownAtRef.current = Date.now();
+    webSourcesStateRef.current = next;
+    setWebSourcesState(next);
+  }, [clearWebSourcesDismissTimer]);
   useEffect(() => {
     return () => clearWebSourcesDismissTimer();
   }, [clearWebSourcesDismissTimer]);
+  const workspaceConfigured = isWorkspaceAuthConfigured();
+  const [workspaceEmail, setWorkspaceEmail] = useState<string | null>(null);
+  const [workspaceConnected, setWorkspaceConnected] = useState<boolean>(false);
+  const [workspaceConnecting, setWorkspaceConnecting] = useState<boolean>(false);
+  const [workspaceNotice, setWorkspaceNotice] = useState<string | null>(null);
+  const workspaceTokenRef = useRef<string | null>(null);
+  useEffect(() => {
+    return initWorkspaceAuth(
+      (signedInUser, accessToken) => {
+        workspaceTokenRef.current = accessToken;
+        setWorkspaceEmail(signedInUser.email || signedInUser.displayName || 'Google Account');
+        setWorkspaceConnected(true);
+      },
+      () => {
+        workspaceTokenRef.current = null;
+        setWorkspaceEmail(null);
+        setWorkspaceConnected(false);
+      }
+    );
+  }, []);
+  const handleConnectWorkspace = useCallback(async () => {
+    if (!isWorkspaceAuthConfigured()) {
+      setWorkspaceNotice('Google Workspace OAuth setup is still finishing. Please try again after setup completes.');
+      return;
+    }
+    setWorkspaceConnecting(true);
+    setWorkspaceNotice(null);
+    try {
+      const result = await connectWorkspace();
+      workspaceTokenRef.current = result.accessToken;
+      setWorkspaceEmail(result.user.email || result.user.displayName || 'Google Account');
+      setWorkspaceConnected(true);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      setWorkspaceNotice(
+        msg || 'Sign-in was cancelled or blocked. Allow pop-ups and try again.'
+      );
+    } finally {
+      setWorkspaceConnecting(false);
+    }
+  }, []);
+  const handleDisconnectWorkspace = useCallback(async () => {
+    workspaceTokenRef.current = null;
+    setWorkspaceEmail(null);
+    setWorkspaceConnected(false);
+    setWorkspaceNotice(null);
+    await disconnectWorkspace();
+  }, []);
+  const callWorkspaceProxy = useCallback(
+    async <T extends { status: WorkspaceToolStatus; message?: string; error?: string }>(
+      endpoint: string,
+      payload: Record<string, unknown>
+    ): Promise<T> => {
+      if (!isWorkspaceAuthConfigured()) {
+        return {
+          status: 'not_configured',
+          message:
+            'Google Workspace is not set up in this app yet. Finish connecting Google Workspace in Settings first.',
+        } as T;
+      }
+      const token = getWorkspaceAccessToken() || workspaceTokenRef.current;
+      if (!token) {
+        return {
+          status: 'not_connected',
+          message:
+            'Google Workspace is not connected yet. Open Settings and click Sign in with Google to allow access.',
+        } as T;
+      }
+      const controller = new AbortController();
+      const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
+      try {
+        const response = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify(payload),
+          signal: controller.signal,
+        });
+        const data = (await response.json().catch(() => ({}))) as Record<string, unknown>;
+        if (response.status === 401 || data?.status === 'auth_required') {
+          clearWorkspaceAccessToken();
+          workspaceTokenRef.current = null;
+          setWorkspaceEmail(null);
+          setWorkspaceConnected(false);
+          const msg =
+            typeof data?.error === 'string' && data.error.trim()
+              ? data.error.trim()
+              : 'Your Google Workspace session expired. Please reconnect in Settings.';
+          setWorkspaceNotice(msg);
+          return { status: 'auth_required', message: msg } as T;
+        }
+        if (!response.ok) {
+          const msg =
+            typeof data?.error === 'string' && data.error.trim()
+              ? data.error.trim()
+              : `Google Workspace request failed (HTTP ${response.status}).`;
+          return { status: 'error', error: msg, message: msg } as T;
+        }
+        return data as T;
+      } catch (err) {
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const msg = isAbort
+          ? 'Google Workspace request timed out. Please try again.'
+          : 'Could not reach Google Workspace right now.';
+        return { status: 'error', error: msg, message: msg } as T;
+      } finally {
+        window.clearTimeout(timeoutId);
+      }
+    },
+    []
+  );
   const [musicDuckGain, setMusicDuckGain] = useState<number>(1);
   const musicDuckerRef = useRef(createMusicDucker());
   const musicDuckGainRef = useRef<number>(1);
@@ -3041,8 +3287,8 @@ const App: React.FC = () => {
   const handleManualMoveStart = useCallback((direction: 'forward' | 'backward' | 'left' | 'right') => {
     manualActiveDirRef.current = direction;
     triggerHaptic(25);
-    void bluetoothRobotRef.current?.sendCommand(direction);
-  }, [triggerHaptic]);
+    void getRobotSafetyController().dispatch(direction, { holdUntilRelease: true });
+  }, [triggerHaptic, getRobotSafetyController]);
 
   const handleManualMoveEnd = useCallback((direction?: string) => {
     if (direction && manualActiveDirRef.current !== direction) {
@@ -3050,14 +3296,14 @@ const App: React.FC = () => {
     }
     manualActiveDirRef.current = null;
     triggerHaptic(12);
-    void bluetoothRobotRef.current?.sendCommand('stop');
-  }, [triggerHaptic]);
+    void getRobotSafetyController().stop();
+  }, [triggerHaptic, getRobotSafetyController]);
 
   const handleManualStop = useCallback(() => {
     manualActiveDirRef.current = null;
     triggerHaptic([20, 30, 20]);
-    void bluetoothRobotRef.current?.sendCommand('stop');
-  }, [triggerHaptic]);
+    void getRobotSafetyController().stop();
+  }, [triggerHaptic, getRobotSafetyController]);
 
   const handleJoystickChange = useCallback((direction: JoystickDirection, vector: { x: number; y: number }) => {
     const isMoving = direction !== 'stop';
@@ -3066,16 +3312,17 @@ const App: React.FC = () => {
       isMoving,
       movementDirection: isMoving ? direction : undefined,
       movementVector: isMoving ? vector : undefined,
-      obstacleDetected: false
+      obstacleDetected: false,
+      edgeDetected: false,
     }));
 
     if (direction !== lastJoystickCommandRef.current) {
       lastJoystickCommandRef.current = direction;
       if (bluetoothRobotRef.current?.getConnectionStatus()) {
-        void bluetoothRobotRef.current.sendCommand(direction);
+        void getRobotSafetyController().dispatch(direction, { holdUntilRelease: direction !== 'stop' });
       }
     }
-  }, []);
+  }, [getRobotSafetyController]);
 
   const prefetchUpcomingQueue = useCallback((mode: 'original' | 'karaoke') => {
     const upcoming = musicQueueRef.current.slice(0, 2);
@@ -4576,60 +4823,13 @@ const App: React.FC = () => {
               ...prev,
               isMoving,
               movementDirection: direction,
-              obstacleDetected: false
+              ...(isMoving ? { obstacleDetected: false, edgeDetected: false } : {})
             }));
-          },
-          (direction, distance) => {
-            console.log(`[App] Obstacle detected: ${direction} at ${distance}cm`);
-            setEmoState(prev => ({
-              ...prev,
-              emotion: EmoEmotion.DYNAMIC,
-              dynamicConfig: { label: 'worried', intensity: 'soft' },
-              obstacleDetected: true,
-              obstacleDirection: direction,
-              isMoving: false
-            }));
-
-            setTimeout(() => {
-              setEmoState(prev => {
-                if (prev.obstacleDetected && prev.emotion === EmoEmotion.DYNAMIC && prev.dynamicConfig?.label === 'worried') {
-                  return {
-                    ...prev,
-                    emotion: EmoEmotion.NEUTRAL,
-                    dynamicConfig: { label: 'NEUTRAL' },
-                    obstacleDetected: false
-                  };
-                }
-                return prev;
-              });
-            }, 2000);
-          },
-          (newDirection) => {
-            console.log(`[App] Avoiding obstacle, new direction: ${newDirection}`);
-            setEmoState(prev => ({
-              ...prev,
-              emotion: EmoEmotion.RELIEVED,
-              dynamicConfig: { label: 'AVOIDED!' },
-              movementDirection: newDirection
-            }));
-
-            setTimeout(() => {
-              setEmoState(prev => {
-                if (prev.emotion === EmoEmotion.RELIEVED && prev.dynamicConfig?.label === 'AVOIDED!') {
-                  return {
-                    ...prev,
-                    emotion: EmoEmotion.NEUTRAL,
-                    dynamicConfig: { label: 'NEUTRAL' }
-                  };
-                }
-                return prev;
-              });
-            }, 2500);
           }
         );
       }
 
-      const edgeDetection = new EdgeDetectionService(true);
+      const visionSafety = getVisionSafety();
 
       const gemini = new GeminiLiveService(outCtx, {
         manualVad: Boolean(
@@ -4705,16 +4905,24 @@ const App: React.FC = () => {
               ) {
                 const lowerTranscript = trimmedTranscript.toLowerCase();
                 const isExplicitFollowUp =
-                  /\b(more|details?|source|sources|link|links|website|article|that|it|this)\b|(?:अझ|थप|त्यो|यसको|त्यसको|लिंक|स्रोत|जानकारी)/iu.test(
+                  /\b(more|details?|source|sources|link|links|website|article|that|it|this|email|emails|inbox|mail|sender|calendar|event|events|meeting|meetings|schedule|task|tasks|reminder|reminders)\b|(?:अझ|थप|त्यो|यसको|त्यसको|लिंक|स्रोत|जानकारी|इमेल|मेल|क्यालेन्डर|मिटिङ|रिमाइन्डर|टास्क)/iu.test(
                     lowerTranscript
                   );
-                const queryTokens = activeWebSources.query
+                const topicText =
+                  activeWebSources.kind === 'web'
+                    ? activeWebSources.query
+                    : activeWebSources.kind === 'gmail'
+                      ? `${activeWebSources.query} ${activeWebSources.messages.map((m) => `${m.from} ${m.subject}`).join(' ')}`
+                      : activeWebSources.kind === 'calendar'
+                        ? `${activeWebSources.query || ''} ${activeWebSources.events.map((e) => e.title).join(' ')}`
+                        : activeWebSources.tasks.map((t) => t.title).join(' ');
+                const queryTokens = topicText
                   .toLowerCase()
                   .split(/[^\p{L}\p{M}\p{N}]+/u)
                   .filter(
                     (tok) =>
                       tok.length >= 3 &&
-                      !['the', 'and', 'for', 'with', 'about', 'what', 'where', 'when', 'who', 'how', 'from', 'nepal', 'news', 'today', 'latest'].includes(tok)
+                      !['the', 'and', 'for', 'with', 'about', 'what', 'where', 'when', 'who', 'how', 'from', 'nepal', 'news', 'today', 'latest', 'inbox'].includes(tok)
                   );
                 const sharesTopic = queryTokens.some((tok) => lowerTranscript.includes(tok));
                 if (!isExplicitFollowUp && !sharesTopic) {
@@ -5284,13 +5492,9 @@ const App: React.FC = () => {
         onRobotControl: async (action: string, duration?: number) => {
           if (bluetoothRobotRef.current && bluetoothRobotRef.current.getConnectionStatus()) {
             console.log('[App] Robot command:', action);
-            await bluetoothRobotRef.current.sendCommand(action);
-
-            if (duration) {
-              setTimeout(() => {
-                bluetoothRobotRef.current?.sendCommand('stop');
-              }, duration);
-            }
+            await getRobotSafetyController().dispatch(action, {
+              durationMs: typeof duration === 'number' && duration > 0 ? duration : undefined,
+            });
           } else {
             console.warn('[App] Robot not connected');
           }
@@ -5726,7 +5930,8 @@ const App: React.FC = () => {
           webSourcesTurnSpokenRef.current = false;
           if (
             webSourcesStateRef.current &&
-            webSourcesStateRef.current.query.trim().toLowerCase() !== args.query.trim().toLowerCase()
+            (webSourcesStateRef.current.kind !== 'web' ||
+              webSourcesStateRef.current.query.trim().toLowerCase() !== args.query.trim().toLowerCase())
           ) {
             dismissWebSources();
           }
@@ -5838,13 +6043,14 @@ const App: React.FC = () => {
                 message: 'No matching public web results were found for that query.',
               };
             }
-            if (safeSources.length > 0) {
-              clearWebSourcesDismissTimer();
-              webSourcesTurnSpokenRef.current = false;
-              webSourcesShownAtRef.current = Date.now();
-              const nextSourcesState = { query: args.query, sources: safeSources };
-              webSourcesStateRef.current = nextSourcesState;
-              setWebSourcesState(nextSourcesState);
+            if (safeSources.length > 0 || resolvedAnswer) {
+              showContextOverlay({
+                kind: 'web',
+                query: args.query,
+                ...(resolvedAnswer ? { summary: resolvedAnswer } : {}),
+                sources: safeSources,
+                ...(safeResults.length > 0 ? { results: safeResults } : {}),
+              });
             } else {
               dismissWebSources();
             }
@@ -5874,6 +6080,73 @@ const App: React.FC = () => {
           } finally {
             window.clearTimeout(timeoutId);
           }
+        },
+        onWorkspaceGmailSearch: async (args) => {
+          const res = await callWorkspaceProxy<WorkspaceGmailSearchResult>('/api/workspace/gmail/search', {
+            query: args.query,
+            maxResults: args.maxResults,
+          });
+          if (res.status === 'ok' && Array.isArray(res.messages) && res.messages.length > 0) {
+            showContextOverlay({
+              kind: 'gmail',
+              query: res.query || args.query || 'in:inbox',
+              messages: res.messages.slice(0, 8),
+            });
+          } else {
+            dismissWebSources();
+          }
+          return res;
+        },
+        onWorkspaceCalendarList: async (args) => {
+          const res = await callWorkspaceProxy<WorkspaceCalendarListResult>('/api/workspace/calendar/events', {
+            timeMin: args.timeMin,
+            timeMax: args.timeMax,
+            query: args.query,
+            maxResults: args.maxResults,
+          });
+          if (res.status === 'ok' && Array.isArray(res.events) && res.events.length > 0) {
+            showContextOverlay({
+              kind: 'calendar',
+              query: args.query,
+              events: res.events.slice(0, 10),
+            });
+          } else {
+            dismissWebSources();
+          }
+          return res;
+        },
+        onWorkspaceTasksList: async (args) => {
+          const res = await callWorkspaceProxy<WorkspaceTasksListResult>('/api/workspace/tasks/list', {
+            showCompleted: args.showCompleted,
+            maxResults: args.maxResults,
+          });
+          if (res.status === 'ok' && Array.isArray(res.tasks) && res.tasks.length > 0) {
+            showContextOverlay({
+              kind: 'tasks',
+              mode: 'list',
+              tasks: res.tasks.slice(0, 15),
+            });
+          } else {
+            dismissWebSources();
+          }
+          return res;
+        },
+        onWorkspaceTasksCreate: async (args) => {
+          const res = await callWorkspaceProxy<WorkspaceTasksCreateResult>('/api/workspace/tasks/create', {
+            title: args.title,
+            notes: args.notes,
+            due: args.due,
+          });
+          if (res.status === 'ok' && res.task) {
+            showContextOverlay({
+              kind: 'tasks',
+              mode: 'created',
+              tasks: [res.task],
+            });
+          } else {
+            dismissWebSources();
+          }
+          return res;
         },
         onVideoControl: async (fullscreen) => {
           videoFullscreenRef.current = fullscreen;
@@ -5919,13 +6192,15 @@ const App: React.FC = () => {
           };
         },
         onEdgeCheck: async (direction: string) => {
-          const result = await edgeDetection.checkEdge(direction);
+          const result = await visionSafety.checkEdge(direction);
 
           setEmoState(prev => ({
             ...prev,
-            edgeDetected: result.detected,
-            edgeDirection: result.direction,
-            edgeDistance: result.distance
+            edgeDetected: result.detected && result.hazardType === 'cliff',
+            edgeDirection: result.detected && result.hazardType === 'cliff' ? result.direction : undefined,
+            edgeDistance: result.distance,
+            obstacleDetected: result.detected && result.hazardType === 'obstacle',
+            obstacleDirection: result.detected && result.hazardType === 'obstacle' ? result.direction : undefined,
           }));
 
           return result;
@@ -6156,7 +6431,6 @@ const App: React.FC = () => {
       movementDirection: undefined,
       obstacleDetected: false,
       obstacleDirection: undefined,
-      avoidanceEnabled: true,
       musicState: { isActive: false },
       edgeDetected: false,
       edgeDirection: undefined,
@@ -6282,51 +6556,8 @@ const App: React.FC = () => {
         onClose={dismissMediaPicker}
       />
 
-      {webSourcesState && webSourcesState.sources.length > 0 && (
-        <aside
-          aria-label="Web search sources"
-          className="fixed bottom-4 left-4 z-40 max-w-sm rounded-xl border border-cyan-400/25 bg-slate-950/80 p-3 text-slate-100 shadow-2xl backdrop-blur-md"
-        >
-          <div className="mb-2 flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-1.5 text-[11px] font-medium uppercase tracking-wider text-cyan-300">
-              <Globe className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{webSourcesState.query}</span>
-            </div>
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                dismissWebSources();
-              }}
-              aria-label="Dismiss web sources"
-              className="rounded-md p-1 text-slate-400 transition hover:bg-white/10 hover:text-white"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <ul className="flex flex-col gap-1.5">
-            {webSourcesState.sources.map((src) => (
-              <li key={src.url}>
-                <a
-                  href={src.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="group flex items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs transition hover:border-cyan-400/40 hover:bg-cyan-500/10"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate font-medium text-slate-100 group-hover:text-cyan-200">
-                      {src.title}
-                    </div>
-                    <div className="truncate text-[10px] text-slate-400">
-                      {src.hostname}
-                    </div>
-                  </div>
-                  <ExternalLink className="h-3 w-3 shrink-0 text-slate-400 group-hover:text-cyan-300" />
-                </a>
-              </li>
-            ))}
-          </ul>
-        </aside>
+      {webSourcesState && (
+        <ContextOverlayCard state={webSourcesState} onDismiss={dismissWebSources} />
       )}
 
       <canvas ref={canvasRef} className="hidden" />
@@ -6337,6 +6568,8 @@ const App: React.FC = () => {
         muted
         playsInline
       />
+
+      {isVisionDebug && <VisionDebugOverlay reading={visionDebugReading} />}
 
       {!emoState.isConnected && (
         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
@@ -6573,11 +6806,6 @@ const App: React.FC = () => {
                           {emoState.isMoving && (
                             <span className="block text-center text-[10px] text-purple-400 mt-1">
                               MOVING: {emoState.movementDirection?.toUpperCase()}
-                            </span>
-                          )}
-                          {emoState.avoidanceEnabled !== undefined && (
-                            <span className={`block text-center text-[9px] mt-1 ${emoState.avoidanceEnabled ? 'text-green-400' : 'text-gray-500'}`}>
-                              {emoState.avoidanceEnabled ? '🛡️ PROTECTED' : '⚠️ MANUAL'}
                             </span>
                           )}
                         </>
@@ -6880,6 +7108,49 @@ const App: React.FC = () => {
                 </div>
               </div>
 
+              {/* Google Workspace (Optional) */}
+              <div className="pt-6 border-t border-white/10">
+                <div className="flex items-center gap-2 mb-2 text-[10px] font-mono text-cyan-400 opacity-80 uppercase tracking-widest font-semibold">
+                  <Mail size={12} />
+                  <span>Google Workspace (Optional)</span>
+                </div>
+                <p className="text-[10px] text-white/45 mb-3 leading-relaxed">
+                  Off by default. Connect only if you want Cattech to search Gmail (read-only), check Calendar events (read-only), or list and create Google Tasks reminders when you explicitly ask.
+                </p>
+                {workspaceConnected ? (
+                  <div className="space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 bg-white/5 border border-emerald-500/30 rounded-xl px-3 py-2.5">
+                      <div className="min-w-0">
+                        <div className="text-[10px] font-mono uppercase tracking-wider text-emerald-300">Connected</div>
+                        <div className="text-xs text-white/85 truncate">{workspaceEmail || 'Google Account'}</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleDisconnectWorkspace()}
+                        className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-[10px] font-mono uppercase tracking-wider text-white/80 hover:text-red-200 transition-colors shrink-0"
+                      >
+                        Disconnect
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <GoogleSignInButton
+                    onClick={() => void handleConnectWorkspace()}
+                    loading={workspaceConnecting}
+                    disabled={!workspaceConfigured}
+                    label="Connect Google Workspace"
+                  />
+                )}
+                {!workspaceConfigured && !workspaceConnected && (
+                  <p className="text-[10px] text-amber-300/80 mt-2">
+                    OAuth client configuration is pending. Once finished, you can sign in here anytime.
+                  </p>
+                )}
+                {workspaceNotice && (
+                  <p className="text-[10px] text-amber-300/90 mt-2">{workspaceNotice}</p>
+                )}
+              </div>
+
               {/* Robot Body */}
               <div className="pt-6 border-t border-white/10">
                 <label className="block text-[10px] font-mono text-purple-500/70 mb-2 uppercase tracking-widest font-semibold">Robot Body Connection</label>
@@ -6909,32 +7180,59 @@ const App: React.FC = () => {
                   {isRobotConnected ? 'HC-05 Bluetooth connected' : 'Connect via HC-05 module'}
                 </p>
 
+                <div className="mt-4 space-y-2.5">
+                  <div className="flex gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const ok = getVisionSafety().calibrateFloor();
+                        setFloorCalStatus(
+                          ok
+                            ? 'Floor reference updated from current camera frame.'
+                            : 'Turn on camera first to calibrate the floor.'
+                        );
+                      }}
+                      className="flex-1 rounded-xl border border-cyan-500/30 bg-cyan-500/10 hover:bg-cyan-500/20 px-3 py-2 text-[10px] font-mono uppercase tracking-wider text-cyan-200 transition-colors"
+                    >
+                      Calibrate floor
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!isCalibratingTurn) {
+                          if (!bluetoothRobotRef.current?.getConnectionStatus()) {
+                            setFloorCalStatus('Connect the robot body first to calibrate a half turn.');
+                            return;
+                          }
+                          turnCalStartedAtRef.current = Date.now();
+                          setIsCalibratingTurn(true);
+                          setFloorCalStatus('Tap again once the robot finishes ~180°.');
+                          void bluetoothRobotRef.current.sendCommand('rotate_right');
+                        } else {
+                          const elapsed = Math.max(250, Date.now() - turnCalStartedAtRef.current);
+                          const saved = saveStoredHalfTurnMs(elapsed);
+                          setHalfTurnMs(saved);
+                          setIsCalibratingTurn(false);
+                          setFloorCalStatus(`Saved half-turn fallback: ${saved}ms.`);
+                          void bluetoothRobotRef.current?.sendCommand('stop');
+                        }
+                      }}
+                      className={`flex-1 rounded-xl border px-3 py-2 text-[10px] font-mono uppercase tracking-wider transition-colors ${
+                        isCalibratingTurn
+                          ? 'border-amber-400/60 bg-amber-500/25 text-amber-200 animate-pulse'
+                          : 'border-purple-500/30 bg-purple-500/10 hover:bg-purple-500/20 text-purple-200'
+                      }`}
+                    >
+                      {isCalibratingTurn ? 'Stop turn' : 'Calibrate turn'}
+                    </button>
+                  </div>
+                  <p className="text-[9px] text-white/35">
+                    {floorCalStatus || `Camera safety active while moving. Half-turn fallback: ${halfTurnMs}ms.`}
+                  </p>
+                </div>
+
                 {isRobotConnected && (
                   <div className="mt-4 space-y-3">
-                    <label className="flex items-center justify-between cursor-pointer">
-                      <span className="text-[10px] font-mono text-purple-500/70 uppercase tracking-widest">
-                        Obstacle Avoidance
-                      </span>
-                      <div className="relative">
-                        <input
-                          type="checkbox"
-                          checked={avoidanceEnabled}
-                          onChange={async (e) => {
-                            const enabled = e.target.checked;
-                            setAvoidanceEnabled(enabled);
-                            await bluetoothRobotRef.current?.toggleAvoidance(enabled);
-                            setEmoState(prev => ({ ...prev, avoidanceEnabled: enabled }));
-                          }}
-                          className="sr-only"
-                        />
-                        <div className={`w-14 h-7 rounded-full transition-colors ${avoidanceEnabled ? 'bg-green-500' : 'bg-gray-600'
-                          }`}>
-                          <div className={`w-5 h-5 bg-white rounded-full shadow-md transform transition-transform duration-200 mt-1 ml-1 ${avoidanceEnabled ? 'translate-x-7' : 'translate-x-0'
-                            }`}></div>
-                        </div>
-                      </div>
-                    </label>
-
                     <label className="flex items-center justify-between cursor-pointer">
                       <span className="text-[10px] font-mono text-purple-500/70 uppercase tracking-widest">
                         Autonomous Body Language
