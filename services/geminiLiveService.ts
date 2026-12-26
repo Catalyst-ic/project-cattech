@@ -22,11 +22,17 @@ import {
 } from "../utils/webSearchUtils";
 import {
     buildCalendarToolPayload,
+    buildContactsToolPayload,
     buildGmailToolPayload,
+    buildTelUri,
     buildTasksCreateToolPayload,
     buildTasksListToolPayload,
+    type InitiatePhoneCallArgs,
+    type InitiatePhoneCallResult,
     type WorkspaceCalendarListArgs,
     type WorkspaceCalendarListResult,
+    type WorkspaceContactsSearchArgs,
+    type WorkspaceContactsSearchResult,
     type WorkspaceGmailSearchArgs,
     type WorkspaceGmailSearchResult,
     type WorkspaceTasksCreateArgs,
@@ -337,6 +343,12 @@ interface ServiceConfig {
     onWorkspaceTasksCreate?: (
         args: WorkspaceTasksCreateArgs
     ) => Promise<WorkspaceTasksCreateResult | void> | WorkspaceTasksCreateResult | void;
+    onWorkspaceContactsSearch?: (
+        args: WorkspaceContactsSearchArgs
+    ) => Promise<WorkspaceContactsSearchResult | void> | WorkspaceContactsSearchResult | void;
+    onInitiatePhoneCall?: (
+        args: InitiatePhoneCallArgs
+    ) => Promise<InitiatePhoneCallResult | void> | InitiatePhoneCallResult | void;
     onCommandToolCall?: (toolName: string) => void;
     onEmptyOrNoSpeechModelTurn?: (
         reason: 'suppressed_non_speech' | 'empty_turn',
@@ -425,6 +437,7 @@ export class GeminiLiveService {
     } | null = null;
 
     private memorySessionId: string = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    private lastContactSearchResult: WorkspaceContactsSearchResult | null = null;
 
     constructor(audioContext: AudioContext, config: ServiceConfig) {
         this.audioContext = audioContext;
@@ -454,6 +467,7 @@ export class GeminiLiveService {
         this.lastCompletedAiTurn = null;
         this.clearPendingDuplicateAudio();
         this.duplicateTurnDecisionMade = false;
+        this.lastContactSearchResult = null;
 
         if (this.reconnectTimeoutId) {
             clearTimeout(this.reconnectTimeoutId);
@@ -1968,6 +1982,95 @@ export class GeminiLiveService {
                         }
                         toolResponses.push({
                             response: { result: buildTasksCreateToolPayload(createResult) },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'search_contacts') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const query = typeof rawArgs.query === 'string' ? rawArgs.query.trim() : '';
+                        const maxResults = typeof rawArgs.maxResults === 'number' ? rawArgs.maxResults : undefined;
+                        let contactsResult: WorkspaceContactsSearchResult = {
+                            status: 'not_connected',
+                            message: 'Google Workspace is not connected yet. Open Settings to connect your Google account.',
+                        };
+                        if (!query) {
+                            contactsResult = { status: 'error', error: 'A contact name or phone query is required.' };
+                        } else if (this.config.onWorkspaceContactsSearch) {
+                            try {
+                                const res = await this.config.onWorkspaceContactsSearch({ query, maxResults });
+                                if (res && typeof res === 'object') {
+                                    contactsResult = res;
+                                }
+                            } catch (err) {
+                                console.error('[GeminiService] search_contacts handler error:', err);
+                                contactsResult = { status: 'error', error: 'Could not search Google Contacts right now.' };
+                            }
+                        }
+                        this.lastContactSearchResult = contactsResult.status === 'ok' ? contactsResult : null;
+                        toolResponses.push({
+                            response: { result: buildContactsToolPayload(contactsResult, query) },
+                            id: fc.id,
+                            name: fc.name
+                        });
+                    } else if (fc.name === 'initiate_phone_call') {
+                        const rawArgs = (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>;
+                        const contactName = typeof rawArgs.contactName === 'string' ? rawArgs.contactName.trim() : undefined;
+                        const phoneNumber = typeof rawArgs.phoneNumber === 'string' ? rawArgs.phoneNumber.trim() : '';
+                        const confirmedByUser = rawArgs.confirmedByUser === true;
+                        const telUri = buildTelUri(phoneNumber);
+                        let callResult: InitiatePhoneCallResult;
+                        if (!telUri) {
+                            callResult = {
+                                status: 'invalid_number',
+                                message: 'That does not look like a valid phone number.',
+                            };
+                        } else if (
+                            this.lastContactSearchResult?.matchType === 'needs_confirmation' &&
+                            !confirmedByUser
+                        ) {
+                            callResult = {
+                                status: 'needs_confirmation',
+                                contactName,
+                                phoneNumber,
+                                message:
+                                    'Multiple or partial contact matches were found. Ask the user to confirm which contact/number to call before triggering the dialer.',
+                            };
+                        } else if (this.config.onInitiatePhoneCall) {
+                            try {
+                                const res = await this.config.onInitiatePhoneCall({
+                                    contactName,
+                                    phoneNumber,
+                                    confirmedByUser,
+                                });
+                                callResult = res ?? {
+                                    status: 'ok',
+                                    contactName,
+                                    phoneNumber,
+                                    telUri,
+                                    message:
+                                        'Dialer link prepared. Android opens the phone dialer confirmation prompt rather than placing calls silently in the background.',
+                                };
+                            } catch (err) {
+                                console.error('[GeminiService] initiate_phone_call handler error:', err);
+                                callResult = {
+                                    status: 'invalid_number',
+                                    message: 'Could not open the phone dialer right now.',
+                                };
+                            }
+                            if (callResult.status === 'ok') {
+                                this.lastContactSearchResult = null;
+                            }
+                        } else {
+                            callResult = {
+                                status: 'ok',
+                                contactName,
+                                phoneNumber,
+                                telUri,
+                                message: 'Dialer link prepared.',
+                            };
+                        }
+                        toolResponses.push({
+                            response: { result: callResult },
                             id: fc.id,
                             name: fc.name
                         });

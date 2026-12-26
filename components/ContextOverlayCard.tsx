@@ -7,6 +7,7 @@ import {
   Clock,
   ExternalLink,
   MapPin,
+  Phone,
   Search,
   Video,
   X,
@@ -20,6 +21,8 @@ import {
   getSafeMeetLink,
   parseSenderParts,
   type CalendarEventSummary,
+  type ContactMatchType,
+  type ContactSummary,
   type GmailMessageSummary,
   type TaskItemSummary,
 } from '../utils/workspaceUtils';
@@ -46,6 +49,17 @@ export type ContextOverlayState =
       kind: 'tasks';
       mode: 'list' | 'created';
       tasks: TaskItemSummary[];
+    }
+  | {
+      kind: 'contacts';
+      query: string;
+      matchType: ContactMatchType;
+      contacts: ContactSummary[];
+      dialTarget?: {
+        contactName: string;
+        phoneNumber: string;
+        telUri: string;
+      };
     };
 
 interface ContextOverlayCardProps {
@@ -126,7 +140,9 @@ export const ContextOverlayCard: React.FC<ContextOverlayCardProps> = ({ state, o
         ? 'Google Calendar events'
         : state.kind === 'tasks'
           ? 'Google Tasks'
-          : 'Google search results';
+          : state.kind === 'contacts'
+            ? 'Google Contacts'
+            : 'Google search results';
 
   const handleClose = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
@@ -373,6 +389,115 @@ export const ContextOverlayCard: React.FC<ContextOverlayCardProps> = ({ state, o
                       <span>{dueLabel}</span>
                     </div>
                   )}
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      </aside>
+    );
+  }
+
+  if (state.kind === 'contacts') {
+    const isNeedsConfirm = !state.dialTarget && state.matchType === 'needs_confirmation';
+    return (
+      <aside
+        aria-label={ariaLabel}
+        className="fixed bottom-4 left-4 z-40 w-[348px] sm:w-[392px] max-w-[calc(100vw-2rem)] max-h-[60vh] flex flex-col overflow-hidden rounded-2xl border border-[#dadce0] bg-white text-[#202124] shadow-[0_12px_36px_rgba(0,0,0,0.42)]"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-[#e8eaed] bg-[#f8fbff] px-3.5 py-2.5">
+          <div className="flex min-w-0 items-center gap-2">
+            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-[#1a73e8] text-white">
+              <Phone className="h-3.5 w-3.5" />
+            </div>
+            <span className="truncate text-[13px] font-semibold text-[#202124]">
+              Google Contacts
+            </span>
+            {state.query && (
+              <span className="truncate rounded-full border border-[#dadce0] bg-white px-2 py-0.5 text-[10px] font-medium text-[#5f6368]">
+                {state.query}
+              </span>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={handleClose}
+            aria-label="Close Contacts card"
+            className="rounded-full p-1 text-[#5f6368] transition hover:bg-[#e8eaed] hover:text-[#202124] shrink-0"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+
+        {state.dialTarget && (
+          <div className="flex items-center justify-between gap-2 border-b border-[#ceead6] bg-[#e6f4ea] px-3.5 py-2.5">
+            <div className="min-w-0">
+              <div className="truncate text-[11.5px] font-semibold text-[#137333]">
+                Dialer ready: {state.dialTarget.contactName}
+              </div>
+              <div className="text-[10px] text-[#137333]/90">
+                Android opens your phone dialer to confirm.
+              </div>
+            </div>
+            <a
+              href={state.dialTarget.telUri}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full bg-[#188038] px-3 py-1.5 text-[11px] font-semibold text-white shadow-sm transition hover:bg-[#137333]"
+            >
+              <Phone className="h-3 w-3" />
+              <span>Call {state.dialTarget.phoneNumber}</span>
+            </a>
+          </div>
+        )}
+
+        {isNeedsConfirm && (
+          <div className="border-b border-[#feefc3] bg-[#fef7e0] px-3.5 py-1.5 text-[11px] font-medium text-[#b06000]">
+            Multiple or partial matches found — tap or say which contact/number to call.
+          </div>
+        )}
+
+        <ul className="divide-y divide-[#f1f3f4] overflow-y-auto">
+          {state.contacts.map((contact) => {
+            const initial = (contact.displayName || '?').trim().charAt(0).toUpperCase() || '?';
+            return (
+              <li key={contact.id} className="px-3.5 py-2.5">
+                <div className="flex items-start gap-2.5">
+                  <div
+                    className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${getAvatarTone(contact.displayName)}`}
+                    aria-hidden="true"
+                  >
+                    {initial}
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="truncate text-[12.5px] font-semibold text-[#202124]">
+                      {contact.displayName}
+                    </div>
+                    <div className="mt-1 space-y-1">
+                      {contact.phoneNumbers.map((phone) => (
+                        <div
+                          key={phone.telUri}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-[#e8eaed] bg-[#f8f9fa] px-2.5 py-1.5"
+                        >
+                          <div className="min-w-0">
+                            <div className="truncate text-[12px] font-medium text-[#202124]">
+                              {phone.value}
+                            </div>
+                            {phone.type && (
+                              <div className="text-[10px] text-[#5f6368] capitalize">
+                                {phone.type}
+                              </div>
+                            )}
+                          </div>
+                          <a
+                            href={phone.telUri}
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full bg-[#1a73e8] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#1765cc]"
+                          >
+                            <Phone className="h-3 w-3" />
+                            <span>Call</span>
+                          </a>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               </li>
             );

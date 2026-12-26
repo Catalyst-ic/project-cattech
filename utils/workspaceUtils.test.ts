@@ -3,14 +3,18 @@ import test from 'node:test';
 import {
   WORKSPACE_SCOPES,
   buildCalendarToolPayload,
+  buildContactsToolPayload,
   buildGmailThreadUrl,
   buildGmailToolPayload,
   buildTasksCreateToolPayload,
   buildTasksListToolPayload,
+  buildTelUri,
   decodeHtmlEntitiesMinimal,
+  evaluateContactMatch,
   extractBearerToken,
   formatCalendarDateParts,
   formatCalendarEventSummary,
+  formatContactSummary,
   formatGmailMessageSummary,
   formatShortEmailDate,
   formatTaskDueLabel,
@@ -21,13 +25,15 @@ import {
   parseSenderParts,
   sanitizeGmailQuery,
   sanitizeMaxResults,
+  sanitizePhoneForTel,
 } from './workspaceUtils.ts';
 
-test('WORKSPACE_SCOPES requests least-privilege Gmail/Calendar read-only and Tasks', () => {
+test('WORKSPACE_SCOPES requests least-privilege Gmail/Calendar/Contacts read-only and Tasks', () => {
   assert.deepEqual([...WORKSPACE_SCOPES], [
     'https://www.googleapis.com/auth/gmail.readonly',
     'https://www.googleapis.com/auth/calendar.events.readonly',
     'https://www.googleapis.com/auth/tasks',
+    'https://www.googleapis.com/auth/contacts.readonly',
   ]);
 });
 
@@ -186,4 +192,59 @@ test('overlay formatting helpers parse senders, build safe links, and format dat
   assert.equal(allDayParts.day, '27');
   assert.match(allDayParts.timeRange, /All day/);
   assert.match(formatTaskDueLabel('2026-12-28T00:00:00.000Z'), /28/);
+});
+
+test('sanitizePhoneForTel and formatContactSummary normalize Google People API results', () => {
+  assert.equal(sanitizePhoneForTel('+977 981-234-5678'), '+9779812345678');
+  assert.equal(buildTelUri('(555) 123-4567'), 'tel:5551234567');
+  assert.equal(sanitizePhoneForTel('javascript:alert(1)'), null);
+
+  const contact = formatContactSummary({
+    person: {
+      resourceName: 'people/c1',
+      names: [{ displayName: 'Mom' }],
+      phoneNumbers: [
+        { value: '+977 980-000-0001', type: 'mobile' },
+        { value: '+9779800000001', type: 'mobile' },
+      ],
+    },
+  });
+  assert.deepEqual(contact, {
+    id: 'people/c1',
+    displayName: 'Mom',
+    phoneNumbers: [{ value: '+977 980-000-0001', type: 'mobile', telUri: 'tel:+9779800000001' }],
+  });
+});
+
+test('evaluateContactMatch requires exact unique match before auto-dialing', () => {
+  const exact = evaluateContactMatch('mom', [
+    { id: 'c1', displayName: 'Mom', phoneNumbers: [{ value: '9800000001', telUri: 'tel:9800000001' }] },
+  ]);
+  assert.equal(exact.matchType, 'exact_unique');
+
+  const partial = evaluateContactMatch('Jo', [
+    { id: 'c2', displayName: 'John Smith', phoneNumbers: [{ value: '5551234', telUri: 'tel:5551234' }] },
+  ]);
+  assert.equal(partial.matchType, 'needs_confirmation');
+
+  const multi = evaluateContactMatch('Raj', [
+    { id: 'c3', displayName: 'Raj', phoneNumbers: [{ value: '5551111', telUri: 'tel:5551111' }] },
+    { id: 'c4', displayName: 'Raj Sharma', phoneNumbers: [{ value: '5552222', telUri: 'tel:5552222' }] },
+  ]);
+  assert.equal(multi.matchType, 'needs_confirmation');
+
+  const multiNums = evaluateContactMatch('Alice', [
+    {
+      id: 'c5',
+      displayName: 'Alice',
+      phoneNumbers: [
+        { value: '5553333', type: 'mobile', telUri: 'tel:5553333' },
+        { value: '5554444', type: 'work', telUri: 'tel:5554444' },
+      ],
+    },
+  ]);
+  assert.equal(multiNums.matchType, 'needs_confirmation');
+
+  const payload = buildContactsToolPayload({ status: 'ok', contacts: [] }, 'Unknown');
+  assert.equal(payload.status, 'no_results');
 });

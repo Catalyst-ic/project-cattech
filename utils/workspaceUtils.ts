@@ -2,6 +2,7 @@ export const WORKSPACE_SCOPES = [
   'https://www.googleapis.com/auth/gmail.readonly',
   'https://www.googleapis.com/auth/calendar.events.readonly',
   'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/contacts.readonly',
 ] as const;
 
 export type WorkspaceToolStatus =
@@ -96,6 +97,49 @@ export interface WorkspaceTasksCreateResult {
   task?: TaskItemSummary;
   message?: string;
   error?: string;
+}
+
+export interface ContactPhoneNumber {
+  value: string;
+  type?: string;
+  telUri: string;
+}
+
+export interface ContactSummary {
+  id: string;
+  displayName: string;
+  phoneNumbers: ContactPhoneNumber[];
+}
+
+export type ContactMatchType = 'exact_unique' | 'needs_confirmation' | 'none';
+
+export interface WorkspaceContactsSearchArgs {
+  query: string;
+  maxResults?: number;
+}
+
+export interface WorkspaceContactsSearchResult {
+  status: WorkspaceToolStatus;
+  query?: string;
+  count?: number;
+  matchType?: ContactMatchType;
+  contacts?: ContactSummary[];
+  message?: string;
+  error?: string;
+}
+
+export interface InitiatePhoneCallArgs {
+  contactName?: string;
+  phoneNumber: string;
+  confirmedByUser?: boolean;
+}
+
+export interface InitiatePhoneCallResult {
+  status: 'ok' | 'needs_confirmation' | 'invalid_number';
+  contactName?: string;
+  phoneNumber?: string;
+  telUri?: string;
+  message: string;
 }
 
 export function extractBearerToken(headerValue: unknown): string | null {
@@ -397,6 +441,180 @@ export function buildTasksCreateToolPayload(
       ...(result.task.due ? { due: result.task.due } : {}),
       ...(result.task.notes ? { notes: result.task.notes } : {}),
     },
+  };
+}
+
+export function sanitizePhoneForTel(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const hasPlus = trimmed.startsWith('+');
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length < 3 || digits.length > 20) return null;
+  return `${hasPlus ? '+' : ''}${digits}`;
+}
+
+export function buildTelUri(rawPhone: unknown): string | null {
+  const sanitized = sanitizePhoneForTel(rawPhone);
+  return sanitized ? `tel:${sanitized}` : null;
+}
+
+export function normalizeContactNameForMatch(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.replace(/\s+/g, ' ').trim().toLowerCase();
+}
+
+export function formatContactSummary(raw: unknown): ContactSummary | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const rawRec = raw as Record<string, unknown>;
+  const person =
+    rawRec.person && typeof rawRec.person === 'object'
+      ? (rawRec.person as Record<string, unknown>)
+      : rawRec;
+
+  const id = typeof person.resourceName === 'string' && person.resourceName.trim()
+    ? person.resourceName.trim()
+    : '';
+  const names = Array.isArray(person.names) ? person.names : [];
+  let displayName = '';
+  for (const n of names) {
+    if (!n || typeof n !== 'object') continue;
+    const nRec = n as Record<string, unknown>;
+    const candidate =
+      sanitizeSingleLineText(nRec.displayName, 140) ||
+      sanitizeSingleLineText(
+        `${typeof nRec.givenName === 'string' ? nRec.givenName : ''} ${typeof nRec.familyName === 'string' ? nRec.familyName : ''}`,
+        140
+      );
+    if (candidate) {
+      displayName = candidate;
+      break;
+    }
+  }
+
+  const rawPhones = Array.isArray(person.phoneNumbers) ? person.phoneNumbers : [];
+  const phoneNumbers: ContactPhoneNumber[] = [];
+  const seenTel = new Set<string>();
+  for (const p of rawPhones) {
+    if (!p || typeof p !== 'object') continue;
+    const pRec = p as Record<string, unknown>;
+    const value = sanitizeSingleLineText(pRec.value, 60);
+    const telUri = buildTelUri(value);
+    if (!value || !telUri || seenTel.has(telUri)) continue;
+    seenTel.add(telUri);
+    const rawType = sanitizeSingleLineText(pRec.formattedType || pRec.type, 40);
+    phoneNumbers.push({
+      value,
+      telUri,
+      ...(rawType ? { type: rawType } : {}),
+    });
+  }
+
+  if (!displayName && phoneNumbers.length === 0) return null;
+  return {
+    id: id || `contact-${displayName || phoneNumbers[0]?.telUri || 'unknown'}`,
+    displayName: displayName || phoneNumbers[0]?.value || 'Unknown contact',
+    phoneNumbers,
+  };
+}
+
+export function evaluateContactMatch(
+  query: string,
+  contacts: ContactSummary[]
+): {
+  matchType: ContactMatchType;
+  exactContact?: ContactSummary;
+  callableContacts: ContactSummary[];
+  reason: string;
+} {
+  const callableContacts = contacts.filter((c) => c.phoneNumbers.length > 0);
+  if (callableContacts.length === 0) {
+    return {
+      matchType: 'none',
+      callableContacts: [],
+      reason:
+        contacts.length > 0
+          ? `Found contact(s) matching "${query}", but none have a saved phone number.`
+          : `No Google Contacts matched "${query}".`,
+    };
+  }
+
+  const normQuery = normalizeContactNameForMatch(query);
+  const exactMatches = normQuery
+    ? callableContacts.filter((c) => normalizeContactNameForMatch(c.displayName) === normQuery)
+    : [];
+
+  if (
+    callableContacts.length === 1 &&
+    exactMatches.length === 1 &&
+    exactMatches[0].phoneNumbers.length === 1
+  ) {
+    const exact = exactMatches[0];
+    return {
+      matchType: 'exact_unique',
+      exactContact: exact,
+      callableContacts,
+      reason: `Exact match found: ${exact.displayName} (${exact.phoneNumbers[0].value}).`,
+    };
+  }
+
+  return {
+    matchType: 'needs_confirmation',
+    callableContacts,
+    reason:
+      callableContacts.length === 1 && callableContacts[0].phoneNumbers.length > 1
+        ? `${callableContacts[0].displayName} has multiple phone numbers. Ask the user which number to call.`
+        : callableContacts.length > 1
+          ? `Found ${callableContacts.length} possible contacts matching "${query}". Ask the user to confirm which one to call.`
+          : `Found partial contact match "${callableContacts[0].displayName}" for "${query}". Ask the user to confirm before dialing.`,
+  };
+}
+
+export function buildContactsToolPayload(
+  result: WorkspaceContactsSearchResult,
+  query: string
+): Record<string, unknown> {
+  if (result.status !== 'ok') {
+    return {
+      status: result.status,
+      query,
+      message: result.message || result.error || buildWorkspaceStatusMessage(result.status),
+    };
+  }
+  const contacts = Array.isArray(result.contacts) ? result.contacts.slice(0, 10) : [];
+  const evaluation = evaluateContactMatch(query, contacts);
+  if (evaluation.matchType === 'none') {
+    return {
+      status: 'no_results',
+      query,
+      matchType: 'none',
+      count: 0,
+      message: evaluation.reason,
+    };
+  }
+  return {
+    status: 'ok',
+    query,
+    matchType: evaluation.matchType,
+    count: evaluation.callableContacts.length,
+    ...(evaluation.exactContact
+      ? {
+          exactContact: {
+            displayName: evaluation.exactContact.displayName,
+            phoneNumber: evaluation.exactContact.phoneNumbers[0].value,
+            telUri: evaluation.exactContact.phoneNumbers[0].telUri,
+          },
+        }
+      : {}),
+    contacts: evaluation.callableContacts.map((c) => ({
+      displayName: c.displayName,
+      phoneNumbers: c.phoneNumbers.map((p) => ({
+        value: p.value,
+        ...(p.type ? { type: p.type } : {}),
+        telUri: p.telUri,
+      })),
+    })),
+    message: evaluation.reason,
   };
 }
 

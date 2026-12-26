@@ -55,11 +55,13 @@ import {
 } from './services/googleWorkspaceAuth';
 import type {
   WorkspaceCalendarListResult,
+  WorkspaceContactsSearchResult,
   WorkspaceGmailSearchResult,
   WorkspaceTasksCreateResult,
   WorkspaceTasksListResult,
   WorkspaceToolStatus,
 } from './utils/workspaceUtils';
+import { sanitizePhoneForTel } from './utils/workspaceUtils';
 import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex, resolveMoveDestinationIndex, resolveQueueIndex } from './utils/musicQueueUtils';
 import {
   computeQuestionOffAt,
@@ -695,7 +697,7 @@ const App: React.FC = () => {
       }
     );
   }, []);
-  const handleConnectWorkspace = useCallback(async () => {
+  const handleConnectWorkspace = useCallback(async (options?: { forceConsent?: boolean }) => {
     if (!isWorkspaceAuthConfigured()) {
       setWorkspaceNotice('Google Workspace OAuth setup is still finishing. Please try again after setup completes.');
       return;
@@ -703,7 +705,7 @@ const App: React.FC = () => {
     setWorkspaceConnecting(true);
     setWorkspaceNotice(null);
     try {
-      const result = await connectWorkspace();
+      const result = await connectWorkspace(options);
       workspaceTokenRef.current = result.accessToken;
       setWorkspaceEmail(result.user.email || result.user.displayName || 'Google Account');
       setWorkspaceConnected(true);
@@ -4905,7 +4907,7 @@ const App: React.FC = () => {
               ) {
                 const lowerTranscript = trimmedTranscript.toLowerCase();
                 const isExplicitFollowUp =
-                  /\b(more|details?|source|sources|link|links|website|article|that|it|this|email|emails|inbox|mail|sender|calendar|event|events|meeting|meetings|schedule|task|tasks|reminder|reminders)\b|(?:अझ|थप|त्यो|यसको|त्यसको|लिंक|स्रोत|जानकारी|इमेल|मेल|क्यालेन्डर|मिटिङ|रिमाइन्डर|टास्क)/iu.test(
+                  /\b(more|details?|source|sources|link|links|website|article|that|it|this|email|emails|inbox|mail|sender|calendar|event|events|meeting|meetings|schedule|task|tasks|reminder|reminders|call|dial|phone|contact|contacts|number|yes|confirm|first|second)\b|(?:अझ|थप|त्यो|यसको|त्यसको|लिंक|स्रोत|जानकारी|इमेल|मेल|क्यालेन्डर|मिटिङ|रिमाइन्डर|टास्क|कल|फोन|नम्बर|सम्पर्क|कन्ट्याक्ट|हो)/iu.test(
                     lowerTranscript
                   );
                 const topicText =
@@ -4915,7 +4917,9 @@ const App: React.FC = () => {
                       ? `${activeWebSources.query} ${activeWebSources.messages.map((m) => `${m.from} ${m.subject}`).join(' ')}`
                       : activeWebSources.kind === 'calendar'
                         ? `${activeWebSources.query || ''} ${activeWebSources.events.map((e) => e.title).join(' ')}`
-                        : activeWebSources.tasks.map((t) => t.title).join(' ');
+                        : activeWebSources.kind === 'contacts'
+                          ? `${activeWebSources.query} ${activeWebSources.contacts.map((c) => c.displayName).join(' ')}`
+                          : activeWebSources.tasks.map((t) => t.title).join(' ');
                 const queryTokens = topicText
                   .toLowerCase()
                   .split(/[^\p{L}\p{M}\p{N}]+/u)
@@ -6148,6 +6152,74 @@ const App: React.FC = () => {
           }
           return res;
         },
+        onWorkspaceContactsSearch: async (args) => {
+          const res = await callWorkspaceProxy<WorkspaceContactsSearchResult>('/api/workspace/contacts/search', {
+            query: args.query,
+            maxResults: args.maxResults,
+          });
+          if (res.status === 'ok' && Array.isArray(res.contacts) && res.contacts.length > 0) {
+            showContextOverlay({
+              kind: 'contacts',
+              query: res.query || args.query,
+              matchType: res.matchType || 'needs_confirmation',
+              contacts: res.contacts.slice(0, 10),
+            });
+          } else {
+            dismissWebSources();
+          }
+          return res;
+        },
+        onInitiatePhoneCall: async (args) => {
+          const sanitized = sanitizePhoneForTel(args.phoneNumber);
+          if (!sanitized) {
+            return {
+              status: 'invalid_number',
+              message: 'Invalid phone number provided.',
+            };
+          }
+          const telUri = `tel:${sanitized}`;
+          const contactLabel = args.contactName?.trim() || sanitized;
+          const prevOverlay = webSourcesStateRef.current;
+          const existingContacts =
+            prevOverlay && prevOverlay.kind === 'contacts' && prevOverlay.contacts.length > 0
+              ? prevOverlay.contacts
+              : [
+                  {
+                    id: `dial-${sanitized}`,
+                    displayName: contactLabel,
+                    phoneNumbers: [{ value: args.phoneNumber.trim() || sanitized, telUri }],
+                  },
+                ];
+          showContextOverlay({
+            kind: 'contacts',
+            query: prevOverlay?.kind === 'contacts' ? prevOverlay.query : contactLabel,
+            matchType: 'exact_unique',
+            contacts: existingContacts,
+            dialTarget: {
+              contactName: contactLabel,
+              phoneNumber: args.phoneNumber.trim() || sanitized,
+              telUri,
+            },
+          });
+          try {
+            const dialLink = document.createElement('a');
+            dialLink.href = telUri;
+            dialLink.style.display = 'none';
+            document.body.appendChild(dialLink);
+            dialLink.click();
+            dialLink.remove();
+          } catch {
+            // If browser blocks non-tap tel: trigger, the on-screen Call button stays ready for direct tap.
+          }
+          return {
+            status: 'ok',
+            contactName: contactLabel,
+            phoneNumber: args.phoneNumber.trim() || sanitized,
+            telUri,
+            message:
+              'Android dialer link opened. On Android browsers, the phone dialer/confirmation prompt opens for the user to confirm the call (tap the Call button on screen if the dialer did not open automatically).',
+          };
+        },
         onVideoControl: async (fullscreen) => {
           videoFullscreenRef.current = fullscreen;
           setEmoState(prev => ({
@@ -7115,7 +7187,7 @@ const App: React.FC = () => {
                   <span>Google Workspace (Optional)</span>
                 </div>
                 <p className="text-[10px] text-white/45 mb-3 leading-relaxed">
-                  Off by default. Connect only if you want Cattech to search Gmail (read-only), check Calendar events (read-only), or list and create Google Tasks reminders when you explicitly ask.
+                  Off by default. Connect only if you want Cattech to search Gmail (read-only), check Calendar events (read-only), list/create Google Tasks reminders, or look up Google Contacts (read-only) when you explicitly ask.
                 </p>
                 {workspaceConnected ? (
                   <div className="space-y-2.5">
@@ -7124,13 +7196,24 @@ const App: React.FC = () => {
                         <div className="text-[10px] font-mono uppercase tracking-wider text-emerald-300">Connected</div>
                         <div className="text-xs text-white/85 truncate">{workspaceEmail || 'Google Account'}</div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={() => void handleDisconnectWorkspace()}
-                        className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-[10px] font-mono uppercase tracking-wider text-white/80 hover:text-red-200 transition-colors shrink-0"
-                      >
-                        Disconnect
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          disabled={workspaceConnecting}
+                          onClick={() => void handleConnectWorkspace({ forceConsent: true })}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-cyan-500/20 border border-white/10 hover:border-cyan-400/40 text-[10px] font-mono uppercase tracking-wider text-cyan-200 transition-colors disabled:opacity-50"
+                          title="Reconnect to grant updated permissions (such as Google Contacts)"
+                        >
+                          {workspaceConnecting ? '...' : 'Reconnect'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDisconnectWorkspace()}
+                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-[10px] font-mono uppercase tracking-wider text-white/80 hover:text-red-200 transition-colors"
+                        >
+                          Disconnect
+                        </button>
+                      </div>
                     </div>
                   </div>
                 ) : (

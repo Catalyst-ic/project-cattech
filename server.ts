@@ -74,8 +74,10 @@ import {
   type CloudBillingResponse,
 } from "./utils/cloudBillingUtils.ts";
 import {
+  evaluateContactMatch,
   extractBearerToken,
   formatCalendarEventSummary,
+  formatContactSummary,
   formatGmailMessageSummary,
   formatTaskItemSummary,
   normalizeCalendarTimeRange,
@@ -84,6 +86,7 @@ import {
   sanitizeMaxResults,
   sanitizeSingleLineText,
   type CalendarEventSummary,
+  type ContactSummary,
   type GmailMessageSummary,
   type TaskItemSummary,
 } from "./utils/workspaceUtils.ts";
@@ -693,6 +696,49 @@ const functionDeclarations: FunctionDeclaration[] = [
     },
   },
   {
+    name: "search_contacts",
+    description:
+      "Searches the user's Google Contacts by name or phone number (returning names and phone numbers). Call ONLY when the user explicitly asks to call someone or look up a contact.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: "Person's name, nickname, or partial phone number to search in Google Contacts.",
+        },
+        maxResults: {
+          type: Type.NUMBER,
+          description: "Maximum number of contacts to return (1-10, default 8).",
+        },
+      },
+      required: ["query"],
+    },
+  },
+  {
+    name: "initiate_phone_call",
+    description:
+      "Prepares/opens a tel: phone call prompt on the user's Android device (opens the phone dialer/confirmation screen, never places silent background calls). Call ONLY when the user explicitly asked to call AND either search_contacts returned matchType 'exact_unique' OR the user explicitly confirmed which contact/number to call.",
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        contactName: {
+          type: Type.STRING,
+          description: "Matched contact display name (optional if user spoke a raw phone number).",
+        },
+        phoneNumber: {
+          type: Type.STRING,
+          description: "Verified phone number to dial (from search_contacts or explicitly spoken by the user).",
+        },
+        confirmedByUser: {
+          type: Type.BOOLEAN,
+          description:
+            "Set true only if search_contacts returned matchType 'exact_unique' OR the user explicitly confirmed which contact/number to call.",
+        },
+      },
+      required: ["phoneNumber"],
+    },
+  },
+  {
     name: "recall_past_conversations",
     description:
       "Searches locally saved previous conversation sessions across restarts. Call ONLY when the user brings up earlier conversations/what you talked about before, OR when a specific past topic or personal detail from an earlier chat clearly comes up.",
@@ -1109,9 +1155,12 @@ WEB SEARCH & WEBSITE READING
 OPTIONAL GOOGLE WORKSPACE (ON-DEMAND ONLY)
 ════════════════════════════════════════════════════════════════════════════════
 
-- You also have optional tools for Gmail (\`search_gmail\`), Google Calendar (\`list_calendar_events\`), and Google Tasks (\`list_task_reminders\`, \`create_task_reminder\`).
-- Call these ONLY when the user explicitly asks about their emails, schedule/meetings/calendar, or reminders/tasks. Never check them automatically during normal conversation.
-- If a Workspace tool returns \`not_connected\`, \`not_configured\`, or \`auth_required\`, briefly tell the user to connect Google Workspace in Settings in one short sentence—do NOT retry or invent data.
+- You also have optional tools for Gmail (\`search_gmail\`), Google Calendar (\`list_calendar_events\`), Google Tasks (\`list_task_reminders\`, \`create_task_reminder\`), and Google Contacts / calling (\`search_contacts\`, \`initiate_phone_call\`).
+- Call these ONLY when the user explicitly asks about their emails, schedule/meetings/calendar, reminders/tasks, or calling/looking up a contact. Never check them automatically during normal conversation.
+- When the user asks to call someone, ALWAYS call \`search_contacts\` first (unless they dictated an explicit phone number).
+  - If \`matchType\` is \`exact_unique\`, call \`initiate_phone_call\` with \`confirmedByUser: true\` and let them know the Android dialer prompt is opening (or they can tap the Call button on screen).
+  - If \`matchType\` is \`needs_confirmation\` (multiple similar contacts, partial/nickname match, or multiple phone numbers) or \`none\`, do NOT call \`initiate_phone_call\` yet—show/read the options and ask which contact/number to call first.
+- If a Workspace tool returns \`not_connected\`, \`not_configured\`, or \`auth_required\`, briefly tell the user to connect or reconnect Google Workspace in Settings in one short sentence—do NOT retry or invent data.
 
 ════════════════════════════════════════════════════════════════════════════════
 PAST CONVERSATION MEMORY (ON-DEMAND ONLY)
@@ -1263,11 +1312,14 @@ async function startServer() {
       return;
     }
     if (response.status === 403) {
+      const isScopeError = /insufficient|scope/i.test(apiMessage);
       res.status(403).json({
-        status: "error",
-        error: apiMessage
-          ? `Google ${serviceName} access denied: ${apiMessage}`
-          : `Google ${serviceName} access was denied. Reconnect Google Workspace in Settings and grant permission.`,
+        status: isScopeError ? "auth_required" : "error",
+        error: isScopeError
+          ? `Google ${serviceName} permission is missing. Open Settings and click Reconnect Google Workspace to grant access.`
+          : apiMessage
+            ? `Google ${serviceName} access denied: ${apiMessage}`
+            : `Google ${serviceName} access was denied. Reconnect Google Workspace in Settings and grant permission.`,
       });
       return;
     }
@@ -1470,6 +1522,59 @@ async function startServer() {
         error: isAbort
           ? "Google Tasks request timed out."
           : "Could not create task in Google Tasks right now.",
+      });
+    }
+  });
+
+  app.post("/api/workspace/contacts/search", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    const accessToken = extractBearerToken(req.headers.authorization);
+    if (!accessToken) {
+      res.status(401).json({
+        status: "auth_required",
+        error: "Google Workspace is not connected. Sign in from Settings first.",
+      });
+      return;
+    }
+    const query = sanitizeSingleLineText(req.body?.query, 120);
+    if (!query) {
+      res.status(400).json({ status: "error", error: "A contact name or phone query is required." });
+      return;
+    }
+    const maxResults = sanitizeMaxResults(req.body?.maxResults, 8, 10);
+    try {
+      const contactsUrl = new URL("https://people.googleapis.com/v1/people:searchContacts");
+      contactsUrl.searchParams.set("query", query);
+      contactsUrl.searchParams.set("readMask", "names,phoneNumbers");
+      contactsUrl.searchParams.set("pageSize", String(maxResults));
+      const contactsRes = await fetchGoogleWorkspace(contactsUrl.toString(), accessToken);
+      if (!contactsRes.ok) {
+        await respondGoogleWorkspaceError(res, contactsRes, "Contacts");
+        return;
+      }
+      const data = (await contactsRes.json()) as { results?: unknown[] };
+      const contacts = Array.isArray(data.results)
+        ? data.results
+            .map((item) => formatContactSummary(item))
+            .filter((c): c is ContactSummary => c !== null)
+            .slice(0, maxResults)
+        : [];
+      const evaluation = evaluateContactMatch(query, contacts);
+      res.json({
+        status: "ok",
+        query,
+        count: evaluation.callableContacts.length,
+        matchType: evaluation.matchType,
+        contacts: evaluation.callableContacts,
+        message: evaluation.reason,
+      });
+    } catch (err) {
+      const isAbort = err instanceof Error && err.name === "AbortError";
+      res.status(isAbort ? 504 : 502).json({
+        status: "error",
+        error: isAbort
+          ? "Google Contacts request timed out."
+          : "Could not reach Google Contacts right now.",
       });
     }
   });

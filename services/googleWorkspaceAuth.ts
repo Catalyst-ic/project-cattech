@@ -48,11 +48,15 @@ function getFirebaseAuth(): Auth | null {
   return cachedAuth;
 }
 
-function getGoogleProvider(): GoogleAuthProvider {
-  if (cachedProvider) return cachedProvider;
+function getGoogleProvider(forceConsent = false): GoogleAuthProvider {
+  if (!forceConsent && cachedProvider) return cachedProvider;
   const provider = new GoogleAuthProvider();
   for (const scope of WORKSPACE_SCOPES) {
     provider.addScope(scope);
+  }
+  if (forceConsent) {
+    provider.setCustomParameters({ prompt: 'consent select_account' });
+    return provider;
   }
   cachedProvider = provider;
   return cachedProvider;
@@ -89,14 +93,16 @@ export function initWorkspaceAuth(
   });
 }
 
-export async function connectWorkspace(): Promise<{ user: User; accessToken: string }> {
+export async function connectWorkspace(options?: {
+  forceConsent?: boolean;
+}): Promise<{ user: User; accessToken: string }> {
   const auth = getFirebaseAuth();
   if (!auth) {
     throw new Error('Google Workspace sign-in is not configured yet for this app.');
   }
   isSigningIn = true;
   try {
-    const provider = getGoogleProvider();
+    const provider = getGoogleProvider(Boolean(options?.forceConsent));
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
