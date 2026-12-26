@@ -326,6 +326,40 @@ export function buildWorkspaceStatusMessage(status: WorkspaceToolStatus): string
   }
 }
 
+export function formatWorkspaceAuthError(err: unknown): string {
+  const rec = err && typeof err === 'object' ? (err as Record<string, unknown>) : null;
+  const code = typeof rec?.code === 'string' ? rec.code.trim().toLowerCase() : '';
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof rec?.message === 'string'
+        ? rec.message
+        : '';
+
+  if (
+    code === 'auth/oauth-denied' ||
+    code === 'auth/unauthorized-domain' ||
+    /access_denied|error\s*403|403:|test\s*user|verification\s*process|org_internal|not\s*completed/i.test(
+      rawMessage
+    )
+  ) {
+    return "Google blocked sign-in for this account. Add this email as a Test user in Google Cloud Console → APIs & Services → OAuth consent screen (Testing mode), then try again.";
+  }
+
+  if (code === 'auth/popup-blocked') {
+    return 'Pop-up was blocked by your browser. Please allow pop-ups for this site and try again.';
+  }
+
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return "Sign-in was closed before completing. If Google showed 'Access blocked (403)' for this email, add it under OAuth consent screen → Test users in Google Cloud Console.";
+  }
+
+  return (
+    rawMessage.trim() ||
+    'Sign-in was cancelled or blocked. Allow pop-ups and try again.'
+  );
+}
+
 export function buildGmailToolPayload(
   result: WorkspaceGmailSearchResult,
   query: string

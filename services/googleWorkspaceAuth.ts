@@ -48,15 +48,23 @@ function getFirebaseAuth(): Auth | null {
   return cachedAuth;
 }
 
-function getGoogleProvider(forceConsent = false): GoogleAuthProvider {
-  if (!forceConsent && cachedProvider) return cachedProvider;
+function getGoogleProvider(options?: {
+  forceConsent?: boolean;
+  selectAccount?: boolean;
+}): GoogleAuthProvider {
+  const forceConsent = Boolean(options?.forceConsent);
+  const selectAccount = options?.selectAccount ?? true;
+  if (!forceConsent && selectAccount && cachedProvider) return cachedProvider;
   const provider = new GoogleAuthProvider();
   for (const scope of WORKSPACE_SCOPES) {
     provider.addScope(scope);
   }
   if (forceConsent) {
-    provider.setCustomParameters({ prompt: 'consent select_account' });
+    provider.setCustomParameters({ prompt: 'select_account consent' });
     return provider;
+  }
+  if (selectAccount) {
+    provider.setCustomParameters({ prompt: 'select_account' });
   }
   cachedProvider = provider;
   return cachedProvider;
@@ -95,14 +103,20 @@ export function initWorkspaceAuth(
 
 export async function connectWorkspace(options?: {
   forceConsent?: boolean;
+  selectAccount?: boolean;
 }): Promise<{ user: User; accessToken: string }> {
   const auth = getFirebaseAuth();
   if (!auth) {
     throw new Error('Google Workspace sign-in is not configured yet for this app.');
   }
   isSigningIn = true;
+  // Clear any stale in-memory token synchronously before opening the OAuth popup.
+  cachedAccessToken = null;
   try {
-    const provider = getGoogleProvider(Boolean(options?.forceConsent));
+    const provider = getGoogleProvider({
+      forceConsent: options?.forceConsent,
+      selectAccount: options?.selectAccount ?? true,
+    });
     const result = await signInWithPopup(auth, provider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
@@ -112,6 +126,16 @@ export async function connectWorkspace(options?: {
     return { user: result.user, accessToken: cachedAccessToken };
   } finally {
     isSigningIn = false;
+  }
+}
+
+export async function switchWorkspaceAccount(): Promise<{ user: User; accessToken: string }> {
+  try {
+    return await connectWorkspace({ forceConsent: true, selectAccount: true });
+  } catch (err) {
+    // If switching failed (e.g. blocked test user or cancelled), ensure prior session is cleared cleanly.
+    await disconnectWorkspace();
+    throw err;
   }
 }
 

@@ -19,6 +19,7 @@ import {
   formatShortEmailDate,
   formatTaskDueLabel,
   formatTaskItemSummary,
+  formatWorkspaceAuthError,
   getSafeMeetLink,
   normalizeCalendarTimeRange,
   normalizeTaskDueDate,
@@ -247,4 +248,18 @@ test('evaluateContactMatch requires exact unique match before auto-dialing', () 
 
   const payload = buildContactsToolPayload({ status: 'ok', contacts: [] }, 'Unknown');
   assert.equal(payload.status, 'no_results');
+});
+
+test('formatWorkspaceAuthError explains test-user blocks and popup errors clearly', () => {
+  const denied = formatWorkspaceAuthError({
+    code: 'auth/oauth-denied',
+    message: 'Error 403: access_denied',
+  });
+  assert.match(denied, /Test user/i);
+
+  const closed = formatWorkspaceAuthError({ code: 'auth/popup-closed-by-user' });
+  assert.match(closed, /Test users/i);
+
+  const blocked = formatWorkspaceAuthError({ code: 'auth/popup-blocked' });
+  assert.match(blocked, /Pop-up was blocked/i);
 });

@@ -52,6 +52,7 @@ import {
   getWorkspaceAccessToken,
   initWorkspaceAuth,
   isWorkspaceAuthConfigured,
+  switchWorkspaceAccount,
 } from './services/googleWorkspaceAuth';
 import type {
   WorkspaceCalendarListResult,
@@ -61,7 +62,7 @@ import type {
   WorkspaceTasksListResult,
   WorkspaceToolStatus,
 } from './utils/workspaceUtils';
-import { sanitizePhoneForTel } from './utils/workspaceUtils';
+import { formatWorkspaceAuthError, sanitizePhoneForTel } from './utils/workspaceUtils';
 import { getQueueItemDisplay, insertQueueItemsAtPlacement, moveQueueItemAtIndex, resolveMoveDestinationIndex, resolveQueueIndex } from './utils/musicQueueUtils';
 import {
   computeQuestionOffAt,
@@ -697,23 +698,46 @@ const App: React.FC = () => {
       }
     );
   }, []);
-  const handleConnectWorkspace = useCallback(async (options?: { forceConsent?: boolean }) => {
+  const handleConnectWorkspace = useCallback(async (options?: { forceConsent?: boolean; selectAccount?: boolean }) => {
     if (!isWorkspaceAuthConfigured()) {
       setWorkspaceNotice('Google Workspace OAuth setup is still finishing. Please try again after setup completes.');
       return;
     }
     setWorkspaceConnecting(true);
     setWorkspaceNotice(null);
+    workspaceTokenRef.current = null;
     try {
-      const result = await connectWorkspace(options);
+      const result = await connectWorkspace({
+        forceConsent: options?.forceConsent,
+        selectAccount: options?.selectAccount ?? true,
+      });
       workspaceTokenRef.current = result.accessToken;
       setWorkspaceEmail(result.user.email || result.user.displayName || 'Google Account');
       setWorkspaceConnected(true);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '';
-      setWorkspaceNotice(
-        msg || 'Sign-in was cancelled or blocked. Allow pop-ups and try again.'
-      );
+      setWorkspaceNotice(formatWorkspaceAuthError(err));
+    } finally {
+      setWorkspaceConnecting(false);
+    }
+  }, []);
+  const handleSwitchWorkspaceAccount = useCallback(async () => {
+    if (!isWorkspaceAuthConfigured()) {
+      setWorkspaceNotice('Google Workspace OAuth setup is still finishing. Please try again after setup completes.');
+      return;
+    }
+    setWorkspaceConnecting(true);
+    setWorkspaceNotice(null);
+    workspaceTokenRef.current = null;
+    try {
+      const result = await switchWorkspaceAccount();
+      workspaceTokenRef.current = result.accessToken;
+      setWorkspaceEmail(result.user.email || result.user.displayName || 'Google Account');
+      setWorkspaceConnected(true);
+    } catch (err) {
+      workspaceTokenRef.current = null;
+      setWorkspaceEmail(null);
+      setWorkspaceConnected(false);
+      setWorkspaceNotice(formatWorkspaceAuthError(err));
     } finally {
       setWorkspaceConnecting(false);
     }
@@ -6786,7 +6810,7 @@ const App: React.FC = () => {
       )}
 
       {emoState.isConnected && demoAudioConfig.holdToTalkEnabled && !showSettings && (
-        <div className="absolute bottom-6 left-1/2 -translate-x-1/2 z-50 pointer-events-auto">
+        <div className="absolute bottom-5 left-1/2 -translate-x-1/2 z-50 pointer-events-auto">
           <button
             type="button"
             onPointerDown={(e) => {
@@ -6848,7 +6872,9 @@ const App: React.FC = () => {
                   ? emoState.musicState.isVideoFullscreen
                     ? 'top-16 z-50'
                     : 'bottom-[465px] sm:bottom-[245px] z-40'
-                  : 'bottom-8 z-30'
+                  : demoAudioConfig.holdToTalkEnabled && !showSettings
+                    ? 'bottom-20 z-30'
+                    : 'bottom-8 z-30'
               }`}
             >
               {isMicMuted ? (
@@ -6907,7 +6933,11 @@ const App: React.FC = () => {
           )}
 
           {emoState.isListening && !emoState.isSpeaking && !isMicMuted && !emoState.musicState?.isActive && (
-            <div className="absolute bottom-12 left-1/2 -translate-x-1/2 flex gap-2 h-2 items-end pointer-events-none">
+            <div
+              className={`absolute left-1/2 -translate-x-1/2 flex gap-2 h-2 items-end pointer-events-none ${
+                demoAudioConfig.holdToTalkEnabled && !showSettings ? 'bottom-16' : 'bottom-12'
+              }`}
+            >
               {[...Array(3)].map((_, i) => (
                 <div
                   key={i}
@@ -7191,25 +7221,35 @@ const App: React.FC = () => {
                 </p>
                 {workspaceConnected ? (
                   <div className="space-y-2.5">
-                    <div className="flex items-center justify-between gap-2 bg-white/5 border border-emerald-500/30 rounded-xl px-3 py-2.5">
-                      <div className="min-w-0">
-                        <div className="text-[10px] font-mono uppercase tracking-wider text-emerald-300">Connected</div>
-                        <div className="text-xs text-white/85 truncate">{workspaceEmail || 'Google Account'}</div>
+                    <div className="bg-white/5 border border-emerald-500/30 rounded-xl px-3 py-2.5 space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-mono uppercase tracking-wider text-emerald-300">
+                            Connected Account
+                          </div>
+                          <div className="text-xs font-medium text-white/90 truncate">
+                            {workspaceEmail || 'Google Account'}
+                          </div>
+                          <div className="text-[9.5px] text-white/45 mt-0.5">
+                            Scopes: Gmail, Calendar, Tasks, Contacts
+                          </div>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
+                      <div className="flex items-center gap-2 pt-1">
                         <button
                           type="button"
                           disabled={workspaceConnecting}
-                          onClick={() => void handleConnectWorkspace({ forceConsent: true })}
-                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-cyan-500/20 border border-white/10 hover:border-cyan-400/40 text-[10px] font-mono uppercase tracking-wider text-cyan-200 transition-colors disabled:opacity-50"
-                          title="Reconnect to grant updated permissions (such as Google Contacts)"
+                          onClick={() => void handleSwitchWorkspaceAccount()}
+                          className="flex-1 px-2.5 py-1.5 rounded-lg bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-400/30 hover:border-cyan-400/50 text-[10px] font-mono uppercase tracking-wider text-cyan-200 transition-colors disabled:opacity-50"
+                          title="Clear active session and open Google account chooser with fresh permissions"
                         >
-                          {workspaceConnecting ? '...' : 'Reconnect'}
+                          {workspaceConnecting ? 'Switching...' : 'Switch Account'}
                         </button>
                         <button
                           type="button"
+                          disabled={workspaceConnecting}
                           onClick={() => void handleDisconnectWorkspace()}
-                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-[10px] font-mono uppercase tracking-wider text-white/80 hover:text-red-200 transition-colors"
+                          className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-[10px] font-mono uppercase tracking-wider text-white/80 hover:text-red-200 transition-colors disabled:opacity-50"
                         >
                           Disconnect
                         </button>
@@ -7217,12 +7257,17 @@ const App: React.FC = () => {
                     </div>
                   </div>
                 ) : (
-                  <GoogleSignInButton
-                    onClick={() => void handleConnectWorkspace()}
-                    loading={workspaceConnecting}
-                    disabled={!workspaceConfigured}
-                    label="Connect Google Workspace"
-                  />
+                  <div className="space-y-2">
+                    <GoogleSignInButton
+                      onClick={() => void handleConnectWorkspace({ selectAccount: true, forceConsent: true })}
+                      loading={workspaceConnecting}
+                      disabled={!workspaceConfigured}
+                      label="Connect Google Workspace"
+                    />
+                    <p className="text-[9.5px] text-white/40 leading-relaxed">
+                      Opens Google&apos;s account chooser so you can pick any authorized Google account with Gmail, Calendar, Tasks, and Contacts access.
+                    </p>
+                  </div>
                 )}
                 {!workspaceConfigured && !workspaceConnected && (
                   <p className="text-[10px] text-amber-300/80 mt-2">
@@ -7230,7 +7275,9 @@ const App: React.FC = () => {
                   </p>
                 )}
                 {workspaceNotice && (
-                  <p className="text-[10px] text-amber-300/90 mt-2">{workspaceNotice}</p>
+                  <div className="mt-2.5 rounded-xl border border-amber-400/30 bg-amber-500/10 px-3 py-2 text-[10px] leading-relaxed text-amber-200">
+                    {workspaceNotice}
+                  </div>
                 )}
               </div>
 
