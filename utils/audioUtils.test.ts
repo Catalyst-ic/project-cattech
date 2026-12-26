@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { analyzeVoiceBand, createVadState, evaluateVoiceActivity } from "./audioUtils";
+import {
+  analyzeVoiceBand,
+  createVadState,
+  downsampleBuffer,
+  evaluateVoiceActivity,
+} from "./audioUtils";
 
 function makeBins(sampleRate: number, fftSize: number, fillFn: (freqHz: number) => number): Uint8Array {
   const bins = new Uint8Array(fftSize / 2);
@@ -134,4 +139,64 @@ test("evaluateVoiceActivity rejects background noise while detecting soft/conver
     vadState: bgMusicState,
   });
   assert.equal(voiceOverMusic.isVoiceDetected, true);
+});
+
+function measureRms(signal: Float32Array, trim = 32): number {
+  const start = Math.min(trim, Math.floor(signal.length / 4));
+  const end = Math.max(start + 1, signal.length - start);
+  let sumSq = 0;
+  for (let i = start; i < end; i++) {
+    sumSq += signal[i] * signal[i];
+  }
+  return Math.sqrt(sumSq / (end - start));
+}
+
+function makeSine(sampleRate: number, length: number, freqHz: number, amp = 0.5): Float32Array {
+  const out = new Float32Array(length);
+  for (let i = 0; i < length; i++) {
+    out[i] = amp * Math.sin((2 * Math.PI * freqHz * i) / sampleRate);
+  }
+  return out;
+}
+
+test("downsampleBuffer preserves Nepali consonant passband, rejects aliases, and keeps DC/VAD gain stable", () => {
+  // Same-rate passthrough
+  const same = makeSine(16000, 512, 1000, 0.4);
+  assert.equal(downsampleBuffer(same, 16000, 16000), same);
+
+  // DC unity gain (no amplitude shift for VAD noise floor)
+  const dc = new Float32Array(2048).fill(0.25);
+  const dcOut = downsampleBuffer(dc, 48000, 16000);
+  assert.equal(dcOut.length, Math.round(2048 / 3));
+  for (let i = 0; i < dcOut.length; i++) {
+    assert.ok(Math.abs(dcOut[i] - 0.25) < 1e-4, `Expected DC=0.25, got ${dcOut[i]} at ${i}`);
+  }
+
+  // 48 kHz -> 16 kHz: preserve 5 kHz & 6 kHz speech/aspirates while suppressing 10 kHz & 12 kHz aliases
+  const in5k = makeSine(48000, 2048, 5000, 0.5);
+  const out5k = downsampleBuffer(in5k, 48000, 16000);
+  const ratio5k = measureRms(out5k) / measureRms(in5k);
+  assert.ok(ratio5k > 0.92, `Expected 5 kHz passband ratio > 0.92, got ${ratio5k.toFixed(3)}`);
+
+  const in10k = makeSine(48000, 2048, 10000, 0.5);
+  const out10k = downsampleBuffer(in10k, 48000, 16000);
+  const ratio10k = measureRms(out10k) / measureRms(in10k);
+  assert.ok(ratio10k < 0.08, `Expected 10 kHz alias ratio < 0.08, got ${ratio10k.toFixed(3)}`);
+
+  const in12k = makeSine(48000, 2048, 12000, 0.5);
+  const out12k = downsampleBuffer(in12k, 48000, 16000);
+  const ratio12k = measureRms(out12k) / measureRms(in12k);
+  assert.ok(ratio12k < 0.03, `Expected 12 kHz alias ratio < 0.03, got ${ratio12k.toFixed(3)}`);
+
+  // 44.1 kHz -> 16 kHz fractional ratio preserves 5 kHz cleanly and rejects 10 kHz aliases
+  const in44_5k = makeSine(44100, 2048, 5000, 0.5);
+  const out44_5k = downsampleBuffer(in44_5k, 44100, 16000);
+  assert.equal(out44_5k.length, Math.round(2048 / (44100 / 16000)));
+  const ratio44_5k = measureRms(out44_5k) / measureRms(in44_5k);
+  assert.ok(ratio44_5k > 0.92, `Expected 44.1 kHz 5 kHz ratio > 0.92, got ${ratio44_5k.toFixed(3)}`);
+
+  const in44_10k = makeSine(44100, 2048, 10000, 0.5);
+  const out44_10k = downsampleBuffer(in44_10k, 44100, 16000);
+  const ratio44_10k = measureRms(out44_10k) / measureRms(in44_10k);
+  assert.ok(ratio44_10k < 0.08, `Expected 44.1 kHz 10 kHz alias ratio < 0.08, got ${ratio44_10k.toFixed(3)}`);
 });

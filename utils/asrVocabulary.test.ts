@@ -7,6 +7,7 @@ import {
   buildCustomVocabulary,
   buildInputAudioTranscriptionConfig,
   CASUAL_TEEN_NEPALI_VOCAB,
+  CONVERSATIONAL_NEPALI_VOCAB,
   connectWithAsrFallback,
   DEFAULT_ASR_LANGUAGE_CODES,
   formatAsrStartupLog,
@@ -79,13 +80,10 @@ test("buildCustomVocabulary trims, de-duplicates, drops empties, preserves prior
   assert.equal(new Set(defaults.map((item) => item.toLowerCase())).size, defaults.length);
   assert.equal(defaults[0], ROBOT_NAMES_VOCAB[0]);
   assert.ok(defaults.includes("क्याटटेक"));
-  assert.ok(
-    defaults.indexOf("क्याटटेक") < defaults.indexOf("कैटटेक"),
-    "Nepali spelling क्याटटेक should take priority over Hindi spelling कैटटेक"
-  );
+  assert.ok(!defaults.includes("कैटटेक"), "Default vocab should prioritize Nepali क्याटटेक without Hindi spelling bias");
   assert.ok(defaults.includes("अगाडि"));
   assert.ok(defaults.includes("गीत बजाउनुहोस्"));
-  assert.ok(defaults.includes("गाना चलाओ"));
+  assert.ok(!defaults.includes("गाना चलाओ"), "Default vocab should avoid Hindi bias terms pulling Nepali off-target");
   assert.ok(defaults.includes("fullscreen"));
   assert.ok(defaults.includes("mute"));
   assert.ok(defaults.includes("camera"));
@@ -93,24 +91,29 @@ test("buildCustomVocabulary trims, de-duplicates, drops empties, preserves prior
   assert.ok(MUSIC_WORDS_VOCAB.length > 0);
   assert.ok(SLEEP_MUTE_CAMERA_VOCAB.length > 0);
   assert.ok(CASUAL_TEEN_NEPALI_VOCAB.length > 0);
+  assert.ok(CONVERSATIONAL_NEPALI_VOCAB.length > 0);
   assert.ok(defaults.includes("छैन"));
   assert.ok(defaults.includes("अनि"));
   assert.ok(defaults.includes("यार"));
   assert.ok(defaults.includes("vibe"));
+  assert.ok(defaults.includes("नमस्ते"));
+  assert.ok(defaults.includes("सन्चै छौ"));
+  assert.ok(defaults.includes("कति बज्यो"));
+  assert.ok(defaults.includes("कल गर"));
   assert.equal(defaults.length, MAX_CUSTOM_VOCABULARY);
 });
 
 test("buildInputAudioTranscriptionConfig handles every env combination", () => {
-  // Default: customVocabulary on, languageCodes defaults to ne-NP,hi-IN,en-IN
+  // Default: customVocabulary on, languageCodes biased to ne-NP,en-IN (no default hi-IN drift)
   const defaultBuild = buildInputAudioTranscriptionConfig({ env: {} });
   assert.ok(Array.isArray(defaultBuild.config.customVocabulary));
   assert.ok(defaultBuild.vocabCount > 0 && defaultBuild.vocabCount <= 100);
   assert.deepEqual(defaultBuild.config.languageCodes, [...DEFAULT_ASR_LANGUAGE_CODES]);
-  assert.deepEqual(defaultBuild.languageCodes, ["ne-NP", "hi-IN", "en-IN"]);
+  assert.deepEqual(defaultBuild.languageCodes, ["ne-NP", "en-IN"]);
   assert.deepEqual(defaultBuild.enabledOptions, ["customVocabulary", "languageCodes"]);
   assert.equal(
     formatAsrStartupLog(defaultBuild.vocabCount, defaultBuild.languageCodes),
-    `[asr] vocab=${defaultBuild.vocabCount} languageCodes=ne-NP,hi-IN,en-IN`
+    `[asr] vocab=${defaultBuild.vocabCount} languageCodes=ne-NP,en-IN`
   );
 
   // ASR_CUSTOM_VOCAB=off and ASR_LANGUAGE_CODES=off disables both

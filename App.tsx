@@ -4429,16 +4429,18 @@ const App: React.FC = () => {
                   continue;
                 }
 
-                const neuralProb = await sileroVadRef.current.prob(frame512);
-                if (
-                  !isSessionStartingOrActiveRef.current ||
-                  audioContextRef.current !== ctx ||
-                  (ctx.state as AudioContextState) === 'closed' ||
-                  isMicMutedRef.current
-                ) {
-                  continue;
+                if (!demoAudioConfigRef.current.holdToTalkEnabled) {
+                  const neuralProb = await sileroVadRef.current.prob(frame512);
+                  if (
+                    !isSessionStartingOrActiveRef.current ||
+                    audioContextRef.current !== ctx ||
+                    (ctx.state as AudioContextState) === 'closed' ||
+                    isMicMutedRef.current
+                  ) {
+                    continue;
+                  }
+                  latestNeuralProbRef.current = neuralProb;
                 }
-                latestNeuralProbRef.current = neuralProb;
 
                 const now = Date.now();
                 let sumSq = 0;

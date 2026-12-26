@@ -1,28 +1,140 @@
+const MAX_SINC_HALF_WIDTH = 24;
+const cachedIntegerKernels = new Map<string, Float32Array>();
+
+function getNormalizedSincKernel(
+  ratio: number,
+  cutoffRatio: number,
+  halfWidth: number,
+  phase: number
+): Float32Array {
+  const len = halfWidth * 2 + 1;
+  const kernel = new Float32Array(len);
+  let sum = 0;
+
+  for (let k = -halfWidth; k <= halfWidth; k++) {
+    const x = k - phase;
+    const sincArg = 2 * cutoffRatio * x;
+    const sinc =
+      Math.abs(sincArg) < 1e-8 ? 1 : Math.sin(Math.PI * sincArg) / (Math.PI * sincArg);
+
+    // Symmetric Blackman window spanning [-halfWidth, +halfWidth]
+    const wPos = (k + halfWidth - phase) / (2 * halfWidth);
+    let w = 0;
+    if (wPos >= 0 && wPos <= 1) {
+      w =
+        0.42 -
+        0.5 * Math.cos(2 * Math.PI * wPos) +
+        0.08 * Math.cos(4 * Math.PI * wPos);
+    }
+
+    const coeff = sinc * w;
+    kernel[k + halfWidth] = coeff;
+    sum += coeff;
+  }
+
+  if (Math.abs(sum) > 1e-8) {
+    const invSum = 1 / sum;
+    for (let i = 0; i < len; i++) {
+      kernel[i] *= invSum;
+    }
+  }
+  return kernel;
+}
+
 /**
- * Downsamples audio data from a source rate to a target rate.
+ * Downsamples audio data from a source rate to a target rate using a
+ * DC-normalized Blackman-windowed sinc anti-aliasing filter so high-frequency
+ * consonant detail (4–6.5 kHz) is preserved without aliasing noise > Nyquist.
  */
-export function downsampleBuffer(buffer: Float32Array, inputRate: number, outputRate: number): Float32Array {
-  if (outputRate === inputRate) {
+export function downsampleBuffer(
+  buffer: Float32Array,
+  inputRate: number,
+  outputRate: number
+): Float32Array {
+  if (
+    outputRate === inputRate ||
+    buffer.length === 0 ||
+    inputRate <= 0 ||
+    outputRate <= 0 ||
+    outputRate > inputRate
+  ) {
     return buffer;
   }
+
   const sampleRateRatio = inputRate / outputRate;
   const newLength = Math.round(buffer.length / sampleRateRatio);
   const result = new Float32Array(newLength);
-  let offsetResult = 0;
-  let offsetBuffer = 0;
-  
-  while (offsetResult < result.length) {
-    const nextOffsetBuffer = Math.round((offsetResult + 1) * sampleRateRatio);
-    // Simple averaging (decimation) for downsampling
-    let accum = 0, count = 0;
-    for (let i = offsetBuffer; i < nextOffsetBuffer && i < buffer.length; i++) {
-      accum += buffer[i];
-      count++;
+  const srcLen = buffer.length;
+  const lastIdx = srcLen - 1;
+
+  // Cutoff at 0.45 * outputRate keeps 4–6.5 kHz speech flat while attenuating >= 8 kHz aliases
+  const cutoffRatio = (0.45 * outputRate) / inputRate;
+  // Scale window width with ratio so transition bandwidth stays tight at 44.1 / 48 kHz
+  const halfWidth = Math.min(MAX_SINC_HALF_WIDTH, Math.max(8, Math.ceil(6 * sampleRateRatio)));
+
+  const roundedRatio = Math.round(sampleRateRatio);
+  if (Math.abs(sampleRateRatio - roundedRatio) < 1e-6) {
+    const key = `${inputRate}:${outputRate}:${halfWidth}`;
+    let kernel = cachedIntegerKernels.get(key);
+    if (!kernel) {
+      kernel = getNormalizedSincKernel(roundedRatio, cutoffRatio, halfWidth, 0);
+      cachedIntegerKernels.set(key, kernel);
     }
-    result[offsetResult] = count > 0 ? accum / count : 0;
-    offsetResult++;
-    offsetBuffer = nextOffsetBuffer;
+
+    for (let outIdx = 0; outIdx < newLength; outIdx++) {
+      const center = outIdx * roundedRatio;
+      let acc = 0;
+      if (center >= halfWidth && center + halfWidth <= lastIdx) {
+        const start = center - halfWidth;
+        for (let t = 0; t < kernel.length; t++) {
+          acc += buffer[start + t] * kernel[t];
+        }
+      } else {
+        for (let k = -halfWidth; k <= halfWidth; k++) {
+          let idx = center + k;
+          if (idx < 0) idx = 0;
+          else if (idx > lastIdx) idx = lastIdx;
+          acc += buffer[idx] * kernel[k + halfWidth];
+        }
+      }
+      result[outIdx] = acc;
+    }
+    return result;
   }
+
+  // Fractional ratio path (e.g., 44.1 kHz -> 16 kHz) with continuous phase interpolation
+  for (let outIdx = 0; outIdx < newLength; outIdx++) {
+    const exactPos = outIdx * sampleRateRatio;
+    const center = Math.floor(exactPos);
+    const phase = exactPos - center;
+    let acc = 0;
+    let weightSum = 0;
+
+    for (let k = -halfWidth; k <= halfWidth; k++) {
+      const x = k - phase;
+      const wPos = (x + halfWidth) / (2 * halfWidth);
+      if (wPos < 0 || wPos > 1) continue;
+
+      const sincArg = 2 * cutoffRatio * x;
+      const sinc =
+        Math.abs(sincArg) < 1e-8 ? 1 : Math.sin(Math.PI * sincArg) / (Math.PI * sincArg);
+      const w =
+        0.42 -
+        0.5 * Math.cos(2 * Math.PI * wPos) +
+        0.08 * Math.cos(4 * Math.PI * wPos);
+      const coeff = sinc * w;
+
+      let idx = center + k;
+      if (idx < 0) idx = 0;
+      else if (idx > lastIdx) idx = lastIdx;
+
+      acc += buffer[idx] * coeff;
+      weightSum += coeff;
+    }
+
+    result[outIdx] = Math.abs(weightSum) > 1e-8 ? acc / weightSum : 0;
+  }
+
   return result;
 }
 

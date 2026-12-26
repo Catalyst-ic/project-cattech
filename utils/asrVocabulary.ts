@@ -130,9 +130,112 @@ export const CASUAL_TEEN_NEPALI_VOCAB: readonly string[] = [
   "vibe",
 ];
 
+export const CONVERSATIONAL_NEPALI_VOCAB: readonly string[] = [
+  "नमस्ते",
+  "हजुर",
+  "ठीक छ",
+  "हुन्छ",
+  "सन्चै छौ",
+  "धन्यवाद",
+  "माफ गर",
+  "सुन न",
+  "भन न",
+  "मेरो",
+  "तिम्रो",
+  "तपाईं",
+  "हामी",
+  "छु",
+  "छौ",
+  "छन्",
+  "थियो",
+  "के हो",
+  "किन",
+  "कहिले",
+  "कहाँ",
+  "कति बज्यो",
+  "मौसम",
+  "खोज",
+  "कल गर",
+  "इमेल",
+  "रिमाइन्डर",
+];
+
+const NEPALI_ROBOT_NAMES_VOCAB: readonly string[] = [
+  "Cattech",
+  "क्याटटेक",
+  "Cat Tech",
+];
+
+const NEPALI_CORE_COMMANDS_VOCAB: readonly string[] = [
+  // Nepali movement
+  "अगाडि",
+  "पछाडि",
+  "दायाँ",
+  "बायाँ",
+  "रोक्नुहोस्",
+  "घुम्नुहोस्",
+  "रोक",
+  "फर्कनुहोस्",
+  "अघि",
+  "पछि",
+  // Nepali music
+  "गीत बजाउनुहोस्",
+  "अर्को गीत",
+  "अघिल्लो गीत",
+  "गीत रोक्नुहोस्",
+  "गीत बन्द गर्नुहोस्",
+  "गीत",
+  "क्यू देखाउनुहोस्",
+  "क्यू बन्द गर्नुहोस्",
+  // Nepali sleep / mute / camera
+  "सुत",
+  "सुत्नुहोस्",
+  "निद्रा",
+  "उठ",
+  "उठ्नुहोस्",
+  "म्युट",
+  "अनम्युट",
+  "चुप लाग",
+  "क्यामेरा",
+  "क्यामेरा खोल",
+  "क्यामेरा बन्द गर",
+];
+
+const ENGLISH_CODE_SWITCH_COMMANDS_VOCAB: readonly string[] = [
+  "forward",
+  "back",
+  "backward",
+  "stop",
+  "turn left",
+  "turn right",
+  "turn around",
+  "left",
+  "right",
+  "play",
+  "next song",
+  "previous song",
+  "skip",
+  "queue",
+  "playlist",
+  "video",
+  "fullscreen",
+  "pause",
+  "resume",
+  "stop music",
+  "sleep",
+  "nap",
+  "wake up",
+  "mute",
+  "unmute",
+  "camera",
+  "call",
+  "email",
+  "reminder",
+  "search",
+];
+
 export const DEFAULT_ASR_LANGUAGE_CODES: readonly string[] = [
   "ne-NP",
-  "hi-IN",
   "en-IN",
 ];
 
@@ -174,11 +277,11 @@ LANGUAGE UNDERSTANDING & REPLY LANGUAGE (CRITICAL — DEFAULT IS NEPALI)
  */
 export function buildCustomVocabulary(
   groups: readonly (readonly string[])[] = [
-    ROBOT_NAMES_VOCAB,
-    MOVEMENT_COMMANDS_VOCAB,
-    MUSIC_WORDS_VOCAB,
-    SLEEP_MUTE_CAMERA_VOCAB,
+    NEPALI_ROBOT_NAMES_VOCAB,
+    NEPALI_CORE_COMMANDS_VOCAB,
     CASUAL_TEEN_NEPALI_VOCAB,
+    CONVERSATIONAL_NEPALI_VOCAB,
+    ENGLISH_CODE_SWITCH_COMMANDS_VOCAB,
   ],
   maxItems: number = MAX_CUSTOM_VOCABULARY
 ): string[] {

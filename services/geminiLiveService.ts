@@ -58,7 +58,7 @@ const EXPLICIT_NO_SPEECH_TAG_REGEX =
 const THOUGHT_HEADING_REGEX = /(?:^|\n)\s*\*\*[^*\n]{2,100}\*\*\s*(?:\n|$)/g;
 
 const META_INSTRUCTION_NARRATION_REGEX =
-    /(?:^|[\s\n])(?:(?:to\s+maintain\s+(?:natural\s+)?conversational\s+flow[\s,:-]*)?(?:no\s+(?:further\s+)?(?:response|reply|output|action)\s+(?:is\s+)?(?:needed|required)(?:\s+(?:right\s+now|at\s+this\s+time|until\s+the\s+user\s+speaks(?:\s+again)?))?|(?:i\s+(?:will|should|shall)\s+|i'll\s+)?(?:stay|remain)(?:ing)?\s+(?:completely\s+silent(?:\s+(?:right\s+now|until\s+the\s+user\s+speaks(?:\s+again)?))?|silent\s+(?:right\s+now\s+)?until\s+the\s+user\s+speaks(?:\s+again)?)|wait(?:ing)?\s+(?:silently\s+)?(?:for|until)\s+the\s+user(?:\s+to\s+speak|\s+speaks(?:\s+again)?)?|emit\s+zero\s+(?:audio|text|tool\s+calls)|the\s+user\s+(?:only\s+made\s+a\s+non[- ]speech|did\s+not\s+speak|has\s+not\s+spoken)\b[^.!?]*)|to\s+maintain\s+(?:natural\s+)?conversational\s+flow(?:\s+until\s+the\s+user\s+speaks(?:\s+again)?)?)(?:[.!?]+|$)/gi;
+    /(?:^|[\s\n])(?:(?:to\s+maintain\s+(?:natural\s+)?conversational\s+flow[\s,:-]*)?(?:no\s+(?:further\s+)?(?:response|reply|output|action)\s+(?:is\s+)?(?:needed|required)(?:\s+(?:right\s+now|at\s+this\s+time|until\s+the\s+user\s+speaks(?:\s+again)?))?|(?:i\s+(?:will|should|shall|am|'m)\s+|i'll\s+)?(?:silently\s+)?(?:stay|remain)(?:ing)?\s+(?:completely\s+silent(?:\s+(?:right\s+now|until\s+(?:the\s+user\s+speaks(?:\s+again)?|your\s+(?:next\s+)?(?:reply|message|response|question|input|command))))?|silent(?:\s+right\s+now)?(?:\s+until\s+(?:the\s+user\s+speaks(?:\s+again)?|your\s+(?:next\s+)?(?:reply|message|response|question|input|command)))?)|(?:i\s+(?:will|am|'m)\s+|i'll\s+)?(?:silently\s+wait(?:ing)?|wait(?:ing)?\s+silently)(?:\s+(?:attentively\s+)?(?:for|until)\s+(?:the\s+user(?:\s+to\s+speak|\s+speaks(?:\s+again)?)?|your\s+(?:next\s+)?(?:reply|message|response|question|input|command)))?|standing\s+by(?:\s+silently)?(?:\s+for\s+your\s+(?:next\s+)?(?:reply|message|response|question|input|command))?|wait(?:ing)?\s+(?:for|until)\s+the\s+user(?:\s+to\s+speak|\s+speaks(?:\s+again)?)?|emit\s+zero\s+(?:audio|text|tool\s+calls)|the\s+user\s+(?:only\s+made\s+a\s+non[- ]speech|did\s+not\s+speak|has\s+not\s+spoken)\b[^.!?]*)|to\s+maintain\s+(?:natural\s+)?conversational\s+flow(?:\s+until\s+the\s+user\s+speaks(?:\s+again)?)?)(?:[.!?…]+|$)/gi;
 
 export function isMetaInstructionNarration(text: string): boolean {
     if (!text || !text.trim()) return false;
@@ -121,6 +121,12 @@ function isPendingNonSpeechPrefix(text: string): boolean {
         { phrase: "no response needed", minLen: 11 },
         { phrase: "i will remain silent until", minLen: 13 },
         { phrase: "i should stay silent until", minLen: 13 },
+        { phrase: "silently waiting for your reply", minLen: 8 },
+        { phrase: "silently waiting for your message", minLen: 8 },
+        { phrase: "silently waiting for your response", minLen: 8 },
+        { phrase: "waiting silently for your reply", minLen: 8 },
+        { phrase: "i will silently wait", minLen: 11 },
+        { phrase: "standing by silently", minLen: 11 },
     ];
     return metaCandidates.some(({ phrase, minLen }) => t.length >= minLen && phrase.startsWith(t));
 }
@@ -2666,7 +2672,13 @@ export class GeminiLiveService {
                 if (!this.lastAIResponse || this.lastAIResponse.startsWith("[AI responded") || /^\[Changed face to:[^\]]+\]$/.test(this.lastAIResponse.trim())) {
                     this.lastAIResponse = spokenTranscript;
                 } else {
-                    this.lastAIResponse = `${this.lastAIResponse.trim()} ${spokenTranscript}`;
+                    const prevNorm = normalizeDuplicateTurnText(this.lastAIResponse);
+                    const nextNorm = normalizeDuplicateTurnText(spokenTranscript);
+                    if (nextNorm && prevNorm !== nextNorm && !prevNorm.includes(nextNorm)) {
+                        this.lastAIResponse = nextNorm.includes(prevNorm)
+                            ? spokenTranscript
+                            : `${this.lastAIResponse.trim()} ${spokenTranscript}`;
+                    }
                 }
                 if (!wasCaptionEmitted || lastEmittedCaption !== spokenTranscript) {
                     this.config.onModelText?.(spokenTranscript);

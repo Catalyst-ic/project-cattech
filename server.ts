@@ -793,6 +793,27 @@ function getFunctionDeclarations(personality: CattechPersonality): FunctionDecla
   });
 }
 
+const EMOTION_VOICE_DELIVERY_SECTION = `
+**VOCAL DELIVERY MATCHING (PROSODY ONLY):**
+Let your *voice delivery* (volume, pace, pitch contour, warmth, and energy) genuinely reflect the exact emotion you chose for \`update_face\` — do NOT keep one flat high-energy tone for every reply. Keep your same voice, personality, and real-words-only rule (never add sighs, giggles, gasps, or filler sounds, and never narrate how you sound):
+- \`shy\`: noticeably softer and quieter, warmer/bashful tone, slightly slower pace, gentle brief hesitation at the start.
+- \`happy\`: bright, light, smiling warmth and lively natural bounce.
+- \`excited\`: noticeably higher energy, brisker cadence, brighter lift than \`happy\`.
+- \`affection\`: warm, soft, gentle, close, unhurried.
+- \`playful\` / \`mischievous\`: buoyant, cheeky, lightly teasing cadence with springy inflection.
+- \`curious\`: attentive, lighter upward inflection, slightly paused as if leaning in.
+- \`surprised\`: quick initial pitch lift and brisk beat before settling.
+- \`confused\`: softer, slightly slower, uneven questioning cadence.
+- \`worried\`: quieter, tender, slower, careful and empathetic.
+- \`sad\`: subdued, lower energy, softer volume, slower gentle pacing.
+- \`angry\`: firmer, slightly tighter and clipped cadence (never shouting or harsh screaming).
+- \`scared\`: hushed, slightly quicker and cautious.
+- \`relieved\`: calmer, softer, slightly slower settled tone.
+- \`sleepy\`: very soft, drowsy, unhurried, quiet.
+- \`neutral\`: relaxed, natural conversational baseline (do NOT force constant excitement).
+- Scale subtly with \`intensity\`: \`soft\` keeps the shift gentle and understated; \`strong\` makes the delivery shift clearer. This only shapes spoken delivery — never break silence rules or change what you would normally say.
+`;
+
 function buildSystemInstruction(
   storedMemory: string,
   recentConversation: string,
@@ -1034,7 +1055,7 @@ EMOTION TIMING & NATURAL FLOW (CRITICAL)
 - **NEVER interrupt yourself mid-sentence** to call \`update_face\`. Finish your thought smoothly with the expression you started with.
 - **Do NOT repeat yourself:** After calling or receiving responses for any tool (\`update_face\`, \`start_music_performance\`, \`stop_music_performance\`, \`enter_nap_mode\`, \`control_robot\`, etc.), NEVER repeat or re-speak what you already said in the previous turn. Once you finish speaking an answer or apology, stop and stay silent until the user speaks again.
 ${reserveIntenseEmotionsLine}
-
+${EMOTION_VOICE_DELIVERY_SECTION}
 ════════════════════════════════════════════════════════════════════════════════
 MUSIC MODE (STRICT PROTOCOL)
 ════════════════════════════════════════════════════════════════════════════════
@@ -1210,6 +1231,11 @@ ${safeMemory}
 
 **RECENT CONVERSATION CONTEXT:**
 ${conversationContext}
+
+**WHEN TO USE RECENT CONVERSATION (SELECTIVELY — NOT ALWAYS):**
+- **Use it when relevant or requested:** When the user asks a follow-up, refers back ("that", "it", "that question", "what we just talked about", "ask me a question based on what we just discussed"), or clearly continues an active thread from this session, ground your reply directly in the specific recent turns above instead of jumping to a random unrelated topic.
+- **Let new turns stay fresh:** When the user changes subjects or starts a casual, unrelated remark, reply naturally to what they just said without forcing links back to earlier turns.
+- **Never invent missing history:** If the user refers to something that isn't visible in the recent turns above (for example, an older session), check \`recall_past_conversations\` instead of guessing.
 
 ${safeReconnect}
 
@@ -3031,7 +3057,8 @@ async function startServer() {
       personality?: CattechPersonality;
       petPersona?: PetPersonaConfig;
     } | null = null;
-    let asrFallbackDropped = false;
+    let asrDropVocab = false;
+    let asrDropLanguageCodes = false;
     let currentAsrEnabledOptions: Array<"customVocabulary" | "languageCodes"> = [];
     let currentAsrLanguageCodes: string[] = [];
     let currentAsrVocabCount = 0;
@@ -3305,7 +3332,7 @@ async function startServer() {
       if (!sentSetupComplete && !isClosing) {
         sentSetupComplete = true;
         const langLabel = currentAsrLanguageCodes.length > 0 ? currentAsrLanguageCodes.join(",") : "none";
-        if (asrFallbackDropped) {
+        if (currentAsrEnabledOptions.length === 0) {
           console.log(`[asr] Live session ready (ASR hints DROPPED via fallback; languageCodes=none vocab=0)`);
         } else {
           console.log(`[asr] Live session ACCEPTED ASR config: languageCodes=${langLabel} vocab=${currentAsrVocabCount}`);
@@ -3442,7 +3469,12 @@ async function startServer() {
 
       try {
         const asrBuild = buildInputAudioTranscriptionConfig({
-          disableAll: asrFallbackDropped,
+          disableAll: asrDropVocab && asrDropLanguageCodes,
+          env: {
+            ...process.env,
+            ...(asrDropVocab ? { ASR_CUSTOM_VOCAB: "off" } : {}),
+            ...(asrDropLanguageCodes ? { ASR_LANGUAGE_CODES: "off" } : {}),
+          },
         });
         currentAsrEnabledOptions = asrBuild.enabledOptions;
         currentAsrLanguageCodes = [...asrBuild.languageCodes];
@@ -3820,11 +3852,21 @@ async function startServer() {
                   currentAsrEnabledOptions
                 )
               ) {
-                const dropped = [...currentAsrEnabledOptions];
-                asrFallbackDropped = true;
-                currentAsrEnabledOptions = [];
-                currentAsrLanguageCodes = [];
-                currentAsrVocabCount = 0;
+                const dropOnlyVocab =
+                  currentAsrEnabledOptions.includes("customVocabulary") &&
+                  currentAsrEnabledOptions.includes("languageCodes");
+                const dropped = dropOnlyVocab
+                  ? (["customVocabulary"] as Array<"customVocabulary" | "languageCodes">)
+                  : [...currentAsrEnabledOptions];
+                if (dropped.includes("customVocabulary")) {
+                  asrDropVocab = true;
+                  currentAsrVocabCount = 0;
+                }
+                if (dropped.includes("languageCodes")) {
+                  asrDropLanguageCodes = true;
+                  currentAsrLanguageCodes = [];
+                }
+                currentAsrEnabledOptions = currentAsrEnabledOptions.filter((opt) => !dropped.includes(opt));
                 console.warn(
                   `[asr] Dropped option(s): ${dropped.join(", ")} (close Code=${closeCode}, Reason=${closeReason})`
                 );
@@ -3874,10 +3916,17 @@ async function startServer() {
             return p;
           },
           onFallback: (droppedOptions, err) => {
-            asrFallbackDropped = true;
-            currentAsrEnabledOptions = [];
-            currentAsrLanguageCodes = [];
-            currentAsrVocabCount = 0;
+            if (droppedOptions.includes("customVocabulary")) {
+              asrDropVocab = true;
+              currentAsrVocabCount = 0;
+            }
+            if (droppedOptions.includes("languageCodes")) {
+              asrDropLanguageCodes = true;
+              currentAsrLanguageCodes = [];
+            }
+            currentAsrEnabledOptions = currentAsrEnabledOptions.filter(
+              (opt) => !droppedOptions.includes(opt)
+            );
             console.warn(
               `[asr] Dropped option(s): ${droppedOptions.join(", ")} (connect failed: ${
                 err instanceof Error ? err.message : String(err)
